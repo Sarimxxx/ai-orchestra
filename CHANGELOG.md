@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 5: verify-first runs
+- `orchestra run --mode auto|fix|refactor|test|docs|plan|research` (custom modes in
+  `[modes.*]`): isolated git worktree on a fresh `orchestra/<run>-<slug>` branch, one
+  worker, tests decide, blind critic from another vendor, up to `max_fixes` repairs,
+  commit by the controller only.
+- `--dry-run`, `--confirm`, `--resume RUN_ID` (SQLite checkpoints), `--verify`,
+  `--max-fixes`, `--critic`; `orchestra modes`.
+- Guards found live: a worker that claims success but changes nothing is caught; a
+  "failing" reproduction with no tests run is rejected; build junk is never committed.
+
+### Fixed
+- Antigravity writers: first shell command was denied in print mode and agy returned an
+  empty SUCCESS; writes now run with `--sandbox` + `proceed-in-sandbox`, and
+  `denied_actions` surface as a `denied` error.
+- Unique branch names when run ids repeat (recreated state database).
+
 ### Added — phase 4: router, cost model, configurability
 - Deterministic quota-aware router with explainable rankings (`orchestra route`), pool
   states burn/normal/save/blocked/unknown, Claude reserve, failover to another pool once.

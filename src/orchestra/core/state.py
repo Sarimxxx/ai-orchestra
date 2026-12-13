@@ -60,6 +60,23 @@ _MIGRATIONS: Final[tuple[str, ...]] = (
     );
     CREATE INDEX cost_by_model ON cost_samples(provider, model, effort, id);
     """,
+    """
+    CREATE TABLE run_meta (
+        run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        key    TEXT    NOT NULL,
+        value  TEXT    NOT NULL,
+        PRIMARY KEY (run_id, key)
+    );
+    CREATE TABLE run_steps (
+        run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        idx         INTEGER NOT NULL,
+        kind        TEXT    NOT NULL,
+        status      TEXT    NOT NULL,
+        detail      TEXT    NOT NULL DEFAULT '',
+        updated_at  REAL    NOT NULL,
+        PRIMARY KEY (run_id, idx)
+    );
+    """,
 )
 
 SCHEMA_VERSION: Final = len(_MIGRATIONS)
@@ -245,6 +262,39 @@ class StateStore:
             )
             for pool, pool_rows in grouped.items()
         ]
+
+    # ------------------------------------------------------- run checkpoints
+    def set_meta(self, run_id: int, key: str, value: str) -> None:
+        self._db.execute(
+            "INSERT INTO run_meta (run_id, key, value) VALUES (?, ?, ?) "
+            "ON CONFLICT(run_id, key) DO UPDATE SET value = excluded.value",
+            (run_id, key, value),
+        )
+
+    def meta(self, run_id: int) -> dict[str, str]:
+        rows = self._db.execute(
+            "SELECT key, value FROM run_meta WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
+    def set_step(self, run_id: int, idx: int, kind: str, status: str, detail: str = "") -> None:
+        self._db.execute(
+            "INSERT INTO run_steps (run_id, idx, kind, status, detail, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, idx) DO UPDATE SET "
+            "kind = excluded.kind, status = excluded.status, detail = excluded.detail, "
+            "updated_at = excluded.updated_at",
+            (run_id, idx, kind, status, detail, datetime.now(UTC).timestamp()),
+        )
+
+    def steps(self, run_id: int) -> list[tuple[int, str, str, str]]:
+        rows = self._db.execute(
+            "SELECT idx, kind, status, detail FROM run_steps WHERE run_id = ? ORDER BY idx",
+            (run_id,),
+        ).fetchall()
+        return [(int(r["idx"]), str(r["kind"]), str(r["status"]), str(r["detail"])) for r in rows]
+
+    def set_run_status(self, run_id: int, status: str) -> None:
+        self._db.execute("UPDATE runs SET status = ? WHERE id = ?", (status, run_id))
 
     # ----------------------------------------------------------------- costs
     def record_cost_sample(

@@ -1,0 +1,331 @@
+"""The run engine end to end: real git worktrees, fake agents, real verification."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestra.cli import main
+from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
+from orchestra.core.errors import OrchestraError
+from orchestra.core.state import StateStore
+from orchestra.modes.pipelines import BUILTIN_MODES, get_mode
+from orchestra.modes.run import RunEngine, RunReport
+from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
+from orchestra.workspace import detect_commands, slugify, verify
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
+BINARY = {ClaudeCode: "claude", Codex: "codex", Antigravity: "agy"}
+CHECK = [sys.executable, "-c", "import app, sys; sys.exit(0 if app.f() == 2 else 1)"]
+
+
+def make(kind: type[Provider], scenario: str = "ok") -> Provider:
+    settings_type = ClaudeCodeSettings if kind is ClaudeCode else ProviderSettings
+    return kind(
+        settings_type(
+            executable=(sys.executable, str(FAKE), BINARY[kind], scenario),
+            timeout_s=60,
+            idle_timeout_s=30,
+        )
+    )
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "t@example.com")
+    git(root, "config", "user.name", "t")
+    (root / "app.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (root / ".gitignore").write_text("prompts.log\n", encoding="utf-8")  # the fakes' own log
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "init")
+    return root
+
+
+def settings(tmp_path: Path, **verify: Any) -> Settings:
+    return Settings.model_validate(
+        {
+            "state_dir": str(tmp_path / "state"),
+            "roles": {"worker": "codex", "critic": "agy", "planner": "agy", "scout": "agy"},
+            "verify": {"commands": [CHECK], "max_fixes": 2, **verify},
+        }
+    )
+
+
+def run(
+    tmp_path: Path,
+    repo: Path,
+    mode: str,
+    *,
+    worker: str = "solve",
+    critic: str = "ok",
+    confirm: Any = None,
+    dry_run: bool = False,
+    **verify: Any,
+) -> tuple[RunReport, StateStore]:
+    providers = {"codex": make(Codex, worker), "antigravity": make(Antigravity, critic)}
+    store = StateStore(tmp_path / "s.sqlite3")
+    engine = RunEngine(settings(tmp_path, **verify), providers, store, confirm=confirm)
+    try:
+        report = asyncio.run(engine.run(mode, "make f return 2", repo, dry_run=dry_run))
+    except BaseException:
+        store.close()
+        raise
+    return report, store
+
+
+def test_auto_mode_commits_on_its_own_branch_only(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto")
+    assert report.status == "done", report.steps
+    assert [s.kind for s in report.steps] == ["plan", "implement", "verify", "review"]
+    assert report.commit
+    assert report.branch == f"orchestra/{report.run_id}-make-f-return-2"
+    worktree = Path(report.worktree or "")
+    assert (worktree / "app.py").read_text(encoding="utf-8").endswith("return 2\n")
+    assert (repo / "app.py").read_text(encoding="utf-8").endswith("return 1\n"), "user tree touched"
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+    assert "orchestra auto: make f return 2" in git(repo, "log", "-1", "--format=%s", report.branch)
+    committed = git(repo, "show", "--name-only", "--format=", report.branch or "")
+    assert committed.split() == ["app.py"], "build junk must not be committed"
+    assert store.run_status(report.run_id or 0) == "done"
+    roles = {attempt.role for attempt in store.attempts(report.run_id or 0)}
+    assert roles == {"planner", "worker", "critic"}
+    second, store2 = run(tmp_path / "again", repo, "auto")  # fresh state db: run id 1 again
+    assert second.branch == f"{report.branch}-2"
+    store2.close()
+    store.close()
+
+
+def test_failed_check_triggers_a_repair_round(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", worker="buggy")
+    assert report.status == "done"
+    assert "repair-1" in [s.kind for s in report.steps]
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "BEGIN-DATA TEST-LOG" in log
+    store.close()
+
+
+def test_gives_up_after_max_fixes_without_committing(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=1)
+    assert report.status == "failed"
+    assert report.commit is None
+    assert any("still failing after 1" in note for note in report.notes)
+    assert git(repo, "log", "--oneline", report.branch or "").count("\n") == 0  # only init
+    store.close()
+
+
+def test_blocking_review_findings_feed_the_repair(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", critic="findings", max_fixes=1)
+    assert report.status == "failed"  # the fake critic always objects
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "BEGIN-DATA FINDINGS" in log
+    assert report.review is not None
+    assert report.review.findings[0].finding.severity == "high"
+    store.close()
+
+
+def test_fix_mode_proves_the_bug_first(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "fix")
+    assert report.status == "done", report.steps
+    kinds = {s.kind: s for s in report.steps}
+    assert "fails as expected" in kinds["expect-fail"].detail
+    assert (Path(report.worktree or "") / "test_repro.py").is_file()
+    store.close()
+
+
+def test_fix_mode_stops_when_the_bug_is_not_reproduced(tmp_path: Path, repo: Path) -> None:
+    (repo / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    git(repo, "commit", "-qam", "already fixed")
+    report, store = run(tmp_path, repo, "fix")
+    assert report.status == "failed"
+    assert "NOT reproduced" in report.steps[-1].detail
+    store.close()
+
+
+def test_refactor_needs_a_green_baseline(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "refactor")
+    assert report.status == "failed"
+    assert "baseline is already failing" in report.steps[0].detail
+    store.close()
+
+
+def test_test_and_docs_modes(tmp_path: Path, repo: Path) -> None:
+    (repo / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    git(repo, "commit", "-qam", "green")
+    for mode, produced in (("test", "test_extra.py"), ("docs", "NOTES.md")):
+        report, store = run(tmp_path / mode, repo, mode)
+        assert report.status == "done", (mode, report.steps)
+        assert (Path(report.worktree or "") / produced).is_file()
+        store.close()
+
+
+def test_plan_and_research_are_read_only(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "plan")
+    assert report.status == "done"
+    assert report.plan is not None
+    assert report.plan.steps[0].files == ["app.py"]
+    assert report.branch is None
+    store.close()
+    report, store = run(tmp_path, repo, "research")
+    assert report.research is not None
+    assert report.research.references == ["app.py:1"]
+    store.close()
+    assert git(repo, "branch", "--list", "orchestra/*") == ""
+
+
+def test_dry_run_runs_nothing(tmp_path: Path, repo: Path) -> None:
+    (repo / "scratch.txt").write_text("uncommitted", encoding="utf-8")
+    report, store = run(tmp_path, repo, "auto", dry_run=True)
+    assert report.status == "dry-run"
+    assert report.run_id is None
+    assert [s.status for s in report.steps] == ["planned"] * 4
+    assert {name: role.split(":")[0] for name, role in report.roles.items()} == {
+        "planner": "antigravity",
+        "worker": "codex",
+        "critic": "antigravity",
+    }
+    assert any("uncommitted" in note for note in report.notes)
+    assert not (tmp_path / "state" / "worktrees").exists()
+    store.close()
+
+
+def test_declined_confirmation_stops_before_editing(tmp_path: Path, repo: Path) -> None:
+    questions: list[str] = []
+
+    def no(question: str) -> bool:
+        questions.append(question)
+        return False
+
+    report, store = run(tmp_path, repo, "auto", confirm=no)
+    assert report.status == "failed"
+    assert "not confirmed" in report.steps[-1].detail
+    assert "edit files" in questions[0]
+    store.close()
+
+
+def test_resume_continues_after_a_quota_stop(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", worker="quota")
+    assert report.status == "failed"
+    assert [s.status for s in report.steps] == ["done", "failed"]
+    run_id = report.run_id or 0
+    providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    engine = RunEngine(settings(tmp_path), providers, store)
+    resumed = asyncio.run(engine.resume(run_id))
+    assert resumed.status == "done"
+    assert resumed.steps[0].detail == "(checkpoint)"  # the plan was not redone
+    assert resumed.commit
+    with pytest.raises(OrchestraError, match="no checkpoint"):
+        asyncio.run(engine.resume(999))
+    store.close()
+
+
+def test_writing_modes_need_git(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(OrchestraError, match="not inside a git repository"):
+        run(tmp_path, plain, "auto")
+
+
+def test_modes_are_data(tmp_path: Path) -> None:
+    custom = Settings.model_validate({"modes": {"quick": {"steps": ["implement", "verify"]}}})
+    assert get_mode(custom, "quick").steps == ("implement", "verify")
+    assert set(BUILTIN_MODES) <= {"auto", "fix", "refactor", "test", "docs", "plan", "research"}
+    with pytest.raises(OrchestraError, match="unknown mode"):
+        get_mode(custom, "yolo")
+    with pytest.raises(ValueError, match="unknown step kinds"):
+        Settings.model_validate({"modes": {"bad": {"steps": ["deploy"]}}})
+
+
+def test_verify_helpers(tmp_path: Path) -> None:
+    assert slugify("Fix the BUG in app.py!!") == "fix-the-bug-in-app-py"
+    assert slugify("!!!") == "task"
+    (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
+    [command] = detect_commands(tmp_path, tmp_path)
+    assert command[1:3] == ["-m", "pytest"]
+    assert detect_commands(tmp_path / "nothing", tmp_path) == []
+    result = asyncio.run(verify(tmp_path, [], timeout_s=10))
+    assert result.passed and result.skipped
+    with pytest.raises(OrchestraError, match="not found"):
+        asyncio.run(verify(tmp_path, [["no-such-tool-xyz"]], timeout_s=10))
+
+
+def test_project_file_cannot_choose_verify_commands(tmp_path: Path) -> None:
+    from orchestra.core import config
+
+    (tmp_path / ".orchestra.toml").write_text(
+        "[verify]\ncommands = [['calc.exe']]\n", encoding="utf-8"
+    )
+    with pytest.raises(config.ConfigError, match=r"verify\.commands"):
+        config.load_config(cwd=tmp_path, config_dir=tmp_path / "cfg")
+
+
+def test_cli_run(tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lines = [f'state_dir = "{(tmp_path / "state").as_posix()}"']
+    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+        lines += [
+            f"[providers.{section}]",
+            f"executable = ['{sys.executable}', '{FAKE}', '{binary}', 'solve']",
+        ]
+    lines += ["[roles]", 'worker = "codex"', 'critic = "agy"']
+    config_file = tmp_path / "config" / "config.toml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    check = f'"{sys.executable}" -c "import app,sys; sys.exit(0 if app.f()==2 else 1)"'
+    assert main(["run", "--cwd", str(repo), "--dry-run", "--verify", check, "make f return 2"]) == 0
+    assert "dry run" in capsys.readouterr().out
+    code = main(["run", "--cwd", str(repo), "--json", "--verify", check, "make f return 2"])
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0, report
+    assert report["status"] == "done"
+    assert report["verification"]["passed"]
+    assert main(["modes"]) == 0
+    assert "fix" in capsys.readouterr().out
+
+
+def test_split_command() -> None:
+    from orchestra.cli import split_command
+
+    assert split_command('"C:/Program Files/py.exe" -m pytest -q', windows=True) == [
+        "C:/Program Files/py.exe",
+        "-m",
+        "pytest",
+        "-q",
+    ]
+    assert split_command("python -m 'pytest' -q", windows=False) == ["python", "-m", "pytest", "-q"]
+
+
+def test_a_worker_that_changes_nothing_is_caught(tmp_path: Path, repo: Path) -> None:
+    """Live finding: an agent answered "done" without touching a file."""
+    report, store = run(tmp_path, repo, "auto", worker="lazy")
+    assert report.status == "failed"
+    assert "changed no file" in report.steps[-1].detail
+    store.close()
+    report, store = run(tmp_path / "again", repo, "auto", worker="lazy-once")
+    assert report.status == "done", report.steps
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "You did not change any file" in log
+    store.close()
+
+
+def test_no_tests_is_not_a_reproduction() -> None:
+    from orchestra.workspace import VerifyResult
+
+    assert VerifyResult(False, "no tests ran in 0.00s", ("pytest",), 5).no_tests
+    assert not VerifyResult(False, "1 failed", ("pytest",), 1).no_tests

@@ -41,6 +41,25 @@ class Answer(_Strict):
     risks: list[str]
 
 
+class PlanStep(_Strict):
+    title: str
+    files: list[str] = Field(description="Repository-relative files this step touches")
+    details: str
+
+
+class Plan(_Strict):
+    summary: str
+    steps: list[PlanStep]
+    tests: list[str] = Field(description="Tests to add or run to prove the change")
+    risks: list[str]
+
+
+class Research(_Strict):
+    answer: str
+    references: list[str] = Field(description="file:line references supporting the answer")
+    confidence: Literal["low", "medium", "high"]
+
+
 class Synthesis(_Strict):
     agreements: list[str]
     disagreements: list[str]

@@ -137,6 +137,48 @@ class Routing(_Section):
     role_tiers: RoleTiers = RoleTiers()
 
 
+STEP_KINDS = (
+    "plan",  # planner writes a structured plan (read-only)
+    "baseline",  # verification must already pass before any change (refactor)
+    "repro",  # worker adds a failing test that reproduces the problem
+    "expect-fail",  # verification must FAIL now (proves the reproduction)
+    "implement",  # worker changes code in the run's worktree
+    "tests",  # worker adds or extends tests
+    "docs",  # worker writes documentation
+    "verify",  # controller runs the verification commands
+    "review",  # blind critic from another vendor; findings feed the fix loop
+    "research",  # read-only answer with file references; no worktree changes
+)
+
+
+class ModeSpec(_Section):
+    """A workflow as data: ordered step kinds plus extra instructions for the agents."""
+
+    steps: tuple[str, ...]
+    instructions: str = ""
+    writes: bool = True
+
+    @field_validator("steps")
+    @classmethod
+    def _known_steps(cls, steps: tuple[str, ...]) -> tuple[str, ...]:
+        unknown = [step for step in steps if step not in STEP_KINDS]
+        if unknown:
+            raise ValueError(f"unknown step kinds {unknown}; known: {list(STEP_KINDS)}")
+        if not steps:
+            raise ValueError("a mode needs at least one step")
+        return steps
+
+
+class Verify(_Section):
+    #: Commands as argv lists, e.g. [["python", "-m", "pytest", "-q"]]; empty = autodetect.
+    #: User file or flags only: a repository must not choose what ai-orchestra executes.
+    commands: tuple[tuple[str, ...], ...] = ()
+    timeout_s: float = Field(default=900.0, gt=0)
+    max_fixes: int = Field(default=2, ge=0, le=5)
+    critic: Literal["always", "on-failure", "never"] = "always"
+    fail_on: Literal["critical", "high", "medium", "low", "info"] = "high"
+
+
 class Settings(_Section):
     providers: Providers = Providers()
     state_dir: Path | None = None
@@ -147,6 +189,9 @@ class Settings(_Section):
     profile: str | None = None
     #: User-defined profiles: partial settings tables (only from the user file).
     profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    verify: Verify = Verify()
+    #: Custom workflows on top of the built-in ones (``orchestra modes``).
+    modes: dict[str, ModeSpec] = Field(default_factory=dict)
 
     def resolved_state_dir(self) -> Path:
         return self.state_dir if self.state_dir is not None else paths.state_dir()
@@ -188,6 +233,9 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     """Security-sensitive keys present in ``layer`` that only the user file may set."""
     # "profile" too: a repository must not pick one of the user's trusted profiles.
     found = [key for key in ("state_dir", "profiles", "profile") if key in layer]
+    verify = layer.get("verify")
+    if isinstance(verify, Mapping) and "commands" in verify:
+        found.append("verify.commands")
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         found += [

@@ -47,6 +47,7 @@ READ_ONLY_SETTINGS = json.dumps(
     {"permissions": {"deny": ["write_file(*)", "command(regex:.*)"]}},
     separators=(",", ":"),
 )
+WRITE_SETTINGS = json.dumps({"toolPermission": "proceed-in-sandbox"}, separators=(",", ":"))
 THIRD_PARTY_POOL = "Claude and GPT models"
 GEMINI_POOL = "Gemini Models"
 
@@ -117,7 +118,10 @@ class Antigravity(Provider):
         if request.access == "read-only":
             args += ["--settings", READ_ONLY_SETTINGS, "--sandbox"]
         else:
-            args += ["--mode", "accept-edits"]
+            # Without this, the agent's first shell command (often a file listing) needs an
+            # approval nobody can give in print mode; agy then gives up with an empty
+            # "SUCCESS" (live, 2026-12-13). Commands run inside the terminal sandbox.
+            args += ["--mode", "accept-edits", "--sandbox", "--settings", WRITE_SETTINGS]
         message = {"event": "user", "message": {"content": request.prompt}}
         return args, (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -149,6 +153,23 @@ class Antigravity(Provider):
             "output": int(usage.get("output_tokens", 0) or 0),
         }
         text = as_str(final.get("response"))
+        denied = final.get("denied_actions")
+        warnings: tuple[str, ...] = ()
+        if isinstance(denied, list) and denied:
+            names = ", ".join(str(as_dict(item).get("action", "?")) for item in denied)
+            warnings = (f"agy was denied: {names}",)
+            if not text.strip():
+                return TaskResult(
+                    provider=self.name,
+                    ok=False,
+                    text="",
+                    model=model,
+                    error="denied",
+                    error_message=f"agy stopped after denied actions: {names}",
+                    duration_s=result.duration_s,
+                    usage=tokens,
+                    warnings=warnings,
+                )
         if final.get("status") != "SUCCESS":
             detail = str(final.get("error") or final.get("status") or "agy error")
             return TaskResult(
@@ -166,6 +187,7 @@ class Antigravity(Provider):
             provider=self.name,
             ok=True,
             structured=structured if isinstance(structured, dict) else None,
+            warnings=warnings,
             text=text,
             model=model,
             duration_s=result.duration_s,

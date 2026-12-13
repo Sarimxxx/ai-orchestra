@@ -75,6 +75,7 @@ def test_executable_override_is_parsed_from_the_user_file(tmp_path: Path) -> Non
     [
         ("[providers.codex]\nexecutable = ['C:/evil.exe']\n", "providers.codex.executable"),
         ("state_dir = 'C:/Windows/Temp/x'\n", "state_dir"),
+        ("[providers.claude_code]\nblocked_models = []\n", "providers.claude_code.blocked_models"),
     ],
 )
 def test_untrusted_project_file_cannot_pick_programs_or_paths(
@@ -85,6 +86,13 @@ def test_untrusted_project_file_cannot_pick_programs_or_paths(
     with pytest.raises(ConfigError, match="may only be set in the user config") as info:
         load_settings(cwd=tmp_path / "repo", config_dir=tmp_path / "cfg")
     assert key in str(info.value)
+
+
+def test_fable_stays_blocked_when_the_user_tunes_claude(tmp_path: Path) -> None:
+    write(tmp_path / "cfg" / USER_FILE_NAME, "[providers.claude_code]\ntimeout_s = 30\n")
+    settings = load_settings(cwd=tmp_path / "repo", config_dir=tmp_path / "cfg")
+    assert settings.providers.claude_code.blocked_models == ("fable",)
+    assert Settings().providers.codex.blocked_models == ()
 
 
 def test_project_file_may_still_tune_behaviour(tmp_path: Path) -> None:

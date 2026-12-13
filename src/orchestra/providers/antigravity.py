@@ -1,0 +1,244 @@
+"""Google Antigravity CLI (``agy``) on a Google AI plan.
+
+Verified on agy 1.5.30 (2026-12-13):
+
+* ``-p`` takes the prompt as its value and ignores stdin, so runs use
+  ``--input-format stream-json --output-format stream-json`` with one
+  ``{"event":"user","message":{"content":...}}`` line on stdin, then EOF.
+* ``agy usage --json`` costs no tokens: ``command.data.groups[].buckets[]`` with
+  ``window`` (``5h``/``weekly``), ``remaining_fraction`` and ``reset_time``.
+* ``agy models`` prints ``slug<TAB>label``; the effort is part of the slug.
+* ``agy login --status`` prints ``Signed in as <account> (Google OAuth).``; the account
+  is never stored.
+* Read-only needs explicit ``permissions.deny`` rules (see ``READ_ONLY_SETTINGS``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from typing import Any, ClassVar
+
+from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
+from orchestra.core.process import ProcessResult
+from orchestra.providers.base import (
+    AuthStatus,
+    ModelInfo,
+    Provider,
+    ProviderError,
+    TaskRequest,
+    TaskResult,
+    as_dict,
+    as_str,
+    clamp_fraction,
+    classify_failure,
+    iter_json_lines,
+)
+
+_EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh)$")
+_LOGIN = re.compile(r"Signed in as .+? \((?P<method>[^)]+)\)", re.IGNORECASE)
+#: Read-only recipe. ``toolPermission: request-review`` is NOT enough: in print mode agy
+#: wrote files anyway (canary, 2026-12-13). Deny rules apply in every mode; with these the
+#: agent still reads files but every file write and shell command is refused. Re-verified
+#: by ``orchestra doctor --deep``.
+READ_ONLY_SETTINGS = json.dumps(
+    {"permissions": {"deny": ["write_file(*)", "command(regex:.*)"]}},
+    separators=(",", ":"),
+)
+THIRD_PARTY_POOL = "Claude and GPT models"
+GEMINI_POOL = "Gemini Models"
+
+
+class Antigravity(Provider):
+    name: ClassVar = "antigravity"
+    binary: ClassVar = "agy"
+    label: ClassVar = "Antigravity"
+    direct_quota: ClassVar = True
+    probe_model: ClassVar = "gemini-4-hydrogen-low"
+    default_model: ClassVar = "gemini-4-neon-medium"
+
+    def extra_env(self) -> dict[str, str]:
+        return {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+
+    async def auth_status(self) -> AuthStatus:
+        result = await self.call(["login", "--status"], timeout_s=60)
+        match = _LOGIN.search(result.stdout_text + result.stderr_text)
+        if not match:
+            return AuthStatus(
+                signed_in=False,
+                subscription=False,
+                method="none",
+                detail="agy reports no signed-in account",
+            )
+        method = match.group("method")
+        return AuthStatus(
+            signed_in=True, subscription=method.lower() == "google oauth", method=method
+        )
+
+    async def catalog(self) -> list[ModelInfo]:
+        result = await self.call(["models"], timeout_s=120)
+        if not result.ok:
+            raise ProviderError(classify_failure(result.stderr_text), result.stderr_text[:500])
+        return [
+            model for model in parse_models(result.stdout_text) if not self.is_blocked(model.id)
+        ]
+
+    async def quota(self) -> list[QuotaSnapshot]:
+        result = await self.call(["usage", "--json"], timeout_s=120)
+        try:
+            data = json.loads(result.stdout_text)
+        except json.JSONDecodeError as exc:
+            message = result.stderr_text.strip() or result.stdout_text.strip()
+            raise ProviderError(
+                classify_failure(message) if message else "invalid-output",
+                f"agy usage --json: {message[:500] or exc}",
+            ) from exc
+        return parse_usage(data)
+
+    def model_slug(self, request: TaskRequest) -> str:
+        model = request.model or self.default_model
+        if request.effort and not _EFFORT_SUFFIX.search(model):
+            return f"{model}-{request.effort}"
+        return model
+
+    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+        args = [
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            self.model_slug(request),
+        ]
+        if request.access == "read-only":
+            args += ["--settings", READ_ONLY_SETTINGS, "--sandbox"]
+        else:
+            args += ["--mode", "accept-edits"]
+        message = {"event": "user", "message": {"content": request.prompt}}
+        return args, (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
+        if result.killed:
+            return self.timeout_result(result, request)
+        model = self.model_slug(request)
+        final: dict[str, Any] | None = None
+        for event in iter_json_lines(result.stdout_text):
+            kind = event.get("event")
+            if kind == "result" and isinstance(event.get("result"), dict):
+                final = event["result"]
+            elif kind == "init" and isinstance(event.get("init"), dict):
+                model = str(event["init"].get("model") or model)
+        if final is None:
+            message = result.stderr_text.strip()
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text="",
+                model=model,
+                error=classify_failure(message) if message else "invalid-output",
+                error_message=message[:2000] or "no result event in agy output",
+                duration_s=result.duration_s,
+            )
+        usage = as_dict(final.get("usage"))
+        tokens = {
+            "input": int(usage.get("input_tokens", 0) or 0),
+            "output": int(usage.get("output_tokens", 0) or 0),
+        }
+        text = as_str(final.get("response"))
+        if final.get("status") != "SUCCESS":
+            detail = str(final.get("error") or final.get("status") or "agy error")
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text=text,
+                model=model,
+                error=classify_failure(detail),
+                error_message=detail[:2000],
+                duration_s=result.duration_s,
+                usage=tokens,
+            )
+        return TaskResult(
+            provider=self.name,
+            ok=True,
+            text=text,
+            model=model,
+            duration_s=result.duration_s,
+            usage=tokens,
+        )
+
+
+def pool_for(slug: str) -> str:
+    return THIRD_PARTY_POOL if slug.startswith(("claude", "gpt")) else GEMINI_POOL
+
+
+def parse_models(text: str) -> list[ModelInfo]:
+    models = []
+    for line in text.splitlines():
+        if "\t" not in line:
+            continue
+        slug, label = (part.strip() for part in line.split("\t", 1))
+        if not slug:
+            continue
+        match = _EFFORT_SUFFIX.search(slug)
+        models.append(
+            ModelInfo(
+                id=slug,
+                family=slug[: match.start()] if match else slug,
+                label=label or slug,
+                efforts=(match.group(1),) if match else (),
+                pool=pool_for(slug),
+            )
+        )
+    return models
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _window_kind(value: object) -> WindowKind:
+    return value if value in ("5h", "weekly") else "other"
+
+
+def parse_usage(data: dict[str, Any]) -> list[QuotaSnapshot]:
+    """``agy usage --json`` → one snapshot per quota group (pool)."""
+    if data.get("status") not in (None, "SUCCESS"):
+        message = str(data.get("error") or data.get("status"))
+        raise ProviderError(classify_failure(message), f"agy usage: {message}")
+    command = as_dict(data.get("command"))
+    payload = as_dict(command.get("data"))
+    snapshots = []
+    for group in payload.get("groups", []):
+        if not isinstance(group, dict) or not group.get("name"):
+            continue
+        windows = []
+        for bucket in group.get("buckets", []):
+            if not isinstance(bucket, dict):
+                continue
+            remaining = clamp_fraction(bucket.get("remaining_fraction"))
+            windows.append(
+                QuotaWindow(
+                    kind=_window_kind(bucket.get("window")),
+                    used_fraction=None if remaining is None else round(1.0 - remaining, 6),
+                    resets_at=_parse_time(bucket.get("reset_time")),
+                )
+            )
+        windows.sort(key=lambda w: {"5h": 0, "weekly": 1}.get(w.kind, 2))
+        snapshots.append(
+            QuotaSnapshot(
+                provider="antigravity",
+                pool=str(group["name"]),
+                windows=tuple(windows),
+                source="agy usage --json",
+            )
+        )
+    if not snapshots:
+        raise ProviderError("invalid-output", "agy usage --json: no quota groups in output")
+    return snapshots

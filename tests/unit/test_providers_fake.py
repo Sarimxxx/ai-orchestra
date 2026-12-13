@@ -1,0 +1,335 @@
+"""End to end through the real transport with fake CLIs (no network, no quota)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestra import service
+from orchestra.cli import main
+from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
+from orchestra.core.state import StateStore
+from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest
+
+FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
+BINARY = {ClaudeCode: "claude", Codex: "codex", Antigravity: "agy"}
+ALL = (ClaudeCode, Codex, Antigravity)
+
+
+def make(kind: type[Provider], scenario: str = "ok", **overrides: Any) -> Provider:
+    settings_type = ClaudeCodeSettings if kind is ClaudeCode else ProviderSettings
+    settings = settings_type(
+        executable=(sys.executable, str(FAKE), BINARY[kind], scenario),
+        timeout_s=overrides.pop("timeout_s", 60),
+        idle_timeout_s=overrides.pop("idle_timeout_s", 30),
+        **overrides,
+    )
+    return kind(settings)
+
+
+def run(provider: Provider, request: TaskRequest) -> Any:
+    return asyncio.run(provider.run(request))
+
+
+def payload(text: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(text)
+    return data
+
+
+@pytest.mark.parametrize("kind", ALL)
+def test_success_delivers_prompt_via_stdin_and_read_only_flags(
+    kind: type[Provider], tmp_path: Path
+) -> None:
+    prompt = "Проверь diff — «кавычки» & `backticks` | pipes " * 50
+    result = run(make(kind), TaskRequest(prompt=prompt, cwd=tmp_path))
+    assert result.ok, result.error_message
+    sent = payload(result.text)
+    assert sent["prompt"] == prompt, "prompt must arrive intact via stdin"
+    assert prompt not in " ".join(sent["argv"]), "prompt must never travel in argv"
+    argv = sent["argv"]
+    if kind is ClaudeCode:
+        assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
+        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert "--bare" not in argv
+        assert result.quota[0].windows[0].used_fraction == 0.25
+    elif kind is Codex:
+        assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert argv[-1] == "-"
+        assert "--oss" not in argv
+    else:
+        assert "--sandbox" in argv
+        assert "write_file(*)" in argv[argv.index("--settings") + 1]
+
+
+@pytest.mark.parametrize("kind", ALL)
+def test_write_access_flags(kind: type[Provider], tmp_path: Path) -> None:
+    request = TaskRequest(prompt="edit", cwd=tmp_path, access="workspace-write")
+    argv = payload(run(make(kind), request).text)["argv"]
+    if kind is ClaudeCode:
+        assert "Edit" in argv[argv.index("--tools") + 1]
+    elif kind is Codex:
+        assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+    else:
+        assert argv[argv.index("--mode") + 1] == "accept-edits"
+
+
+def test_model_and_effort_are_passed(tmp_path: Path) -> None:
+    codex_argv = payload(
+        run(make(Codex), TaskRequest("x", tmp_path, model="gpt-6-luna", effort="low")).text
+    )["argv"]
+    assert codex_argv[codex_argv.index("-m") + 1] == "gpt-6-luna"
+    assert 'model_reasoning_effort="low"' in codex_argv
+    agy_result = run(make(Antigravity), TaskRequest("x", tmp_path, model="gemini-4-neon",
+                                                    effort="high"))  # fmt: skip
+    assert agy_result.model == "gemini-4-neon-high"
+    claude_argv = payload(
+        run(make(ClaudeCode), TaskRequest("x", tmp_path, model="haiku", effort="low")).text
+    )["argv"]
+    assert claude_argv[claude_argv.index("--effort") + 1] == "low"
+
+
+@pytest.mark.parametrize("kind", ALL)
+def test_quota_errors_are_classified(kind: type[Provider], tmp_path: Path) -> None:
+    result = run(make(kind, "quota"), TaskRequest(prompt="x", cwd=tmp_path))
+    assert not result.ok
+    assert result.error == "quota"
+
+
+@pytest.mark.parametrize("kind", ALL)
+def test_garbage_output_is_invalid_not_success(kind: type[Provider], tmp_path: Path) -> None:
+    result = run(make(kind, "garbage"), TaskRequest(prompt="x", cwd=tmp_path))
+    assert not result.ok
+    assert result.error == "invalid-output"
+
+
+@pytest.mark.parametrize("kind", ALL)
+def test_hang_is_killed_by_idle_timeout(kind: type[Provider], tmp_path: Path) -> None:
+    provider = make(kind, "hang", idle_timeout_s=1.0)
+    result = run(provider, TaskRequest(prompt="x", cwd=tmp_path))
+    assert result.error == "timeout"
+    assert "no output" in (result.error_message or "")
+
+
+def test_fable_is_blocked_before_anything_runs(tmp_path: Path) -> None:
+    result = run(make(ClaudeCode), TaskRequest(prompt="x", cwd=tmp_path, model="fable"))
+    assert result.error == "policy"
+    assert "ADR 0002" in (result.error_message or "")
+    models = asyncio.run(make(ClaudeCode).catalog())
+    assert "fable" not in [m.id for m in models]
+
+
+def test_injection_in_model_name_is_refused(tmp_path: Path) -> None:
+    result = run(make(Codex), TaskRequest(prompt="x", cwd=tmp_path, model='x" --oss'))
+    assert result.error == "policy"
+
+
+def test_auth_status(tmp_path: Path) -> None:
+    for kind in ALL:
+        good = asyncio.run(make(kind).auth_status())
+        assert good.signed_in and good.subscription, kind
+        bad = asyncio.run(make(kind, "auth").auth_status())
+        assert not bad.subscription, kind
+    assert asyncio.run(make(ClaudeCode, "auth").auth_status()).method == "api_key"
+
+
+def test_direct_quota_and_catalogs() -> None:
+    codex = make(Codex)
+    snapshots, warnings = asyncio.run(codex.quota_report())
+    assert snapshots[0].windows[0].kind == "5h"
+    assert warnings == []
+    assert len(asyncio.run(codex.catalog())) == 3
+    agy = make(Antigravity)
+    assert [s.pool for s in asyncio.run(agy.quota())] == ["Gemini Models", "Claude and GPT models"]
+    assert len(asyncio.run(agy.catalog())) == 20
+    assert asyncio.run(make(ClaudeCode).quota()) == []
+
+
+def test_codex_quota_error_from_app_server() -> None:
+    from orchestra.providers import ProviderError
+
+    with pytest.raises(ProviderError) as info:
+        asyncio.run(make(Codex, "quota").quota())
+    assert info.value.kind == "quota"
+
+
+# ------------------------------------------------------------------ service layer
+def fake_settings(scenario: str = "ok") -> dict[str, Any]:
+    return {
+        name: make(kind, scenario).settings
+        for name, kind in (
+            ("claude-code", ClaudeCode),
+            ("codex", Codex),
+            ("antigravity", Antigravity),
+        )
+    }
+
+
+def fake_providers(scenario: str = "ok") -> dict[Any, Provider]:
+    return {kind.name: make(kind, scenario) for kind in ALL}
+
+
+def test_doctor_all_green_with_canary() -> None:
+    checks = asyncio.run(service.doctor(fake_providers(), deep=True))
+    failures = [c for c in checks if c.status == "fail"]
+    assert not failures, failures
+    assert {c.provider for c in checks if c.name == "read-only"} == {
+        "claude-code", "codex", "antigravity"
+    }  # fmt: skip
+    assert any(c.name == "overage" for c in checks)
+
+
+def test_doctor_catches_a_leaky_read_only_mode() -> None:
+    checks = asyncio.run(service.doctor({"codex": make(Codex, "leaky")}, deep=True))
+    [canary] = [c for c in checks if c.name == "read-only"]
+    assert canary.status == "fail"
+    assert "WROTE" in canary.detail
+
+
+def test_doctor_flags_api_key_login() -> None:
+    checks = asyncio.run(service.doctor({"claude-code": make(ClaudeCode, "auth")}))
+    [login] = [c for c in checks if c.name == "login"]
+    assert login.status == "fail"
+    assert "not a subscription" in login.detail
+
+
+def test_doctor_reports_missing_binary(tmp_path: Path) -> None:
+    provider = Codex(ProviderSettings(executable=(str(tmp_path / "missing.exe"),)))
+    checks = asyncio.run(service.doctor({"codex": provider}))
+    assert [c.status for c in checks if c.name == "binary"] == ["fail"]
+
+
+def test_ask_records_attempt_and_quota(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        result = asyncio.run(
+            service.ask(make(ClaudeCode), TaskRequest(prompt="hi", cwd=tmp_path), store)
+        )
+        assert result.ok
+        [attempt] = store.attempts(1)
+        assert (attempt.provider, attempt.outcome, attempt.role) == ("claude-code", "success",
+                                                                     "reader")  # fmt: skip
+        assert store.run_status(1) == "done"
+        [snapshot] = store.latest_quota("claude-code")
+        assert snapshot.source == "rate_limit_event"
+
+
+def test_collect_quota_mixes_live_and_cached(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        views = asyncio.run(service.collect_quota(fake_providers(), store))
+        claude = [v for v in views if v.provider == "claude-code"]
+        assert claude[0].snapshot is None and "run a task first" in (claude[0].error or "")
+        assert any(v.fresh for v in views if v.provider == "codex")
+        asyncio.run(service.ask(make(ClaudeCode), TaskRequest("hi", tmp_path), store))
+        views = asyncio.run(service.collect_quota(fake_providers(), store))
+        claude = [v for v in views if v.provider == "claude-code"]
+        assert claude[0].snapshot is not None and not claude[0].fresh
+
+
+def test_build_providers_respects_enabled_and_filters() -> None:
+    settings = Settings.model_validate({"providers": {"codex": {"enabled": False}}})
+    assert set(service.build_providers(settings)) == {"claude-code", "antigravity"}
+    assert set(service.build_providers(settings, only=["antigravity"])) == {"antigravity"}
+    with pytest.raises(Exception, match="unknown provider"):
+        service.build_providers(settings, only=["gemini-cli"])
+
+
+def test_describe_and_humanize() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from orchestra.core.models import QuotaSnapshot, QuotaWindow
+
+    now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+    snapshot = QuotaSnapshot(
+        provider="codex",
+        pool="codex",
+        windows=(
+            QuotaWindow(kind="5h", used_fraction=0.25, resets_at=now + timedelta(minutes=95)),
+            QuotaWindow(kind="weekly"),
+        ),
+        observed_at=now,
+        source="t",
+    )
+    text = service.describe(snapshot, now=now)
+    assert "codex 5h: 25% used, resets in 1h 35m" in text
+    assert "weekly: unknown" in text
+    assert service.humanize(now - timedelta(seconds=1), now) == "now"
+    assert service.humanize(now + timedelta(days=2, hours=3), now) == "2d 3h"
+    assert service.humanize(now + timedelta(minutes=7), now) == "7m"
+
+
+# ------------------------------------------------------------------------ CLI
+@pytest.fixture
+def fake_config(tmp_path: Path) -> Path:
+    lines = []
+    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+        lines += [
+            f"[providers.{section}]",
+            f"executable = ['{sys.executable}', '{FAKE}', '{binary}', 'ok']",
+            "idle_timeout_s = 30",
+        ]
+    path = tmp_path / "config" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_cli_doctor_status_ask(
+    fake_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["doctor", "--deep"]) == 0
+    out = capsys.readouterr().out
+    assert "read-only" in out and "FAIL" not in out
+
+    assert main(["doctor", "--json", "--provider", "codex"]) == 0
+    checks = json.loads(capsys.readouterr().out)
+    assert {c["provider"] for c in checks} == {"*", "codex"}
+
+    assert main(["ask", "--provider", "codex", "--cwd", str(tmp_path), "--json", "hello"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and json.loads(result["text"])["prompt"] == "hello"
+
+    assert main(["ask", "--provider", "claude-code", "--cwd", str(tmp_path), "hi"]) == 0
+    assert json.loads(capsys.readouterr().out)["prompt"] == "hi"
+
+    assert main(["status"]) == 0
+    status = capsys.readouterr().out
+    assert "Gemini Models" in status and "claude-code" in status
+
+    assert main(["status", "--json"]) == 0
+    assert {v["provider"] for v in json.loads(capsys.readouterr().out)} == {
+        "claude-code", "codex", "antigravity"
+    }  # fmt: skip
+
+
+def test_cli_ask_failure_and_policy(
+    fake_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(["ask", "--provider", "claude-code", "--model", "fable", "--cwd", str(tmp_path),
+                 "x"])  # fmt: skip
+    assert code == 1
+    assert "policy" in capsys.readouterr().err
+
+
+def test_cli_ask_reads_stdin(
+    fake_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("из stdin"))
+    assert main(["ask", "--provider", "antigravity", "--cwd", str(tmp_path), "-"]) == 0
+    assert json.loads(capsys.readouterr().out)["prompt"] == "из stdin"
+
+
+def test_cli_ask_without_prompt_is_an_error(
+    fake_config: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("   "))
+    assert main(["ask", "--provider", "codex"]) == 2
+    assert "empty prompt" in capsys.readouterr().err

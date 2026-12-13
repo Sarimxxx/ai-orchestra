@@ -6,7 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
+### Added — phase 2: providers and telemetry
+- Providers for Claude Code, Codex and Antigravity: subscription check, live model
+  catalog, zero-cost quota (Codex app-server, `agy usage --json`; Claude from
+  `rate_limit_event`), runs with prompts on stdin, read-only and workspace-write access,
+  normalized errors (`quota`, `auth`, `timeout`, `invalid-output`, `policy`, …).
+- `ProcessSession`: supervised long-lived child for JSON-RPC (same Job Object guarantees).
+- `orchestra doctor [--deep]` (binaries, versions, subscription logins, quota, overflow
+  warnings, read-only canary), `orchestra status`, `orchestra ask`.
+- Policy: `blocked_models` (Fable on Claude Pro by default), safe-token validation of
+  model/effort names; attempts and quota snapshots recorded in the state store.
+- Contract fixtures captured from the real CLIs; fake CLIs for end-to-end tests.
+
+### Fixed
+- Antigravity read-only: `request-review` did not stop writes in print mode (caught by
+  the canary); now enforced with `permissions.deny` rules.
+- `blocked_models` is user-config-only, so a repository cannot unblock paid models.
+
+### Added — phase 1: foundation
 - Phase 1 foundation: process transport (native executables only, prompts via stdin,
   Windows Job Object / POSIX session tree kill, wall-clock and idle timeouts, bounded
   output), executable resolver that maps npm shims to native binaries, child-environment

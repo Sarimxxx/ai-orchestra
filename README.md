@@ -1,7 +1,13 @@
 # ai-orchestra
 
-> **Status: pre-alpha, under active development (phase 1 of 8 — foundation).**
-> Nothing here is ready for daily use yet.
+> **Status: pre-alpha, under active development (phase 2 of 8 — providers).**
+> `orchestra doctor`, `status` and `ask` work; routing and verify-first runs come next.
+
+```powershell
+orchestra doctor --deep   # binaries, subscription logins, quota, read-only canary
+orchestra status          # live quota of every subscription pool
+orchestra ask --provider codex --model gpt-6-luna "Explain this repo in one paragraph"
+```
 
 ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs —
 Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`) — running

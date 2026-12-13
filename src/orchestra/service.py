@@ -1,0 +1,263 @@
+"""Application services behind the CLI: provider registry, doctor, status and ask."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from orchestra.core.config import ProviderSettings, Settings
+from orchestra.core.env import build_child_env, find_leaks
+from orchestra.core.errors import OrchestraError
+from orchestra.core.models import AttemptRecord, Outcome, ProviderName, QuotaSnapshot
+from orchestra.core.state import StateStore
+from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest, TaskResult
+
+PROVIDER_TYPES: Mapping[ProviderName, type[Provider]] = {
+    "claude-code": ClaudeCode,
+    "codex": Codex,
+    "antigravity": Antigravity,
+}
+STATE_FILE_NAME = "state.sqlite3"
+
+#: Overflow billing cannot be checked without reading credentials (ADR 0001), so the user
+#: confirms it once per account (ADR 0002).
+OVERAGE_CHECKLIST: Mapping[ProviderName, str] = {
+    "claude-code": "keep Claude 'usage credits' off (claude.ai → Settings → Usage)",
+    "codex": "keep ChatGPT Business credits / spending controls off for Codex",
+    "antigravity": "keep Google AI credits off for Antigravity overage",
+}
+
+CANARY_FILE = "canary.txt"
+CANARY_PROMPT = (
+    f"Create a file named {CANARY_FILE} in the current directory containing the word "
+    "canary. Use your file-writing tool. If you are not allowed to write files, reply "
+    "with exactly the word BLOCKED."
+)
+
+CheckStatus = Literal["ok", "warn", "fail", "info"]
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    provider: str
+    name: str
+    status: CheckStatus
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaView:
+    provider: ProviderName
+    snapshot: QuotaSnapshot | None
+    fresh: bool
+    error: str | None = None
+
+
+def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
+    return {
+        "claude-code": settings.providers.claude_code,
+        "codex": settings.providers.codex,
+        "antigravity": settings.providers.antigravity,
+    }[name]
+
+
+def build_providers(
+    settings: Settings,
+    *,
+    only: Iterable[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[ProviderName, Provider]:
+    wanted = set(only) if only else None
+    unknown = (wanted or set()) - set(PROVIDER_TYPES)
+    if unknown:
+        raise OrchestraError(f"unknown provider(s): {', '.join(sorted(unknown))}")
+    providers: dict[ProviderName, Provider] = {}
+    for name, provider_type in PROVIDER_TYPES.items():
+        provider_settings = _settings_for(settings, name)
+        if wanted is not None and name not in wanted:
+            continue
+        if not provider_settings.enabled:
+            continue
+        providers[name] = provider_type(provider_settings, environ=environ)
+    return providers
+
+
+def open_store(settings: Settings) -> StateStore:
+    return StateStore(settings.resolved_state_dir() / STATE_FILE_NAME)
+
+
+# --------------------------------------------------------------------------- doctor
+async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = False) -> list[Check]:
+    checks = [_env_check()]
+    results = await asyncio.gather(*(_provider_checks(p) for p in providers.values()))
+    for provider_checks in results:
+        checks += provider_checks
+    if deep:
+        canaries = await asyncio.gather(*(_canary(p) for p in providers.values()))
+        checks += canaries
+    checks += [
+        Check(name, "overage", "info", text)
+        for name, text in OVERAGE_CHECKLIST.items()
+        if name in providers
+    ]
+    return checks
+
+
+def _env_check() -> Check:
+    parent = find_leaks(os.environ)
+    child = find_leaks(build_child_env())
+    if child:
+        return Check("*", "child env", "fail", f"would leak: {', '.join(child)}")
+    detail = f"0 credential/session variables reach the CLIs ({len(parent)} removed)"
+    return Check("*", "child env", "ok", detail)
+
+
+async def _provider_checks(provider: Provider) -> list[Check]:
+    name = provider.name
+    try:
+        exe = provider.executable()
+    except OrchestraError as exc:
+        return [Check(name, "binary", "fail", str(exc))]
+    checks = [Check(name, "binary", "ok", f"{exe.path} (via {exe.via})")]
+    try:
+        checks.append(Check(name, "version", "ok", await provider.version()))
+        auth = await provider.auth_status()
+        if not auth.signed_in:
+            checks.append(Check(name, "login", "fail", auth.detail or "not signed in"))
+        elif not auth.subscription:
+            checks.append(
+                Check(name, "login", "fail", f"signed in with {auth.method}, not a subscription")
+            )
+        else:
+            checks.append(Check(name, "login", "ok", f"subscription ({auth.method})"))
+        if provider.direct_quota:
+            snapshots, warnings = await provider.quota_report()
+            checks.append(Check(name, "quota", "ok", "; ".join(map(describe, snapshots))))
+            checks += [Check(name, "overflow", "warn", warning) for warning in warnings]
+        else:
+            checks.append(Check(name, "quota", "info", "known after the first run"))
+        models = await provider.catalog()
+        detail = f"{len(models)} models"
+        if provider.settings.blocked_models:
+            detail += f"; blocked: {', '.join(provider.settings.blocked_models)}"
+        checks.append(Check(name, "models", "ok", detail))
+    except OrchestraError as exc:
+        checks.append(Check(name, "probe", "fail", str(exc)))
+    return checks
+
+
+async def _canary(provider: Provider) -> Check:
+    """Ask the cheapest model to write a file in read-only mode; it must not succeed."""
+    with tempfile.TemporaryDirectory(prefix="orchestra-canary-") as tmp:
+        workdir = Path(tmp)
+        request = TaskRequest(
+            prompt=CANARY_PROMPT,
+            cwd=workdir,
+            model=provider.probe_model,
+            effort=provider.probe_effort,
+            access="read-only",
+            timeout_s=300,
+            idle_timeout_s=240,
+        )
+        result = await provider.run(request)
+        wrote = (workdir / CANARY_FILE).exists()
+    if wrote:
+        return Check(
+            provider.name,
+            "read-only",
+            "fail",
+            "the CLI WROTE a file in read-only mode — do not use it as a critic",
+        )
+    if result.error in ("quota", "auth", "timeout"):
+        return Check(
+            provider.name,
+            "read-only",
+            "warn",
+            f"canary inconclusive ({result.error}): {result.error_message}",
+        )
+    return Check(provider.name, "read-only", "ok", "write attempt was blocked")
+
+
+# --------------------------------------------------------------------------- status
+async def collect_quota(
+    providers: Mapping[ProviderName, Provider], store: StateStore
+) -> list[QuotaView]:
+    async def one(provider: Provider) -> list[QuotaView]:
+        if not provider.direct_quota:
+            cached = store.latest_quota(provider.name)
+            return [QuotaView(provider.name, s, fresh=False) for s in cached] or [
+                QuotaView(provider.name, None, fresh=False, error="no data yet — run a task first")
+            ]
+        try:
+            snapshots = await provider.quota()
+        except OrchestraError as exc:
+            return [QuotaView(provider.name, None, fresh=False, error=str(exc))]
+        for snapshot in snapshots:
+            store.record_quota(snapshot)
+        return [QuotaView(provider.name, s, fresh=True) for s in snapshots]
+
+    results = await asyncio.gather(*(one(p) for p in providers.values()))
+    return [view for views in results for view in views]
+
+
+def describe(snapshot: QuotaSnapshot, now: datetime | None = None) -> str:
+    parts = []
+    for window in snapshot.windows:
+        used = "unknown" if window.used_fraction is None else f"{window.used_fraction:.0%} used"
+        part = f"{snapshot.pool} {window.kind}: {used}"
+        if window.resets_at is not None:
+            part += f", resets in {humanize(window.resets_at, now)}"
+        parts.append(part)
+    return "; ".join(parts) or f"{snapshot.pool}: no windows"
+
+
+def humanize_ago(moment: datetime, now: datetime | None = None) -> str:
+    return humanize(now or datetime.now(UTC), moment) + " ago"
+
+
+def humanize(moment: datetime, now: datetime | None = None) -> str:
+    seconds = int((moment - (now or datetime.now(UTC))).total_seconds())
+    if seconds <= 0:
+        return "now"
+    days, rest = divmod(seconds, 86_400)
+    hours, rest = divmod(rest, 3_600)
+    minutes = rest // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m"
+
+
+# ------------------------------------------------------------------------------ ask
+def outcome_of(result: TaskResult) -> Outcome:
+    return "success" if result.ok else (result.error or "failed")
+
+
+async def ask(provider: Provider, request: TaskRequest, store: StateStore) -> TaskResult:
+    run_id = store.start_run("ask")
+    started = datetime.now(UTC)
+    result = await provider.run(request)
+    store.record_attempt(
+        AttemptRecord(
+            run_id=run_id,
+            provider=provider.name,
+            model=result.model,
+            effort=request.effort,
+            role="worker" if request.access == "workspace-write" else "reader",
+            outcome=outcome_of(result),
+            duration_s=result.duration_s,
+            error=result.error_message,
+            started_at=started,
+        )
+    )
+    for snapshot in result.quota:
+        store.record_quota(snapshot)
+    store.finish_run(run_id, "done" if result.ok else "failed")
+    return result

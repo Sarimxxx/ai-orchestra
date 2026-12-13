@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,9 +150,32 @@ async def project_python(repo: Path) -> Path:
     """
     for candidate in (repo / ".venv" / "Scripts" / "python.exe", repo / ".venv" / "bin" / "python"):
         if candidate.is_file():
-            tracked = await git(repo, "ls-files", "--error-unmatch", "--", ".venv")
-            return Path(sys.executable) if tracked.ok else candidate
+            # Case-insensitive (".VENV" is ".venv" on Windows) and fail-closed: any git
+            # error counts as "shipped by the repository".
+            listed = await git(repo, "ls-files", "-z", "--", ":(icase).venv")
+            trusted = listed.ok and not listed.stdout.strip(b"\0")
+            return candidate if trusted else Path(sys.executable)
     return Path(sys.executable)
+
+
+def which_on_path(name: str, environ: dict[str, str] | None = None) -> Path | None:
+    """``shutil.which`` without the Windows quirk of searching the current directory first
+    (it does so even with an explicit ``path``): only absolute PATH entries are used."""
+    env = os.environ if environ is None else environ
+    if Path(name).name != name:
+        return None  # no relative paths like ./tool or sub/tool
+    suffixes = [""]
+    if sys.platform == "win32" and not Path(name).suffix:
+        suffixes = [ext.lower() for ext in env.get("PATHEXT", ".EXE").split(";") if ext]
+    for entry in env.get("PATH", "").split(os.pathsep):
+        directory = Path(entry.strip().strip('"'))
+        if not entry.strip() or not directory.is_absolute():
+            continue
+        for suffix in suffixes:
+            candidate = directory / f"{name}{suffix}"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 def _resolve_argv(command: Sequence[str], forbidden_roots: Sequence[Path]) -> tuple[str, ...]:
@@ -167,19 +191,14 @@ def _resolve_argv(command: Sequence[str], forbidden_roots: Sequence[Path]) -> tu
     head = Path(command[0])
     if head.is_absolute():
         return (str(head), *command[1:])
-    search = os.pathsep.join(
-        entry
-        for entry in os.environ.get("PATH", "").split(os.pathsep)
-        if entry.strip() and Path(entry.strip().strip('"')).is_absolute()
-    )
-    found = shutil.which(command[0], path=search)
+    found = which_on_path(command[0])
     if found is None:
         raise OrchestraError(f"verification command not found on PATH: {command[0]!r}")
     resolved = Path(found).resolve()
     for root in forbidden_roots:
         if resolved.is_relative_to(root.resolve()):
             raise OrchestraError(f"refusing to run {resolved}: it lives inside the repository")
-    return (found, *command[1:])
+    return (str(found), *command[1:])
 
 
 async def verify(
@@ -196,9 +215,26 @@ async def verify(
     """
     if not commands:
         return VerifyResult(True, "(no verification commands configured or detected)", ())
-    env = build_child_env(
-        extra={"PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}"}
-    )
+    with tempfile.TemporaryDirectory(prefix="orchestra-pyc-") as pycache:
+        # A fresh bytecode cache per check: an agent can rewrite a file within the same
+        # second at the same size, and Python would then run the stale .pyc (seen in CI).
+        env = build_child_env(
+            extra={
+                "PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}",
+                "PYTHONPYCACHEPREFIX": pycache,
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+        return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
+
+
+async def _run_checks(
+    workspace_path: Path,
+    commands: Sequence[Sequence[str]],
+    env: dict[str, str],
+    timeout_s: float,
+    forbidden_roots: Sequence[Path],
+) -> VerifyResult:
     log_parts: list[str] = []
     shown: list[str] = []
     for command in commands:

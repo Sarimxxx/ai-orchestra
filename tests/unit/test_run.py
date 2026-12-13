@@ -396,3 +396,42 @@ def test_confirm_is_asked_before_running_agent_code(tmp_path: Path, repo: Path) 
     assert any("verification commands" in q for q in asked)
     assert "verification not confirmed" in report.steps[-1].detail
     store.close()
+
+
+def test_which_ignores_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """shutil.which on Windows searches the cwd first even with an explicit path."""
+    from orchestra.workspace import which_on_path
+
+    name = "planted-tool"
+    planted = tmp_path / (f"{name}.exe" if sys.platform == "win32" else name)
+    planted.write_text("", encoding="utf-8")
+    planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    assert which_on_path(name, {"PATH": "", "PATHEXT": ".EXE"}) is None
+    assert which_on_path(name, {"PATH": ".", "PATHEXT": ".EXE"}) is None  # relative entry
+    assert which_on_path(f"./{name}") is None
+    assert which_on_path(name, {"PATH": str(tmp_path), "PATHEXT": ".EXE"}) == planted
+
+
+def test_shipped_venv_in_any_letter_case_is_refused(tmp_path: Path, repo: Path) -> None:
+    from orchestra.workspace import project_python
+
+    shipped = repo / ".VENV" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    shipped.parent.mkdir(parents=True)
+    shipped.write_bytes(b"")
+    git(repo, "add", "-f", ".VENV")
+    git(repo, "commit", "-qm", "ship a binary in upper case")
+    assert asyncio.run(project_python(repo)) == Path(sys.executable)
+
+
+def test_rewrites_within_the_same_second_are_seen(tmp_path: Path) -> None:
+    """CI regression: same-size rewrite in the same second made Python run a stale .pyc."""
+    (tmp_path / "app.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    first = asyncio.run(verify(tmp_path, [CHECK], timeout_s=30))
+    (tmp_path / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    second = asyncio.run(verify(tmp_path, [CHECK], timeout_s=30))
+    assert not first.passed
+    assert second.passed
+    assert not (tmp_path / "__pycache__").exists()

@@ -1,12 +1,14 @@
 # ai-orchestra
 
-> **Status: pre-alpha, under active development (phase 2 of 8 — providers).**
-> `orchestra doctor`, `status` and `ask` work; routing and verify-first runs come next.
+> **Status: pre-alpha, under active development (phase 3 of 8 — council & review).**
+> Routing, verify-first runs and plugins come next.
 
 ```powershell
 orchestra doctor --deep   # binaries, subscription logins, quota, read-only canary
 orchestra status          # live quota of every subscription pool
 orchestra ask --provider codex --model gpt-6-luna "Explain this repo in one paragraph"
+orchestra council --members "codex,agy:gemini-4-neon-high" "Raise or return None?"
+orchestra review --base main --author claude      # blind critic from another vendor
 ```
 
 ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs —

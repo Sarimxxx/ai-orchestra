@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
@@ -102,7 +103,7 @@ class Antigravity(Provider):
             return f"{model}-{request.effort}"
         return model
 
-    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+    def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         args = [
             "--input-format",
             "stream-json",
@@ -111,6 +112,8 @@ class Antigravity(Provider):
             "--model",
             self.model_slug(request),
         ]
+        if request.json_schema is not None:
+            args += ["--json-schema", json.dumps(request.json_schema, separators=(",", ":"))]
         if request.access == "read-only":
             args += ["--settings", READ_ONLY_SETTINGS, "--sandbox"]
         else:
@@ -158,9 +161,11 @@ class Antigravity(Provider):
                 duration_s=result.duration_s,
                 usage=tokens,
             )
+        structured = final.get("structured_output")
         return TaskResult(
             provider=self.name,
             ok=True,
+            structured=structured if isinstance(structured, dict) else None,
             text=text,
             model=model,
             duration_s=result.duration_s,

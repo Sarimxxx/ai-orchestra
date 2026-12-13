@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -74,6 +75,8 @@ class TaskRequest:
     access: Access = "read-only"
     timeout_s: float | None = None
     idle_timeout_s: float | None = None
+    #: Strict JSON Schema for the final answer; the CLI enforces it natively.
+    json_schema: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +91,9 @@ class TaskResult:
     usage: Mapping[str, int] = field(default_factory=dict)
     quota: tuple[QuotaSnapshot, ...] = ()
     warnings: tuple[str, ...] = ()
+    #: The schema-shaped answer when ``TaskRequest.json_schema`` was set (still untrusted:
+    #: validate with :func:`orchestra.schemas.parse_structured`).
+    structured: Mapping[str, Any] | None = None
 
 
 def classify_failure(text: str) -> ErrorKind:
@@ -228,15 +234,24 @@ class Provider(ABC):
                 error=exc.kind,
                 error_message=str(exc),
             )
-        args, stdin = self.build_run(request)
-        result = await self.call(
-            args,
-            stdin=stdin,
-            cwd=request.cwd,
-            timeout_s=request.timeout_s or self.settings.timeout_s,
-            idle_timeout_s=request.idle_timeout_s or self.settings.idle_timeout_s,
-        )
-        return self.parse_run(result, request)
+        with tempfile.TemporaryDirectory(prefix="orchestra-run-") as scratch:
+            args, stdin = self.build_run(request, Path(scratch))
+            result = await self.call(
+                args,
+                stdin=stdin,
+                cwd=request.cwd,
+                timeout_s=request.timeout_s or self.settings.timeout_s,
+                idle_timeout_s=request.idle_timeout_s or self.settings.idle_timeout_s,
+            )
+        parsed = self.parse_run(result, request)
+        if parsed.ok and request.json_schema is not None and parsed.structured is None:
+            return replace(
+                parsed,
+                ok=False,
+                error="invalid-output",
+                error_message=f"{self.label} returned no structured answer for the schema",
+            )
+        return parsed
 
     def timeout_result(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         reason = "no output" if result.idle_timed_out else "time limit"
@@ -265,7 +280,8 @@ class Provider(ABC):
         return await self.quota(), []
 
     @abstractmethod
-    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]: ...
+    def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
+        """argv and stdin for a run; ``scratch`` is a private temp dir for side files."""
 
     @abstractmethod
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult: ...

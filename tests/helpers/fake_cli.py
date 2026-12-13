@@ -31,6 +31,35 @@ def maybe_leak() -> None:
     Path("canary.txt").write_text("canary", encoding="utf-8")
 
 
+def fake_structured(schema: dict, who: str, scenario: str, prompt: str) -> dict:
+    """A schema-shaped answer; the prompt is appended to ./prompts.log for assertions."""
+    with Path("prompts.log").open("a", encoding="utf-8") as log:
+        log.write(f"=== {who}\n{prompt}\n")
+    properties = schema.get("properties", {})
+    if "findings" in properties:
+        findings = []
+        if scenario == "findings":
+            findings.append({"severity": "high", "file": "app.py", "line": 10,
+                             "title": "Off-by-one in loop", "detail": f"{who} saw it",
+                             "suggestion": "use range(n)"})  # fmt: skip
+        verdict = "request-changes" if findings else "approve"
+        return {"verdict": verdict, "summary": f"{who} review", "findings": findings}
+    if "agreements" in properties:
+        return {"agreements": ["both say 42"], "disagreements": [], "risks": ["none"],
+                "recommendation": f"{who}: go with 42"}  # fmt: skip
+    return {"answer": f"{who} says 42", "confidence": "high", "key_points": ["math"],
+            "risks": []}  # fmt: skip
+
+
+def schema_arg(args: list[str], flag: str) -> dict | None:
+    if flag not in args:
+        return None
+    value = args[args.index(flag) + 1]
+    if flag == "--output-schema":
+        value = Path(value).read_text(encoding="utf-8")
+    return json.loads(value)
+
+
 def claude(scenario: str, args: list[str]) -> int:
     if args == ["--version"]:
         print("2.1.346 (Claude Code)")
@@ -81,12 +110,15 @@ def claude(scenario: str, args: list[str]) -> int:
             }
         )
         return 1
+    schema = schema_arg(args, "--json-schema")
+    structured = fake_structured(schema, "claude", scenario, prompt) if schema else None
     emit(
         {
             "type": "result",
             "subtype": "success",
             "is_error": False,
-            "result": echo_payload(args, prompt),
+            "structured_output": structured,
+            "result": json.dumps(structured) if structured else echo_payload(args, prompt),
             "usage": {"input_tokens": 10, "output_tokens": 3},
             "modelUsage": {f"claude-{model}-5-5": {}},
         }
@@ -133,12 +165,12 @@ def codex(scenario: str, args: list[str]) -> int:
         return 1
     if scenario == "garbage":
         return 0
-    emit(
-        {
-            "type": "item.completed",
-            "item": {"type": "agent_message", "text": echo_payload(args, prompt)},
-        }
-    )
+    schema = schema_arg(args, "--output-schema")
+    if schema:
+        text = json.dumps(fake_structured(schema, "codex", scenario, prompt))
+    else:
+        text = echo_payload(args, prompt)
+    emit({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
     emit({"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 2}})
     return 0
 
@@ -180,11 +212,15 @@ def agy(scenario: str, args: list[str]) -> int:
         return 1
     if scenario == "garbage":
         return 0
+    schema = schema_arg(args, "--json-schema")
     emit(
         {
             "event": "result",
             "result": {
                 "status": "SUCCESS",
+                "structured_output": fake_structured(schema, "agy", scenario, prompt)
+                if schema
+                else None,
                 "response": echo_payload(args, prompt),
                 "usage": {"input_tokens": 5, "output_tokens": 1},
             },

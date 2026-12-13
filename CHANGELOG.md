@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 3: council and review
+- `orchestra council`: independent answers from several agents (any `provider:model@effort`),
+  anonymized synthesis, no debate rounds (ADR 0004).
+- `orchestra review`: blind critics from a different vendor than the author read spec,
+  diff (`git diff`, `--base`, `--staged`, `--diff-file`) and test log; findings merged by
+  location with agreement shown; `--fail-on` exit code for CI.
+- Structured output through all three CLIs (`--json-schema` / `--output-schema`), strict
+  schemas generated from pydantic models and validated (ADR 0005).
+- Prompt hardening: untrusted text fenced in random-boundary data blocks, invisible and
+  bidi characters removed.
+- Roles `provider[:model][@effort]` with aliases (claude, codex, agy/gemini).
+
 ### Added — phase 2: providers and telemetry
 - Providers for Claude Code, Codex and Antigravity: subscription check, live model
   catalog, zero-cost quota (Codex app-server, `agy usage --json`; Claude from

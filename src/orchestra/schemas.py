@@ -1,0 +1,102 @@
+"""Structured answers exchanged with the agents (ADR 0005).
+
+One pydantic model is the single source of truth: it produces the JSON Schema handed to
+the CLI (``--json-schema`` / ``--output-schema``) and validates what comes back. Agent
+output is untrusted data, so nothing is used before it passes validation.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+Severity = Literal["critical", "high", "medium", "low", "info"]
+SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Finding(_Strict):
+    severity: Severity
+    file: str = Field(description="Repository-relative path, or empty if not file-specific")
+    line: int = Field(description="1-based line in the new version, or 0 if unknown")
+    title: str = Field(description="One-line summary of the problem")
+    detail: str = Field(description="Why it is wrong and what breaks")
+    suggestion: str = Field(description="Concrete fix")
+
+
+class Review(_Strict):
+    verdict: Literal["approve", "request-changes"]
+    summary: str
+    findings: list[Finding]
+
+
+class Answer(_Strict):
+    answer: str
+    confidence: Literal["low", "medium", "high"]
+    key_points: list[str]
+    risks: list[str]
+
+
+class Synthesis(_Strict):
+    agreements: list[str]
+    disagreements: list[str]
+    risks: list[str]
+    recommendation: str
+
+
+def strict_json_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """JSON Schema accepted by all three CLIs' strict structured-output modes.
+
+    Every property is required, no extra properties anywhere, no defaults, and nested
+    models are inlined (some validators reject ``$ref``).
+    """
+    schema = model.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def fix(node: Any) -> Any:
+        if isinstance(node, list):
+            return [fix(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            return fix(definitions[node["$ref"].split("/")[-1]])
+        cleaned: dict[str, Any] = {}
+        for key, value in node.items():
+            if key in ("default", "title"):
+                continue  # schema metadata, not data
+            if key == "properties" and isinstance(value, dict):
+                # Keys here are field names — a field may itself be called "title".
+                cleaned[key] = {name: fix(sub) for name, sub in value.items()}
+            else:
+                cleaned[key] = fix(value)
+        if cleaned.get("type") == "object" and "properties" in cleaned:
+            cleaned["additionalProperties"] = False
+            cleaned["required"] = list(cleaned["properties"])
+        return cleaned
+
+    result: dict[str, Any] = fix(schema)
+    return result
+
+
+_Model = TypeVar("_Model", bound=BaseModel)
+
+
+def parse_structured(model: type[_Model], data: object) -> _Model | None:
+    """Validate agent output; ``None`` if it does not match the schema."""
+    return validate_structured(model, data)[0]
+
+
+def validate_structured(model: type[_Model], data: object) -> tuple[_Model | None, str | None]:
+    """Validate agent output; on failure also return a short reason for the user."""
+    try:
+        return model.model_validate(data), None
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or '<root>'}: {error['msg']}"
+            for error in exc.errors()[:3]
+        )
+        return None, f"answer did not match the {model.__name__} schema ({problems})"

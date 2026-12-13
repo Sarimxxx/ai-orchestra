@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +17,11 @@ from orchestra.core.env import build_child_env, find_leaks
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import AttemptRecord, Outcome, ProviderName, QuotaSnapshot
 from orchestra.core.state import StateStore
+from orchestra.modes.common import Recorder
+from orchestra.modes.council import CouncilResult, run_council
+from orchestra.modes.review import ReviewReport, run_review
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest, TaskResult
+from orchestra.roles import RoleSpec
 
 PROVIDER_TYPES: Mapping[ProviderName, type[Provider]] = {
     "claude-code": ClaudeCode,
@@ -276,24 +280,103 @@ def outcome_of(result: TaskResult) -> Outcome:
     return "success" if result.ok else (result.error or "failed")
 
 
+def make_recorder(store: StateStore, run_id: int) -> Recorder:
+    """Persist every agent call of a run: attempt row + any quota it revealed."""
+
+    def record(role: str, provider: Provider, request: TaskRequest, result: TaskResult) -> None:
+        store.record_attempt(
+            AttemptRecord(
+                run_id=run_id,
+                provider=provider.name,
+                model=result.model,
+                effort=request.effort,
+                role=role,
+                outcome=outcome_of(result),
+                duration_s=result.duration_s,
+                error=result.error_message,
+                started_at=datetime.now(UTC) - timedelta(seconds=result.duration_s),
+            )
+        )
+        for snapshot in result.quota:
+            store.record_quota(snapshot)
+
+    return record
+
+
 async def ask(provider: Provider, request: TaskRequest, store: StateStore) -> TaskResult:
     run_id = store.start_run("ask")
-    started = datetime.now(UTC)
     result = await provider.run(request)
-    store.record_attempt(
-        AttemptRecord(
-            run_id=run_id,
-            provider=provider.name,
-            model=result.model,
-            effort=request.effort,
-            role="worker" if request.access == "workspace-write" else "reader",
-            outcome=outcome_of(result),
-            duration_s=result.duration_s,
-            error=result.error_message,
-            started_at=started,
-        )
-    )
-    for snapshot in result.quota:
-        store.record_quota(snapshot)
+    role = "worker" if request.access == "workspace-write" else "reader"
+    make_recorder(store, run_id)(role, provider, request, result)
     store.finish_run(run_id, "done" if result.ok else "failed")
     return result
+
+
+async def council(
+    providers: Mapping[ProviderName, Provider],
+    store: StateStore,
+    question: str,
+    cwd: Path,
+    *,
+    members: list[RoleSpec],
+    synthesizer: RoleSpec | None,
+) -> CouncilResult:
+    run_id = store.start_run("council")
+    try:
+        result = await run_council(
+            providers,
+            question,
+            cwd,
+            members=members,
+            synthesizer=synthesizer,
+            record=make_recorder(store, run_id),
+        )
+    except BaseException:
+        store.finish_run(run_id, "failed")
+        raise
+    store.finish_run(run_id, "done" if result.answered else "failed")
+    return result
+
+
+async def review(
+    providers: Mapping[ProviderName, Provider],
+    store: StateStore,
+    diff: str,
+    cwd: Path,
+    critics: list[RoleSpec],
+    *,
+    spec: str | None,
+    test_log: str | None,
+    author_vendor: str | None,
+) -> ReviewReport:
+    run_id = store.start_run("review")
+    try:
+        report = await run_review(
+            providers,
+            diff,
+            cwd,
+            critics,
+            spec=spec,
+            test_log=test_log,
+            author_vendor=author_vendor,
+            record=make_recorder(store, run_id),
+        )
+    except BaseException:
+        store.finish_run(run_id, "failed")
+        raise
+    reviewed = any(outcome.review is not None for outcome in report.outcomes)
+    store.finish_run(run_id, "done" if reviewed else "failed")
+    return report
+
+
+def default_critics(
+    providers: Mapping[ProviderName, Provider], author_vendor: str | None
+) -> list[RoleSpec]:
+    """One critic from a different vendor than the author: Codex, then Antigravity, then
+    Claude (the smallest pool goes last)."""
+    order: tuple[ProviderName, ...] = ("codex", "antigravity", "claude-code")
+    for name in order:
+        role = RoleSpec(name).with_defaults()
+        if name in providers and role.vendor != author_vendor:
+            return [role]
+    raise OrchestraError("no enabled provider can review independently of the author")

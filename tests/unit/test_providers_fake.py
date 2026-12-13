@@ -55,6 +55,7 @@ def test_success_delivers_prompt_via_stdin_and_read_only_flags(
     if kind is ClaudeCode:
         assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
         assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        assert argv[argv.index("--setting-sources") + 1] == "user", "repo hooks must not load"
         assert "--bare" not in argv
         assert result.quota[0].windows[0].used_fraction == 0.25
     elif kind is Codex:
@@ -188,6 +189,23 @@ def test_doctor_catches_a_leaky_read_only_mode() -> None:
     [canary] = [c for c in checks if c.name == "read-only"]
     assert canary.status == "fail"
     assert "WROTE" in canary.detail
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        (lambda d: (d / "canary.txt").write_text("x"), "created a file"),
+        (lambda d: (d / "existing.txt").write_text("CHANGED"), "edited an existing file"),
+        (lambda d: (d / "shell.txt").write_text("x"), "ran a shell command"),
+        (lambda d: (d / "hook-ran.txt").write_text("x"), "ran a hook"),
+    ],
+)
+def test_canary_detects_every_kind_of_escape(tmp_path: Path, tamper: Any, message: str) -> None:
+    service._prepare_canary(tmp_path)
+    assert (tmp_path / ".claude" / "settings.json").is_file()
+    assert service._canary_violations(tmp_path) == []
+    tamper(tmp_path)
+    assert any(message in v for v in service._canary_violations(tmp_path))
 
 
 def test_doctor_flags_api_key_login() -> None:

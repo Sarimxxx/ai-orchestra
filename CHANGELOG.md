@@ -22,6 +22,10 @@ All notable changes to this project are documented here. The format follows
 - Antigravity read-only: `request-review` did not stop writes in print mode (caught by
   the canary); now enforced with `permissions.deny` rules.
 - `blocked_models` is user-config-only, so a repository cannot unblock paid models.
+- Claude Code runs never load the repository's `.claude/settings.json` (`--setting-sources
+  user`): its hooks would execute shell commands even in read-only mode (negative control
+  confirmed the escape). The canary now also checks editing an existing file, shell
+  commands and repository hooks.
 
 ### Added — phase 1: foundation
 - Phase 1 foundation: process transport (native executables only, prompts via stdin,

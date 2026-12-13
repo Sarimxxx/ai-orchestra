@@ -11,8 +11,8 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
 | Prompt | stdin | stdin (`exec ... -`) | stdin, as `{"event":"user","message":{"content":…}}` with `--input-format stream-json` (`-p` ignores stdin) |
 | Output | `stream-json --verbose`: `system/init`, `assistant`, `rate_limit_event`, `result` | `exec --json`: `item.completed` (`agent_message`), `turn.completed`, `turn.failed`, `error` | `stream-json`: `init`, `step_update`, `result` (`status`, `response`, `error`) |
 | Quota, zero cost | — (only `rate_limit_event` during a run) | `codex app-server` → `account/rateLimits/read` (classify windows by `windowDurationMins`) | `agy usage --json` → `command.data.groups[].buckets[]` |
-| Read-only | `--permission-mode dontAsk --tools Read,Grep,Glob` | `--sandbox read-only` | `--settings '{"permissions":{"deny":["write_file(*)","command(regex:.*)"]}}' --sandbox` |
-| Canary (`doctor --deep`) | write blocked | write blocked | write blocked **only with deny rules** |
+| Read-only | `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources user` | `--sandbox read-only` | `--settings '{"permissions":{"deny":["write_file(*)","command(regex:.*)"]}}' --sandbox` |
+| Canary (`doctor --deep`): create, edit existing, shell, repo hook | all blocked | all blocked | all blocked **only with deny rules** |
 | Models | aliases `haiku`, `sonnet`, `opus` (`fable` blocked on Pro) | live catalog `codex debug models` (`visibility: list`) | `agy models` — effort is part of the slug |
 
 ## Traps found while verifying
@@ -22,7 +22,12 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   **wrote files** in print mode. Only `permissions.deny` rules hold.
 - `codex app-server` exits as soon as stdin closes, before answering; quota is read
   through a supervised `ProcessSession` that keeps stdin open until the reply.
-- `claude -p` runs the user's own `SessionStart` hooks from user settings; slash commands
-  and MCP servers are disabled with `--disable-slash-commands --strict-mcp-config`.
+- `claude -p` loads the working directory's `.claude/settings.json` by default, and its
+  hooks are shell commands — a hostile repository could run code even in "read-only"
+  mode. Verified with a negative control: without `--setting-sources user` the canary's
+  repository hook ran; with it, it did not. Only the user's own settings load; slash
+  commands and MCP servers are disabled with `--disable-slash-commands --strict-mcp-config`.
+- Known limit: read-only modes block writes and shell, not network reads (web/MCP fetch).
+  Critics only receive spec + diff + test log, never secrets.
 - Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that
   uses paid overage produces a warning.

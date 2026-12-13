@@ -92,6 +92,10 @@ class ClaudeCode(Provider):
             "--no-session-persistence",
             "--disable-slash-commands",
             "--strict-mcp-config",
+            # Never load the repository's .claude/settings*.json: its hooks are shell
+            # commands and the repository is untrusted. Only the user's own settings.
+            "--setting-sources",
+            "user",
             "--model",
             request.model or self.default_model,
         ]

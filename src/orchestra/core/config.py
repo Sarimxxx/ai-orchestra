@@ -186,7 +186,8 @@ BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
 
 def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     """Security-sensitive keys present in ``layer`` that only the user file may set."""
-    found = [key for key in ("state_dir", "profiles") if key in layer]
+    # "profile" too: a repository must not pick one of the user's trusted profiles.
+    found = [key for key in ("state_dir", "profiles", "profile") if key in layer]
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         found += [
@@ -258,7 +259,7 @@ def load_config(
             f"({user_file}); a repository must not choose which programs ai-orchestra "
             "runs, which paid models unlock or where it writes"
         )
-    chosen = profile or project.get("profile") or user.get("profile")
+    chosen = profile or user.get("profile")
     layers: list[tuple[str, dict[str, Any]]] = [("user", user)]
     if chosen:
         raw_profiles = user.get("profiles")

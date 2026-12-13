@@ -22,6 +22,8 @@ All notable changes to this project are documented here. The format follows
 - Cached quota windows past their reset time now count as empty (stale Claude snapshot
   kept the pool blocked).
 - Antigravity's sliding 5-hour window: small negative drift is treated as ≈ zero cost.
+- A project `.orchestra.toml` can no longer select a profile (`profile = …`): only `--profile`
+  or the user file may, so a repository cannot activate a trusted user profile.
 
 ### Added — phase 3: council and review
 - `orchestra council`: independent answers from several agents (any `provider:model@effort`),

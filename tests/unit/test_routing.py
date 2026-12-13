@@ -270,6 +270,10 @@ def test_profile_errors(tmp_path: Path) -> None:
     write(tmp_path / "repo" / ".orchestra.toml", "[profiles.x]\nroles = {}\n")
     with pytest.raises(ConfigError, match="profiles"):
         config.load_config(cwd=tmp_path / "repo", config_dir=tmp_path / "cfg")
+    # a repository must not select one of the user's (trusted) profiles either
+    write(tmp_path / "repo2" / ".orchestra.toml", 'profile = "mine"\n')
+    with pytest.raises(ConfigError, match="profile may only be set in the user config"):
+        config.load_config(cwd=tmp_path / "repo2", config_dir=tmp_path / "cfg")
 
 
 @pytest.mark.parametrize("spec", ["codex:", "codex@", "co dex", "codex:x@y@z"])

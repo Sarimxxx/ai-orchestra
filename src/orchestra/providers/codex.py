@@ -14,6 +14,7 @@ Verified on codex-cli 0.177.4 (2026-12-13):
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra import __version__
@@ -88,7 +89,7 @@ class Codex(Provider):
             )
             return await _rpc(session, 2, "account/rateLimits/read", None)
 
-    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+    def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         sandbox = "read-only" if request.access == "read-only" else "workspace-write"
         args = [
             "exec",
@@ -102,6 +103,10 @@ class Codex(Provider):
         ]
         if request.effort:
             args += ["-c", f'model_reasoning_effort="{request.effort}"']
+        if request.json_schema is not None:
+            schema_file = scratch / "output-schema.json"
+            schema_file.write_text(json.dumps(request.json_schema), encoding="utf-8")
+            args += ["--output-schema", str(schema_file)]
         args.append("-")
         return args, request.prompt.encode("utf-8")
 
@@ -146,9 +151,11 @@ class Codex(Provider):
                 duration_s=result.duration_s,
                 usage=tokens,
             )
+        structured = _json_object(text) if request.json_schema is not None else None
         return TaskResult(
             provider=self.name,
             ok=True,
+            structured=structured,
             text=text,
             model=model,
             duration_s=result.duration_s,
@@ -184,6 +191,14 @@ async def _rpc(
             raise ProviderError(classify_failure(text), f"codex {method}: {text}")
         result = reply.get("result")
         return result if isinstance(result, dict) else {}
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _window_kind(minutes: object) -> WindowKind:

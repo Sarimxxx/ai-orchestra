@@ -12,9 +12,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, service
+from orchestra import __version__, roles, service
 from orchestra.core import config, paths
 from orchestra.core.errors import OrchestraError
+from orchestra.modes.council import CouncilResult
+from orchestra.modes.review import ReviewReport, git_diff
 from orchestra.providers import TaskRequest
 
 _STATUS_MARK = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
@@ -60,6 +62,42 @@ def _build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--timeout", type=float, default=None, help="seconds")
     ask.add_argument("--json", action="store_true")
     ask.add_argument("prompt", nargs="*", help="the task; '-' or nothing reads stdin")
+
+    council = commands.add_parser(
+        "council", help="ask several agents independently, then synthesize (no debate)"
+    )
+    council.add_argument(
+        "--members",
+        default="codex,antigravity",
+        help="comma-separated roles provider[:model][@effort] (default: codex,antigravity)",
+    )
+    council.add_argument(
+        "--synthesizer", default="codex", help="role that compares the answers, or 'none'"
+    )
+    council.add_argument("--cwd", type=Path, default=None)
+    council.add_argument("--json", action="store_true")
+    council.add_argument("question", nargs="*", help="'-' or nothing reads stdin")
+
+    review = commands.add_parser("review", help="blind review of a diff by another vendor")
+    source = review.add_mutually_exclusive_group()
+    source.add_argument("--base", help="review <base>...HEAD (default: uncommitted vs HEAD)")
+    source.add_argument("--staged", action="store_true", help="review staged changes")
+    source.add_argument("--diff-file", type=Path, help="review a saved diff")
+    review.add_argument("--critics", help="comma-separated roles (default: one other vendor)")
+    review.add_argument(
+        "--author",
+        help="who wrote the change (claude/codex/agy); critics must be another vendor",
+    )
+    review.add_argument("--spec", help="what the change should do (text or @file)")
+    review.add_argument("--test-log", type=Path, help="test output to give the critic")
+    review.add_argument(
+        "--fail-on",
+        default="high",
+        choices=["critical", "high", "medium", "low", "info"],
+        help="exit 1 if a finding is at least this severe (default: high)",
+    )
+    review.add_argument("--cwd", type=Path, default=None)
+    review.add_argument("--json", action="store_true")
     return parser
 
 
@@ -169,21 +207,173 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _cmd_council(args: argparse.Namespace) -> int:
+    question = _read_prompt(args.question).strip()
+    if not question:
+        raise OrchestraError("empty question")
+    members = roles.parse_roles(args.members)
+    synthesizer = None if args.synthesizer.lower() == "none" else roles.parse_role(args.synthesizer)
+    members = [member.with_defaults() for member in members]
+    synthesizer = synthesizer.with_defaults() if synthesizer else None
+    settings = config.load_settings()
+    providers = service.build_providers(settings)
+    cwd = (args.cwd or Path.cwd()).resolve()
+    with service.open_store(settings) as store:
+        result = asyncio.run(
+            service.council(
+                providers, store, question, cwd, members=members, synthesizer=synthesizer
+            )
+        )
+    if args.json:
+        _print_json(
+            {
+                "question": result.question,
+                "members": [
+                    {
+                        "label": m.label,
+                        "role": str(m.role),
+                        "ok": m.result.ok,
+                        "error": m.result.error_message,
+                        "answer": m.answer.model_dump() if m.answer else None,
+                    }
+                    for m in result.members
+                ],
+                "synthesizer": str(result.synthesizer) if result.synthesizer else None,
+                "synthesis": result.synthesis.model_dump() if result.synthesis else None,
+                "synthesis_error": result.synthesis_error,
+            }
+        )
+    else:
+        _print_council(result)
+    return 0 if result.answered else 1
+
+
+def _print_council(result: CouncilResult) -> None:
+    for member in result.members:
+        print(f"\n=== Answer {member.label} — {member.role}")
+        if member.answer is None:
+            print(f"  failed: {member.result.error}: {member.result.error_message}")
+            continue
+        print(f"  confidence: {member.answer.confidence}")
+        print(f"  {member.answer.answer}")
+        for point in member.answer.key_points:
+            print(f"   • {point}")
+    if result.synthesis is not None:
+        synthesis = result.synthesis
+        print(f"\n=== Synthesis — {result.synthesizer}")
+        for title, items in (
+            ("Agreements", synthesis.agreements),
+            ("Disagreements", synthesis.disagreements),
+            ("Risks", synthesis.risks),
+        ):
+            print(f"{title}:")
+            for item in items or ["—"]:
+                print(f"   • {item}")
+        print(f"Recommendation: {synthesis.recommendation}")
+    elif result.synthesis_error:
+        print(f"\n(synthesis skipped: {result.synthesis_error})")
+
+
+def _read_spec(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if value.startswith("@"):
+        return Path(value[1:]).read_text(encoding="utf-8")
+    return value
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    cwd = (args.cwd or Path.cwd()).resolve()
+    if args.diff_file is not None:
+        diff = args.diff_file.read_text(encoding="utf-8")
+    else:
+        diff = asyncio.run(git_diff(cwd, base=args.base, staged=args.staged))
+    author_vendor = roles.parse_role(args.author).vendor if args.author else None
+    settings = config.load_settings()
+    providers = service.build_providers(settings)
+    if args.critics:
+        critics = [critic.with_defaults() for critic in roles.parse_roles(args.critics)]
+    else:
+        critics = service.default_critics(providers, author_vendor)
+    test_log = args.test_log.read_text(encoding="utf-8") if args.test_log else None
+    with service.open_store(settings) as store:
+        report = asyncio.run(
+            service.review(
+                providers,
+                store,
+                diff,
+                cwd,
+                critics,
+                spec=_read_spec(args.spec),
+                test_log=test_log,
+                author_vendor=author_vendor,
+            )
+        )
+    if args.json:
+        _print_json(
+            {
+                "critics": [
+                    {
+                        "role": str(o.critic),
+                        "ok": o.review is not None,
+                        "error": o.result.error_message if o.review is None else None,
+                        "verdict": o.review.verdict if o.review else None,
+                        "summary": o.review.summary if o.review else None,
+                    }
+                    for o in report.outcomes
+                ],
+                "findings": [
+                    {**item.finding.model_dump(), "critics": list(item.critics)}
+                    for item in report.findings
+                ],
+            }
+        )
+    else:
+        _print_review(report)
+    if not any(outcome.review is not None for outcome in report.outcomes):
+        return 2
+    return 1 if report.blocks_at(args.fail_on) else 0
+
+
+def _print_review(report: ReviewReport) -> None:
+    for outcome in report.outcomes:
+        if outcome.review is None:
+            print(
+                f"[{outcome.critic}] failed: {outcome.result.error}: {outcome.result.error_message}"
+            )
+        else:
+            print(f"[{outcome.critic}] {outcome.review.verdict}: {outcome.review.summary}")
+    if not report.findings:
+        print("\nNo findings.")
+        return
+    print()
+    for item in report.findings:
+        finding = item.finding
+        where = f"{finding.file}:{finding.line}" if finding.file else "(general)"
+        agreed = f"  [agreed by {len(item.critics)}]" if len(item.critics) > 1 else ""
+        print(f"{finding.severity.upper():<8} {where}  {finding.title}{agreed}")
+        print(f"         {finding.detail}")
+        print(f"         fix: {finding.suggestion}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _force_utf8(sys.stdout, sys.stderr)
     parser = _build_parser()
     args = parser.parse_args(argv)
+    handlers = {
+        "paths": lambda: _cmd_paths(args.json),
+        "doctor": lambda: _cmd_doctor(args),
+        "status": lambda: _cmd_status(args.json),
+        "ask": lambda: _cmd_ask(args),
+        "council": lambda: _cmd_council(args),
+        "review": lambda: _cmd_review(args),
+    }
+    handler = handlers.get(args.command)
+    if handler is None:
+        parser.print_help()
+        return 0
     try:
-        if args.command == "paths":
-            return _cmd_paths(args.json)
-        if args.command == "doctor":
-            return _cmd_doctor(args)
-        if args.command == "status":
-            return _cmd_status(args.json)
-        if args.command == "ask":
-            return _cmd_ask(args)
+        return handler()
     except OrchestraError as exc:
         print(f"orchestra: error: {exc}", file=sys.stderr)
         return 2
-    parser.print_help()
-    return 0

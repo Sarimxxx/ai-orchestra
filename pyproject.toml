@@ -66,6 +66,7 @@ ignore = [
     "PLR2004",  # magic values are fine in protocol constants
     "PLR0913",  # dataclass-like constructors legitimately take many arguments
     "S603",     # subprocess calls are validated by core.process.validate_argv
+    "ARG002",   # providers implement a shared interface; not every hook uses every argument
 ]
 
 [tool.ruff.lint.per-file-ignores]

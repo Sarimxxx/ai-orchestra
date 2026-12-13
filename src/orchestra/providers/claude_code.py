@@ -14,6 +14,7 @@ Verified on claude 2.1.346 (2026-12-13):
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
@@ -83,7 +84,7 @@ class ClaudeCode(Provider):
     async def quota(self) -> list[QuotaSnapshot]:
         return []  # only observable as a side effect of a run (rate_limit_event)
 
-    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+    def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         args = [
             "-p",
             "--output-format",
@@ -101,6 +102,8 @@ class ClaudeCode(Provider):
         ]
         if request.effort:
             args += ["--effort", request.effort]
+        if request.json_schema is not None:
+            args += ["--json-schema", json.dumps(request.json_schema, separators=(",", ":"))]
         if request.access == "read-only":
             args += ["--permission-mode", "dontAsk", "--tools", _READ_ONLY_TOOLS]
         else:
@@ -171,9 +174,11 @@ class ClaudeCode(Provider):
                 quota=quota,
                 warnings=tuple(warnings),
             )
+        structured = final.get("structured_output")
         return TaskResult(
             provider=self.name,
             ok=True,
+            structured=structured if isinstance(structured, dict) else None,
             text=text,
             model=model,
             duration_s=result.duration_s,

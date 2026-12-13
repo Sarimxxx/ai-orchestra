@@ -188,7 +188,7 @@ def test_doctor_catches_a_leaky_read_only_mode() -> None:
     checks = asyncio.run(service.doctor({"codex": make(Codex, "leaky")}, deep=True))
     [canary] = [c for c in checks if c.name == "read-only"]
     assert canary.status == "fail"
-    assert "WROTE" in canary.detail
+    assert "created a file" in canary.detail
 
 
 @pytest.mark.parametrize(

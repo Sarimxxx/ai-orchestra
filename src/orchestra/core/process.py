@@ -32,6 +32,7 @@ _READ_CHUNK = 64 * 1024
 _KILL_GRACE_S = 10.0
 _DRAIN_GRACE_S = 2.0
 _EXIT_POLL_S = 0.05
+_LINE_LIMIT = 16 * 1024 * 1024  # JSON lines from agents can be large
 _WINDOWS_ALLOWED_SUFFIXES = frozenset({".exe"})
 
 
@@ -301,16 +302,101 @@ class _Supervisor:
                 await pipe.wait_closed()
 
 
-async def _spawn(spec: ProcessSpec) -> asyncio.subprocess.Process:
+class ProcessSession:
+    """A supervised child kept open for line-oriented request/response (e.g. JSON-RPC).
+
+    Same guarantees as :func:`run_process` — native executable, scrubbed environment,
+    whole-tree kill — but stdin stays open until :meth:`close`. Use it as an async
+    context manager; leaving the block always kills whatever is left of the tree.
+    """
+
+    def __init__(self, spec: ProcessSpec) -> None:
+        self._spec = spec
+        self._process: asyncio.subprocess.Process | None = None
+        self._tree: _ProcessTree | None = None
+        self._stderr = _Sink(spec.max_output_bytes)
+        self._stderr_task: asyncio.Future[None] | None = None
+
+    async def __aenter__(self) -> ProcessSession:
+        validate_argv(self._spec.argv)
+        process = await _spawn(self._spec, keep_stdin=True)
+        try:
+            self._tree = _ProcessTree(process.pid)
+        except OSError as exc:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise ProcessSpawnError(f"cannot supervise {self._spec.argv[0]!r}: {exc}") from exc
+        self._process = process
+        self._stderr_task = asyncio.ensure_future(self._drain_stderr(process.stderr))
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    @property
+    def stderr_text(self) -> str:
+        return self._stderr.value().decode("utf-8", errors="replace")
+
+    def _require(self) -> asyncio.subprocess.Process:
+        if self._process is None:
+            raise ProcessSpawnError("session is not running")
+        return self._process
+
+    async def send_line(self, data: bytes) -> None:
+        pipe = self._require().stdin
+        if pipe is None:  # pragma: no cover - always a pipe in sessions
+            raise ProcessSpawnError("session has no stdin")
+        pipe.write(data.rstrip(b"\n") + b"\n")
+        await pipe.drain()
+
+    async def read_line(self, timeout_s: float) -> bytes:
+        """Next stdout line without the newline; ``b""`` at end of file."""
+        stream = self._require().stdout
+        if stream is None:  # pragma: no cover - always a pipe in sessions
+            raise ProcessSpawnError("session has no stdout")
+        line = await asyncio.wait_for(stream.readline(), timeout_s)
+        return line.rstrip(b"\r\n")
+
+    async def close(self) -> None:
+        process, tree = self._process, self._tree
+        self._process = self._tree = None
+        if process is not None and process.stdin is not None:
+            process.stdin.close()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                await process.stdin.wait_closed()
+        if tree is not None:
+            tree.close()
+        if process is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), _KILL_GRACE_S)
+        if self._stderr_task is not None:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(self._stderr_task, _DRAIN_GRACE_S)
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader | None) -> None:
+        if stream is None:  # pragma: no cover - always a pipe in sessions
+            return
+        while chunk := await stream.read(_READ_CHUNK):
+            self._stderr.feed(chunk)
+
+
+async def _spawn(spec: ProcessSpec, *, keep_stdin: bool = False) -> asyncio.subprocess.Process:
+    stdin = (
+        asyncio.subprocess.PIPE
+        if keep_stdin or spec.stdin is not None
+        else asyncio.subprocess.DEVNULL
+    )
     try:
         return await asyncio.create_subprocess_exec(
             spec.argv[0],
             *spec.argv[1:],
-            stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
+            stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=spec.cwd,
             env=dict(spec.env),
+            limit=_LINE_LIMIT,
             **_CREATION_KWARGS,
         )
     except (OSError, NotImplementedError) as exc:

@@ -1,0 +1,208 @@
+"""Claude Code (``claude``) on a Claude subscription.
+
+Verified on claude 2.1.346 (2026-12-13):
+
+* ``claude -p --output-format stream-json --verbose`` emits a ``rate_limit_event`` with
+  ``unifiedWindows.five_hour`` / ``seven_day`` utilisation — our only quota source, so
+  Claude quota is known only after a run (``direct_quota = False``).
+* ``--permission-mode plan`` silently swaps the requested model; read-only is enforced
+  with ``--tools Read,Grep,Glob`` + ``--permission-mode dontAsk`` instead.
+* ``init.apiKeySource == "none"`` and ``auth status → authMethod == "claude.ai"`` prove
+  the subscription is used.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, ClassVar
+
+from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
+from orchestra.core.process import ProcessResult
+from orchestra.providers.base import (
+    AuthStatus,
+    ModelInfo,
+    Provider,
+    ProviderError,
+    TaskRequest,
+    TaskResult,
+    as_dict,
+    as_str,
+    clamp_fraction,
+    classify_failure,
+    epoch_to_datetime,
+    iter_json_lines,
+)
+
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_ALIASES = (
+    ("haiku", "Claude Haiku"),
+    ("sonnet", "Claude Sonnet"),
+    ("opus", "Claude Opus"),
+    ("fable", "Claude Fable"),
+)
+_READ_ONLY_TOOLS = "Read,Grep,Glob"
+_WRITE_TOOLS = "Read,Grep,Glob,Edit,Write"
+_WINDOWS: tuple[tuple[str, WindowKind], ...] = (("five_hour", "5h"), ("seven_day", "weekly"))
+POOL = "claude"
+
+
+class ClaudeCode(Provider):
+    name: ClassVar = "claude-code"
+    binary: ClassVar = "claude"
+    label: ClassVar = "Claude Code"
+    direct_quota: ClassVar = False
+    probe_model: ClassVar = "haiku"
+    default_model: ClassVar = "sonnet"
+
+    async def auth_status(self) -> AuthStatus:
+        result = await self.call(["auth", "status"], timeout_s=60)
+        try:
+            data = json.loads(result.stdout_text)
+        except json.JSONDecodeError:
+            return AuthStatus(
+                signed_in=False,
+                subscription=False,
+                method="unknown",
+                detail=result.stderr_text.strip()[:200],
+            )
+        method = str(data.get("authMethod", "unknown"))
+        first_party = data.get("apiProvider", "firstParty") == "firstParty"
+        return AuthStatus(
+            signed_in=bool(data.get("loggedIn")),
+            subscription=method == "claude.ai" and first_party,
+            method=method,
+        )
+
+    async def catalog(self) -> list[ModelInfo]:
+        return [
+            ModelInfo(id=alias, family=alias, label=label, efforts=_EFFORTS, pool=POOL)
+            for alias, label in _ALIASES
+            if not self.is_blocked(alias)
+        ]
+
+    async def quota(self) -> list[QuotaSnapshot]:
+        return []  # only observable as a side effect of a run (rate_limit_event)
+
+    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+        args = [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            # Never load the repository's .claude/settings*.json: its hooks are shell
+            # commands and the repository is untrusted. Only the user's own settings.
+            "--setting-sources",
+            "user",
+            "--model",
+            request.model or self.default_model,
+        ]
+        if request.effort:
+            args += ["--effort", request.effort]
+        if request.access == "read-only":
+            args += ["--permission-mode", "dontAsk", "--tools", _READ_ONLY_TOOLS]
+        else:
+            args += ["--permission-mode", "acceptEdits", "--tools", _WRITE_TOOLS]
+        return args, request.prompt.encode("utf-8")
+
+    def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
+        if result.killed:
+            return self.timeout_result(result, request)
+        final: dict[str, Any] | None = None
+        rate_info: dict[str, Any] | None = None
+        model = request.model
+        api_key_source: str | None = None
+        for event in iter_json_lines(result.stdout_text):
+            kind = event.get("type")
+            if kind == "result":
+                final = event
+            elif kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+                rate_info = event["rate_limit_info"]
+            elif kind == "system" and event.get("subtype") == "init":
+                model = str(event.get("model") or model)
+                api_key_source = event.get("apiKeySource")
+        warnings: list[str] = []
+        if api_key_source not in (None, "none"):
+            warnings.append(f"Claude Code used an API key ({api_key_source}), not the subscription")
+        quota: tuple[QuotaSnapshot, ...] = ()
+        if rate_info is not None:
+            quota = (quota_from_rate_info(rate_info),)
+            if rate_info.get("isUsingOverage"):
+                warnings.append("Claude reports paid overage in use (usage credits)")
+        if final is None:
+            message = result.stderr_text.strip() or "no result event in Claude Code output"
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text="",
+                model=model,
+                error=classify_failure(message) if result.stderr_text.strip() else "invalid-output",
+                error_message=message[:2000],
+                duration_s=result.duration_s,
+                quota=quota,
+                warnings=tuple(warnings),
+            )
+        usage_map = final.get("modelUsage")
+        if isinstance(usage_map, dict) and usage_map:
+            model = next(iter(usage_map))
+        usage = as_dict(final.get("usage"))
+        tokens = {
+            "input": int(usage.get("input_tokens", 0) or 0),
+            "output": int(usage.get("output_tokens", 0) or 0),
+        }
+        denials = final.get("permission_denials") or []
+        if denials:
+            warnings.append(f"{len(denials)} tool call(s) were denied by the read-only policy")
+        text = as_str(final.get("result"))
+        if final.get("is_error") or final.get("subtype") != "success":
+            detail = text or "; ".join(map(str, final.get("errors") or [])) or "error result"
+            kind = "quota" if final.get("api_error_status") == 429 else classify_failure(detail)
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text=text,
+                model=model,
+                error=kind,
+                error_message=detail[:2000],
+                duration_s=result.duration_s,
+                usage=tokens,
+                quota=quota,
+                warnings=tuple(warnings),
+            )
+        return TaskResult(
+            provider=self.name,
+            ok=True,
+            text=text,
+            model=model,
+            duration_s=result.duration_s,
+            usage=tokens,
+            quota=quota,
+            warnings=tuple(warnings),
+        )
+
+
+def quota_from_rate_info(info: dict[str, Any]) -> QuotaSnapshot:
+    """``rate_limit_info.unifiedWindows`` → snapshot; a missing window stays *unknown*."""
+    windows = info.get("unifiedWindows")
+    unified = windows if isinstance(windows, dict) else {}
+    parsed = []
+    for key, kind in _WINDOWS:
+        window = unified.get(key)
+        if isinstance(window, dict):
+            parsed.append(
+                QuotaWindow(
+                    kind=kind,
+                    used_fraction=clamp_fraction(window.get("utilization")),
+                    resets_at=epoch_to_datetime(window.get("resetsAt")),
+                )
+            )
+        else:
+            parsed.append(QuotaWindow(kind=kind))
+    return QuotaSnapshot(
+        provider="claude-code", pool=POOL, windows=tuple(parsed), source="rate_limit_event"
+    )
+
+
+__all__ = ["POOL", "ClaudeCode", "ProviderError", "quota_from_rate_info"]

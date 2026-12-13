@@ -1,0 +1,263 @@
+"""OpenAI Codex CLI (``codex``) on a ChatGPT plan.
+
+Verified on codex-cli 0.177.4 (2026-12-13):
+
+* ``codex exec --json`` streams ``thread.started`` / ``item.completed`` (``agent_message``)
+  / ``turn.completed`` (usage) / ``turn.failed`` / ``error`` events; prompt via ``-`` on stdin.
+* Quota without spending any: ``codex app-server`` JSON-RPC ``account/rateLimits/read``.
+  Windows are classified by ``windowDurationMins`` (300 / 10080), never by name — on some
+  plans ``primary`` is the weekly window. The server exits on stdin EOF, so it is driven
+  through a :class:`~orchestra.core.process.ProcessSession`.
+* ``codex login status`` prints "Logged in using ChatGPT" on stderr.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, ClassVar
+
+from orchestra import __version__
+from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
+from orchestra.core.process import ProcessResult, ProcessSession, ProcessSpec
+from orchestra.providers.base import (
+    AuthStatus,
+    ModelInfo,
+    Provider,
+    ProviderError,
+    TaskRequest,
+    TaskResult,
+    as_dict,
+    clamp_fraction,
+    classify_failure,
+    epoch_to_datetime,
+    iter_json_lines,
+)
+
+POOL = "codex"
+_RPC_TIMEOUT_S = 30.0
+
+
+class Codex(Provider):
+    name: ClassVar = "codex"
+    binary: ClassVar = "codex"
+    label: ClassVar = "Codex"
+    direct_quota: ClassVar = True
+    probe_model: ClassVar = "gpt-6-luna"
+    probe_effort: ClassVar = "low"
+    default_model: ClassVar = "gpt-6.2-sol"
+
+    def extra_env(self) -> dict[str, str]:
+        extra = {"CODEX_MANAGED_BY_NPM": "1"}
+        root = self.executable().package_root
+        if root is not None:
+            extra["CODEX_MANAGED_PACKAGE_ROOT"] = str(root)
+        return extra
+
+    async def auth_status(self) -> AuthStatus:
+        result = await self.call(["login", "status"], timeout_s=60)
+        text = f"{result.stdout_text}\n{result.stderr_text}".strip()
+        signed_in = result.ok and "logged in" in text.lower()
+        chatgpt = "chatgpt" in text.lower()
+        return AuthStatus(
+            signed_in=signed_in,
+            subscription=signed_in and chatgpt,
+            method="chatgpt" if chatgpt else ("api-key" if signed_in else "none"),
+            detail="" if signed_in else text[:200],
+        )
+
+    async def catalog(self) -> list[ModelInfo]:
+        result = await self.call(["debug", "models"], timeout_s=120)
+        return parse_catalog(result.stdout_text)
+
+    async def quota(self) -> list[QuotaSnapshot]:
+        response = await self.rpc_rate_limits()
+        return [quota_from_rate_limits(response)]
+
+    async def quota_report(self) -> tuple[list[QuotaSnapshot], list[str]]:
+        response = await self.rpc_rate_limits()
+        return [quota_from_rate_limits(response)], overage_warnings(response)
+
+    async def rpc_rate_limits(self) -> dict[str, Any]:
+        spec = ProcessSpec(argv=self.executable().argv("app-server"), env=self.child_env())
+        async with ProcessSession(spec) as session:
+            await _rpc(
+                session,
+                1,
+                "initialize",
+                {"clientInfo": {"name": "ai-orchestra", "version": __version__}},
+            )
+            return await _rpc(session, 2, "account/rateLimits/read", None)
+
+    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]:
+        sandbox = "read-only" if request.access == "read-only" else "workspace-write"
+        args = [
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--sandbox",
+            sandbox,
+            "-m",
+            request.model or self.default_model,
+        ]
+        if request.effort:
+            args += ["-c", f'model_reasoning_effort="{request.effort}"']
+        args.append("-")
+        return args, request.prompt.encode("utf-8")
+
+    def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
+        if result.killed:
+            return self.timeout_result(result, request)
+        text: str | None = None
+        errors: list[str] = []
+        tokens: dict[str, int] = {}
+        for event in iter_json_lines(result.stdout_text):
+            kind = event.get("type")
+            item = event.get("item")
+            if kind == "item.completed" and isinstance(item, dict):
+                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    text = item["text"]
+            elif kind == "turn.completed" and isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+                tokens = {
+                    "input": int(usage.get("input_tokens", 0) or 0),
+                    "output": int(usage.get("output_tokens", 0) or 0),
+                }
+            elif kind == "turn.failed":
+                error = event.get("error")
+                errors.append(str(error.get("message") if isinstance(error, dict) else error))
+            elif kind == "error":
+                errors.append(str(event.get("message", "error")))
+        model = request.model or self.default_model
+        if errors or not result.ok or text is None:
+            detail = "; ".join(errors) or result.stderr_text.strip() or "no agent message"
+            kind_ = (
+                classify_failure(detail)
+                if (errors or result.stderr_text.strip())
+                else ("invalid-output")
+            )
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text=text or "",
+                model=model,
+                error=kind_,
+                error_message=detail[-2000:],
+                duration_s=result.duration_s,
+                usage=tokens,
+            )
+        return TaskResult(
+            provider=self.name,
+            ok=True,
+            text=text,
+            model=model,
+            duration_s=result.duration_s,
+            usage=tokens,
+        )
+
+
+async def _rpc(
+    session: ProcessSession, request_id: int, method: str, params: Any
+) -> dict[str, Any]:
+    message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+    await session.send_line(json.dumps(message).encode("utf-8"))
+    while True:
+        try:
+            line = await session.read_line(_RPC_TIMEOUT_S)
+        except TimeoutError as exc:
+            raise ProviderError("timeout", f"codex app-server: no reply to {method}") from exc
+        if not line:
+            stderr = session.stderr_text.strip()
+            raise ProviderError(
+                classify_failure(stderr) if stderr else "failed",
+                f"codex app-server exited before replying to {method}: {stderr}",
+            )
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(reply, dict) or reply.get("id") != request_id:
+            continue  # notifications and unrelated messages
+        if "error" in reply:
+            error = reply["error"]
+            text = str(error.get("message") if isinstance(error, dict) else error)
+            raise ProviderError(classify_failure(text), f"codex {method}: {text}")
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {}
+
+
+def _window_kind(minutes: object) -> WindowKind:
+    if minutes == 300:
+        return "5h"
+    if minutes == 10080:
+        return "weekly"
+    return "other"
+
+
+def quota_from_rate_limits(response: dict[str, Any]) -> QuotaSnapshot:
+    """``account/rateLimits/read`` result → snapshot of the ``codex`` limit."""
+    by_id = response.get("rateLimitsByLimitId")
+    limits = by_id.get("codex") if isinstance(by_id, dict) else None
+    if not isinstance(limits, dict):
+        limits = as_dict(response.get("rateLimits"))
+    windows = []
+    for key in ("primary", "secondary"):
+        window = limits.get(key)
+        if isinstance(window, dict):
+            used = window.get("usedPercent")
+            windows.append(
+                QuotaWindow(
+                    kind=_window_kind(window.get("windowDurationMins")),
+                    used_fraction=clamp_fraction(
+                        used / 100 if isinstance(used, int | float) else None
+                    ),
+                    resets_at=epoch_to_datetime(window.get("resetsAt")),
+                )
+            )
+    windows.sort(key=lambda w: {"5h": 0, "weekly": 1}.get(w.kind, 2))
+    return QuotaSnapshot(
+        provider="codex", pool=POOL, windows=tuple(windows), source="account/rateLimits/read"
+    )
+
+
+def overage_warnings(response: dict[str, Any]) -> list[str]:
+    """Signals that paid credits could be spent once the included quota runs out."""
+    limits = as_dict(response.get("rateLimits"))
+    credit_info = as_dict(limits.get("credits"))
+    warnings = []
+    if credit_info.get("hasCredits") or credit_info.get("unlimited"):
+        warnings.append("Codex workspace has purchasable credits enabled (paid overflow)")
+    if limits.get("spendControlReached"):
+        warnings.append("Codex workspace spend control reached")
+    return warnings
+
+
+def parse_catalog(text: str) -> list[ModelInfo]:
+    start = text.find("{")
+    if start < 0:
+        raise ProviderError("invalid-output", "codex debug models: no JSON in output")
+    try:
+        data = json.loads(text[start:])
+    except json.JSONDecodeError as exc:
+        raise ProviderError("invalid-output", f"codex debug models: {exc}") from exc
+    models = []
+    for entry in data.get("models", []):
+        if not isinstance(entry, dict) or entry.get("visibility") != "list":
+            continue
+        slug = str(entry.get("slug", ""))
+        efforts = tuple(
+            str(level.get("effort"))
+            for level in entry.get("supported_reasoning_levels", [])
+            if isinstance(level, dict) and level.get("effort")
+        )
+        models.append(
+            ModelInfo(
+                id=slug,
+                family=slug,
+                label=str(entry.get("display_name") or slug),
+                efforts=efforts,
+                default_effort=entry.get("default_reasoning_level"),
+                pool=POOL,
+            )
+        )
+    return models

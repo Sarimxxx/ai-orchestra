@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ProviderName = Literal["claude-code", "codex", "antigravity", "manual"]
 WindowKind = Literal["5h", "weekly", "other"]
-Outcome = Literal["success", "failed", "quota", "auth", "timeout", "invalid-output", "denied"]
+Outcome = Literal[
+    "success", "failed", "quota", "auth", "timeout", "invalid-output", "denied", "policy"
+]
 
 
 class Record(BaseModel):

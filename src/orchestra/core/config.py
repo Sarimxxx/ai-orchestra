@@ -26,6 +26,8 @@ from orchestra.core.errors import ConfigError
 
 USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
+#: Keys a repository must not control: which programs run and which paid models unlock.
+_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models")
 
 
 class _Section(BaseModel):
@@ -38,10 +40,19 @@ class ProviderSettings(_Section):
     executable: tuple[str, ...] | None = None
     timeout_s: float = Field(default=900.0, gt=0)
     idle_timeout_s: float | None = Field(default=300.0, gt=0)
+    #: Model ids (case-insensitive substrings) that are never run — e.g. models billed
+    #: outside the subscription (ADR 0002).
+    blocked_models: tuple[str, ...] = ()
+
+
+class ClaudeCodeSettings(ProviderSettings):
+    #: Fable is not included in Claude Pro: it bills usage credits from the first request.
+    #: The default lives on the type so a partial user table keeps it.
+    blocked_models: tuple[str, ...] = ("fable",)
 
 
 class Providers(_Section):
-    claude_code: ProviderSettings = ProviderSettings()
+    claude_code: ClaudeCodeSettings = ClaudeCodeSettings()
     codex: ProviderSettings = ProviderSettings()
     antigravity: ProviderSettings = ProviderSettings()
 
@@ -83,9 +94,11 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         found += [
-            f"providers.{name}.executable"
+            f"providers.{name}.{key}"
             for name, section in providers.items()
-            if isinstance(section, Mapping) and "executable" in section
+            if isinstance(section, Mapping)
+            for key in _USER_ONLY_PROVIDER_KEYS
+            if key in section
         ]
     return found
 

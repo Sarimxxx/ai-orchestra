@@ -1,0 +1,33 @@
+# Provider facts (verified 2026-12-13)
+
+Everything below was observed on a real Windows 11 machine with claude 2.1.346,
+codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
+`tests/fixtures/cli/`. When a CLI changes, the contract tests fail first.
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Binary | `@anthropic-ai/claude-code/bin/claude.exe` | `@openai/codex-win32-*/vendor/*/bin/codex.exe` | `%LOCALAPPDATA%\agy\bin\agy.exe` |
+| Subscription check | `claude auth status` → `authMethod: claude.ai`; run `init.apiKeySource: none` | `codex login status` → "Logged in using ChatGPT" (stderr) | `agy login --status` → "(Google OAuth)" |
+| Prompt | stdin | stdin (`exec ... -`) | stdin, as `{"event":"user","message":{"content":…}}` with `--input-format stream-json` (`-p` ignores stdin) |
+| Output | `stream-json --verbose`: `system/init`, `assistant`, `rate_limit_event`, `result` | `exec --json`: `item.completed` (`agent_message`), `turn.completed`, `turn.failed`, `error` | `stream-json`: `init`, `step_update`, `result` (`status`, `response`, `error`) |
+| Quota, zero cost | — (only `rate_limit_event` during a run) | `codex app-server` → `account/rateLimits/read` (classify windows by `windowDurationMins`) | `agy usage --json` → `command.data.groups[].buckets[]` |
+| Read-only | `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources user` | `--sandbox read-only` | `--settings '{"permissions":{"deny":["write_file(*)","command(regex:.*)"]}}' --sandbox` |
+| Canary (`doctor --deep`): create, edit existing, shell, repo hook | all blocked | all blocked | all blocked **only with deny rules** |
+| Models | aliases `haiku`, `sonnet`, `opus` (`fable` blocked on Pro) | live catalog `codex debug models` (`visibility: list`) | `agy models` — effort is part of the slug |
+
+## Traps found while verifying
+- `claude --permission-mode plan` silently replaced the requested model (asked for
+  `haiku`, got `claude-sonnet-5-5`). Read-only therefore uses a tool allowlist instead.
+- `agy` with `toolPermission: request-review` (the recipe circulating in community docs)
+  **wrote files** in print mode. Only `permissions.deny` rules hold.
+- `codex app-server` exits as soon as stdin closes, before answering; quota is read
+  through a supervised `ProcessSession` that keeps stdin open until the reply.
+- `claude -p` loads the working directory's `.claude/settings.json` by default, and its
+  hooks are shell commands — a hostile repository could run code even in "read-only"
+  mode. Verified with a negative control: without `--setting-sources user` the canary's
+  repository hook ran; with it, it did not. Only the user's own settings load; slash
+  commands and MCP servers are disabled with `--disable-slash-commands --strict-mcp-config`.
+- Known limit: read-only modes block writes and shell, not network reads (web/MCP fetch).
+  Critics only receive spec + diff + test log, never secrets.
+- Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that
+  uses paid overage produces a warning.

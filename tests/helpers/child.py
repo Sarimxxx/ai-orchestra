@@ -59,6 +59,12 @@ def main() -> int:
     if mode == "env":
         print(json.dumps(dict(os.environ)))
         return 0
+    if mode == "rpc":
+        sys.stderr.write("rpc ready\n")
+        sys.stderr.flush()
+        for line in sys.stdin:
+            print(json.dumps({"echo": json.loads(line)}), flush=True)
+        return 0
     print(f"unknown mode {mode!r}", file=sys.stderr)
     return 64
 

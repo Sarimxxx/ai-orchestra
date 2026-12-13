@@ -1,0 +1,271 @@
+"""The provider contract shared by Claude Code, Codex and Antigravity."""
+
+from __future__ import annotations
+
+import json
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from orchestra.core.config import ProviderSettings
+from orchestra.core.env import build_child_env
+from orchestra.core.errors import OrchestraError
+from orchestra.core.models import ProviderName, QuotaSnapshot
+from orchestra.core.process import ProcessResult, ProcessSpec, run_process
+from orchestra.core.resolve import Executable, resolve_executable
+
+Access = Literal["read-only", "workspace-write"]
+ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
+
+_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
+_QUOTA_TEXT = re.compile(
+    r"usage limit|rate[ _-]?limit(?:ed| reached| exceeded)|RESOURCE_EXHAUSTED|"
+    r"quota (?:reached|exceeded|exhausted)|individual quota|limit reached|\b429\b",
+    re.IGNORECASE,
+)
+_AUTH_TEXT = re.compile(
+    r"not logged in|not signed in|authentication (?:required|expired|timed out|failed)|"
+    r"please (?:log ?in|sign ?in)|unauthori[sz]ed|\b401\b|invalid api key|login required",
+    re.IGNORECASE,
+)
+
+
+class ProviderError(OrchestraError):
+    """A provider refused or failed an operation; ``kind`` says why."""
+
+    def __init__(self, kind: ErrorKind, message: str) -> None:
+        super().__init__(message)
+        self.kind: ErrorKind = kind
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ModelInfo(_Record):
+    id: str
+    family: str
+    label: str
+    efforts: tuple[str, ...] = ()
+    default_effort: str | None = None
+    pool: str
+
+
+class AuthStatus(_Record):
+    signed_in: bool
+    #: True only for a consumer/business subscription login — never an API key.
+    subscription: bool
+    method: str
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskRequest:
+    prompt: str
+    cwd: Path
+    model: str | None = None
+    effort: str | None = None
+    access: Access = "read-only"
+    timeout_s: float | None = None
+    idle_timeout_s: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResult:
+    provider: ProviderName
+    ok: bool
+    text: str
+    model: str | None
+    error: ErrorKind | None = None
+    error_message: str | None = None
+    duration_s: float = 0.0
+    usage: Mapping[str, int] = field(default_factory=dict)
+    quota: tuple[QuotaSnapshot, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+def classify_failure(text: str) -> ErrorKind:
+    """Map an error message (never a whole successful transcript) to an error kind."""
+    if _QUOTA_TEXT.search(text):
+        return "quota"
+    if _AUTH_TEXT.search(text):
+        return "auth"
+    return "failed"
+
+
+def safe_token(value: str, what: str) -> str:
+    """Model names and efforts end up in argv and in ``-c key="value"`` overrides."""
+    if not _SAFE_TOKEN.fullmatch(value):
+        raise ProviderError("policy", f"invalid {what}: {value!r}")
+    return value
+
+
+def iter_json_lines(text: str) -> Iterator[dict[str, Any]]:
+    """Yield JSON objects from JSONL output, skipping banners and partial lines."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            value = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            yield value
+
+
+def as_dict(value: object) -> dict[str, Any]:
+    """``value`` if it is a JSON object, else an empty one (CLI output is untrusted)."""
+    return value if isinstance(value, dict) else {}
+
+
+def as_str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def epoch_to_datetime(value: object) -> datetime | None:
+    if isinstance(value, int | float) and value > 0:
+        return datetime.fromtimestamp(float(value), UTC)
+    return None
+
+
+def clamp_fraction(value: object) -> float | None:
+    if isinstance(value, int | float):
+        return min(1.0, max(0.0, float(value)))
+    return None
+
+
+class Provider(ABC):
+    """One official agent CLI. Subclasses only build argv and parse output."""
+
+    name: ClassVar[ProviderName]
+    binary: ClassVar[str]
+    label: ClassVar[str]
+    #: Whether quota can be read without spending any (a zero-token command).
+    direct_quota: ClassVar[bool]
+    #: Cheapest model/effort for probes such as the read-only canary.
+    probe_model: ClassVar[str]
+    probe_effort: ClassVar[str | None] = None
+
+    def __init__(self, settings: ProviderSettings, *, environ: Mapping[str, str] | None = None):
+        self.settings = settings
+        self._environ = environ
+        self._executable: Executable | None = None
+
+    # ------------------------------------------------------------ plumbing
+    def executable(self) -> Executable:
+        if self._executable is None:
+            self._executable = resolve_executable(
+                self.binary, override=self.settings.executable, environ=self._environ
+            )
+        return self._executable
+
+    def extra_env(self) -> dict[str, str]:
+        return {}
+
+    def child_env(self) -> dict[str, str]:
+        return build_child_env(self._environ, extra=self.extra_env())
+
+    async def call(
+        self,
+        args: Sequence[str],
+        *,
+        stdin: bytes | None = None,
+        cwd: Path | None = None,
+        timeout_s: float = 60.0,
+        idle_timeout_s: float | None = None,
+    ) -> ProcessResult:
+        spec = ProcessSpec(
+            argv=self.executable().argv(*args),
+            env=self.child_env(),
+            stdin=stdin,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            idle_timeout_s=idle_timeout_s,
+        )
+        return await run_process(spec)
+
+    def check_policy(self, request: TaskRequest) -> None:
+        if request.model is not None:
+            safe_token(request.model, "model")
+            lowered = request.model.lower()
+            for blocked in self.settings.blocked_models:
+                if blocked.lower() in lowered:
+                    raise ProviderError(
+                        "policy",
+                        f"{self.label}: model {request.model!r} is blocked "
+                        f"(outside the subscription; see ADR 0002)",
+                    )
+        if request.effort is not None:
+            safe_token(request.effort, "effort")
+
+    def is_blocked(self, model_id: str) -> bool:
+        lowered = model_id.lower()
+        return any(blocked.lower() in lowered for blocked in self.settings.blocked_models)
+
+    # ----------------------------------------------------------- operations
+    async def version(self) -> str:
+        result = await self.call(["--version"], timeout_s=60)
+        if not result.ok:
+            raise ProviderError("failed", f"{self.label}: --version failed: {result.stderr_text}")
+        return result.stdout_text.strip().splitlines()[0] if result.stdout_text.strip() else ""
+
+    async def run(self, request: TaskRequest) -> TaskResult:
+        try:
+            self.check_policy(request)
+        except ProviderError as exc:
+            return TaskResult(
+                provider=self.name,
+                ok=False,
+                text="",
+                model=request.model,
+                error=exc.kind,
+                error_message=str(exc),
+            )
+        args, stdin = self.build_run(request)
+        result = await self.call(
+            args,
+            stdin=stdin,
+            cwd=request.cwd,
+            timeout_s=request.timeout_s or self.settings.timeout_s,
+            idle_timeout_s=request.idle_timeout_s or self.settings.idle_timeout_s,
+        )
+        return self.parse_run(result, request)
+
+    def timeout_result(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
+        reason = "no output" if result.idle_timed_out else "time limit"
+        return TaskResult(
+            provider=self.name,
+            ok=False,
+            text="",
+            model=request.model,
+            error="timeout",
+            error_message=f"{self.label} killed after {result.duration_s:.0f}s ({reason})",
+            duration_s=result.duration_s,
+        )
+
+    @abstractmethod
+    async def auth_status(self) -> AuthStatus: ...
+
+    @abstractmethod
+    async def catalog(self) -> list[ModelInfo]: ...
+
+    @abstractmethod
+    async def quota(self) -> list[QuotaSnapshot]:
+        """Current quota without spending any; ``[]`` when the CLI has no such command."""
+
+    async def quota_report(self) -> tuple[list[QuotaSnapshot], list[str]]:
+        """Quota plus warnings about paid overflow the account would allow."""
+        return await self.quota(), []
+
+    @abstractmethod
+    def build_run(self, request: TaskRequest) -> tuple[list[str], bytes]: ...
+
+    @abstractmethod
+    def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult: ...

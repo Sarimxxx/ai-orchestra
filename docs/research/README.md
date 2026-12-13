@@ -1,0 +1,13 @@
+# Research inputs (2026-12-13)
+
+Two independent, AI-generated research reports that informed the design:
+
+| File | Produced by | Scope |
+|---|---|---|
+| `2026-12-13-gemini-deep-research.md` | Gemini Deep Research | Antigravity, quota pools, ToS, competitors, multi-agent research, Windows process handling, benchmarks |
+| `2026-12-13-chatgpt-factcheck.md` | ChatGPT Deep research | independent fact-check: Codex on ChatGPT Business, Claude Pro limits, ToS of all three vendors |
+
+These documents are **leads, not ground truth**. Facts that the code depends on were
+re-verified on a real machine (CLI versions, flags, binaries, auth status, quota JSON)
+or are scheduled for live contract tests in phase 2. Embedded chart images were removed
+from the Gemini report to keep the repository small.

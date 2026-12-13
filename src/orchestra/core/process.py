@@ -1,0 +1,338 @@
+"""Child-process transport (ADR 0003).
+
+* Only native executables are launched: ``.cmd``/``.bat`` shims are refused because
+  Windows routes them through ``cmd.exe`` (BatBadBut, 8191-character limit).
+* Prompts travel through stdin as UTF-8 bytes, never through argv. stdin is closed right
+  after writing, or is the null device when there is nothing to send.
+* The whole process tree is bound to a Windows Job Object or a POSIX session, so a
+  timeout (wall-clock or idle) kills grandchildren too, and leftovers die on exit.
+* stdout and stderr are drained concurrently into bounded buffers: no pipe deadlocks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from orchestra.core.errors import ProcessSpawnError, UnsafeExecutableError
+
+if sys.platform == "win32":
+    from orchestra.core import winjob
+
+DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+_READ_CHUNK = 64 * 1024
+_KILL_GRACE_S = 10.0
+_DRAIN_GRACE_S = 2.0
+_EXIT_POLL_S = 0.05
+_WINDOWS_ALLOWED_SUFFIXES = frozenset({".exe"})
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessSpec:
+    """What to run. ``stdin=None`` means the child sees end-of-file immediately."""
+
+    argv: tuple[str, ...]
+    env: Mapping[str, str]
+    stdin: bytes | None = None
+    cwd: Path | None = None
+    timeout_s: float = 600.0
+    idle_timeout_s: float | None = None
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessResult:
+    """What happened. ``returncode`` is ``None`` only if the OS never reported one."""
+
+    argv: tuple[str, ...]
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+    duration_s: float
+    timed_out: bool = False
+    idle_timed_out: bool = False
+    truncated: bool = False
+
+    @property
+    def killed(self) -> bool:
+        return self.timed_out or self.idle_timed_out
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.killed
+
+    @property
+    def stdout_text(self) -> str:
+        return self.stdout.decode("utf-8", errors="replace")
+
+    @property
+    def stderr_text(self) -> str:
+        return self.stderr.decode("utf-8", errors="replace")
+
+
+def validate_argv(argv: Sequence[str], *, windows: bool = sys.platform == "win32") -> None:
+    """Reject anything that is not an absolute path to an existing native executable."""
+    if not argv:
+        raise UnsafeExecutableError("empty argv")
+    executable = Path(argv[0])
+    if not executable.is_absolute():
+        raise UnsafeExecutableError(f"executable must be an absolute path, got {argv[0]!r}")
+    if windows and executable.suffix.lower() not in _WINDOWS_ALLOWED_SUFFIXES:
+        raise UnsafeExecutableError(
+            f"refusing to launch {executable.name!r}: only native .exe files are allowed on "
+            "Windows (.cmd/.bat files run through cmd.exe)"
+        )
+    if not executable.is_file():
+        raise UnsafeExecutableError(f"executable does not exist: {argv[0]!r}")
+    if any("\x00" in arg for arg in argv):
+        raise UnsafeExecutableError("argv contains a NUL character")
+
+
+class _Sink:
+    """Keeps the first ``limit`` bytes and keeps draining (discarding) the rest."""
+
+    __slots__ = ("_buffer", "_limit", "truncated")
+
+    def __init__(self, limit: int) -> None:
+        self._buffer = bytearray()
+        self._limit = limit
+        self.truncated = False
+
+    def feed(self, chunk: bytes) -> None:
+        room = self._limit - len(self._buffer)
+        if len(chunk) <= room:
+            self._buffer += chunk
+            return
+        if room > 0:
+            self._buffer += chunk[:room]
+        self.truncated = True
+
+    def value(self) -> bytes:
+        return bytes(self._buffer)
+
+
+class _Activity:
+    __slots__ = ("last",)
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+
+
+if sys.platform == "win32":
+
+    class _ProcessTree:
+        """Job Object around a suspended child; resumed only once it is inside the job."""
+
+        def __init__(self, pid: int) -> None:
+            self._job = winjob.JobObject()
+            try:
+                self._job.assign(pid)
+                winjob.resume_process(pid)
+            except OSError:
+                winjob.terminate_pid(pid)
+                self._job.close()
+                raise
+
+        def kill(self) -> None:
+            self._job.terminate()
+
+        def close(self) -> None:
+            self._job.close()
+
+    _CREATION_KWARGS: dict[str, Any] = {
+        "creationflags": winjob.CREATE_SUSPENDED | winjob.CREATE_NO_WINDOW
+    }
+
+else:
+
+    class _ProcessTree:
+        """The child leads a new session; its process group is killed as a whole."""
+
+        def __init__(self, pid: int) -> None:
+            self._pgid = pid
+
+        def kill(self) -> None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self._pgid, signal.SIGKILL)
+
+        def close(self) -> None:
+            self.kill()
+
+    _CREATION_KWARGS = {"start_new_session": True}
+
+
+async def run_process(spec: ProcessSpec) -> ProcessResult:
+    """Run one child process to completion under the rules in the module docstring."""
+    validate_argv(spec.argv)
+    started = time.monotonic()
+    process = await _spawn(spec)
+    try:
+        tree = _ProcessTree(process.pid)
+    except OSError as exc:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        raise ProcessSpawnError(f"cannot supervise {spec.argv[0]!r}: {exc}") from exc
+
+    supervisor = _Supervisor(process, spec)
+    try:
+        returncode, timed_out, idle_timed_out = await supervisor.wait(tree)
+    finally:
+        tree.close()
+
+    return ProcessResult(
+        argv=spec.argv,
+        returncode=returncode,
+        stdout=supervisor.stdout.value(),
+        stderr=supervisor.stderr.value(),
+        duration_s=time.monotonic() - started,
+        timed_out=timed_out,
+        idle_timed_out=idle_timed_out,
+        truncated=supervisor.stdout.truncated or supervisor.stderr.truncated,
+    )
+
+
+class _Supervisor:
+    """Feeds stdin, drains both pipes and enforces the wall-clock and idle timeouts."""
+
+    def __init__(self, process: asyncio.subprocess.Process, spec: ProcessSpec) -> None:
+        self._process = process
+        self._spec = spec
+        self.stdout = _Sink(spec.max_output_bytes)
+        self.stderr = _Sink(spec.max_output_bytes)
+        self._activity = _Activity()
+
+    async def wait(self, tree: _ProcessTree) -> tuple[int | None, bool, bool]:
+        """Return ``(returncode, timed_out, idle_timed_out)``; kill the tree on timeout."""
+        main = asyncio.ensure_future(self._communicate(tree))
+        idle_limit = self._spec.idle_timeout_s
+        watchdog = (
+            asyncio.ensure_future(_idle_watchdog(self._activity, idle_limit))
+            if idle_limit
+            else None
+        )
+        waiters: set[asyncio.Future[Any]] = {main} if watchdog is None else {main, watchdog}
+        try:
+            done, _ = await asyncio.wait(
+                waiters, timeout=self._spec.timeout_s, return_when=asyncio.FIRST_COMPLETED
+            )
+            if main in done:
+                return main.result(), False, False
+            idle_timed_out = watchdog is not None and watchdog in done
+            tree.kill()
+            return (
+                await _collect_after_kill(main, self._process),
+                not idle_timed_out,
+                idle_timed_out,
+            )
+        finally:
+            for task in (watchdog, main):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    async def _communicate(self, tree: _ProcessTree) -> int:
+        """Run I/O until the child exits and its pipes are drained.
+
+        A descendant that outlives the child can inherit our pipes and keep them open
+        forever, so once the child has exited the pipes get a short grace period to drain
+        and then the rest of the tree is killed.
+        """
+        io = asyncio.gather(
+            self._feed(),
+            self._pump(self._process.stdout, self.stdout),
+            self._pump(self._process.stderr, self.stderr),
+        )
+        exited = asyncio.ensure_future(self._exited())
+        try:
+            first: set[asyncio.Future[Any]] = {io, exited}
+            await asyncio.wait(first, return_when=asyncio.FIRST_COMPLETED)
+            if not io.done():
+                _, pending = await asyncio.wait({io}, timeout=_DRAIN_GRACE_S)
+                if pending:
+                    tree.kill()
+                    await asyncio.wait({io}, timeout=_KILL_GRACE_S)
+            return await exited
+        finally:
+            for task in (io, exited):
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    async def _exited(self) -> int:
+        """Return the child's exit code as soon as it exits, pipes open or not."""
+        while (code := self._process.returncode) is None:
+            await asyncio.sleep(_EXIT_POLL_S)
+        return code
+
+    async def _pump(self, stream: asyncio.StreamReader | None, sink: _Sink) -> None:
+        if stream is None:
+            return
+        while chunk := await stream.read(_READ_CHUNK):
+            sink.feed(chunk)
+            self._activity.touch()
+
+    async def _feed(self) -> None:
+        pipe = self._process.stdin
+        if pipe is None:
+            return
+        try:
+            if self._spec.stdin:
+                pipe.write(self._spec.stdin)
+                await pipe.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the child exited or closed stdin early; its output still counts
+        finally:
+            pipe.close()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                await pipe.wait_closed()
+
+
+async def _spawn(spec: ProcessSpec) -> asyncio.subprocess.Process:
+    try:
+        return await asyncio.create_subprocess_exec(
+            spec.argv[0],
+            *spec.argv[1:],
+            stdin=asyncio.subprocess.PIPE if spec.stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=spec.cwd,
+            env=dict(spec.env),
+            **_CREATION_KWARGS,
+        )
+    except (OSError, NotImplementedError) as exc:
+        raise ProcessSpawnError(f"cannot start {spec.argv[0]!r}: {exc}") from exc
+
+
+async def _idle_watchdog(activity: _Activity, idle_timeout_s: float) -> None:
+    tick = min(1.0, idle_timeout_s / 4)
+    while time.monotonic() - activity.last < idle_timeout_s:
+        await asyncio.sleep(tick)
+
+
+async def _collect_after_kill(
+    main: asyncio.Future[int], process: asyncio.subprocess.Process
+) -> int | None:
+    """After a kill the pipes close and ``main`` finishes; don't wait forever if not."""
+    try:
+        return await asyncio.wait_for(asyncio.shield(main), _KILL_GRACE_S)
+    except TimeoutError:
+        return process.returncode
+
+
+def run_process_sync(spec: ProcessSpec) -> ProcessResult:
+    """Blocking convenience wrapper for callers outside an event loop."""
+    return asyncio.run(run_process(spec))

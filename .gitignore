@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local configuration and state (never commit: personal plans, quotas, run history)
+.orchestra.toml
+routes.toml
+*.sqlite3
+*.sqlite3-*
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

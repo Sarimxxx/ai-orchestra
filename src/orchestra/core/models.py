@@ -1,0 +1,65 @@
+"""Validated, immutable domain records shared by the state store, providers and router."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+ProviderName = Literal["claude-code", "codex", "antigravity", "manual"]
+WindowKind = Literal["5h", "weekly", "other"]
+Outcome = Literal["success", "failed", "quota", "auth", "timeout", "invalid-output", "denied"]
+
+
+class Record(BaseModel):
+    """Base for every record: unknown fields are errors, instances are immutable."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class QuotaWindow(Record):
+    """One rate-limit window. ``used_fraction=None`` means *unknown*, never 0%."""
+
+    kind: WindowKind
+    used_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+    resets_at: datetime | None = None
+
+    @property
+    def remaining_fraction(self) -> float | None:
+        return None if self.used_fraction is None else 1.0 - self.used_fraction
+
+
+class QuotaSnapshot(Record):
+    """Quota of one pool (e.g. Antigravity "Gemini Models") at one moment."""
+
+    provider: ProviderName
+    pool: str = Field(min_length=1)
+    windows: tuple[QuotaWindow, ...]
+    observed_at: datetime = Field(default_factory=utc_now)
+    source: str = Field(min_length=1)
+
+    @field_validator("observed_at")
+    @classmethod
+    def _require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("observed_at must be timezone-aware")
+        return value
+
+
+class AttemptRecord(Record):
+    """One call to one provider CLI, successful or not."""
+
+    run_id: int = Field(ge=1)
+    provider: ProviderName
+    model: str | None = None
+    effort: str | None = None
+    role: str = Field(min_length=1)
+    outcome: Outcome
+    duration_s: float = Field(ge=0.0)
+    error: str | None = None
+    started_at: datetime = Field(default_factory=utc_now)

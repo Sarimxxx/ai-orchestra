@@ -382,7 +382,9 @@ def fake_config(tmp_path: Path) -> None:
 def test_cli_council(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["council", "--cwd", str(tmp_path), "What", "is", "6*7?"]) == 0
     out = capsys.readouterr().out
-    assert "Answer A — codex:gpt-6.2-sol@medium" in out
+    # auto members: two distinct vendors, in whatever order the live pool states rank them
+    assert "— codex:gpt-6.2-sol@medium" in out
+    assert "— antigravity:gemini-4-neon-medium" in out
     assert "Synthesis" in out
     assert main(["council", "--cwd", str(tmp_path), "--synthesizer", "none", "--json", "q"]) == 0
     data = json.loads(capsys.readouterr().out)
@@ -397,9 +399,9 @@ def test_cli_review_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str
     spec_file = tmp_path / "spec.md"
     spec_file.write_text("loop n times", encoding="utf-8")
     common = ["review", "--cwd", str(tmp_path), "--diff-file", str(diff_file)]
-    assert main([*common, "--spec", f"@{spec_file}"]) == 1  # codex finds a high issue
+    assert main([*common, "--critics", "codex", "--spec", f"@{spec_file}"]) == 1  # high issue
     assert "Off-by-one" in capsys.readouterr().out
-    assert main([*common, "--fail-on", "critical"]) == 0
+    assert main([*common, "--critics", "codex", "--fail-on", "critical"]) == 0
     capsys.readouterr()
     assert main([*common, "--critics", "agy", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["findings"] == []

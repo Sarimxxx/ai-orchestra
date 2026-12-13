@@ -1,0 +1,164 @@
+"""Routing applied to real work: live pool states, ``auto`` roles, failover, cost samples."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from orchestra import service
+from orchestra.core.config import Settings, Strategy, Tier
+from orchestra.core.errors import OrchestraError
+from orchestra.core.models import ProviderName, QuotaSnapshot
+from orchestra.core.state import StateStore
+from orchestra.providers import Provider, TaskRequest, TaskResult
+from orchestra.providers.base import Access
+from orchestra.roles import RoleSpec
+from orchestra.routing.costmodel import CostModel
+from orchestra.routing.pools import PoolView, assess
+from orchestra.routing.router import Ranked, RouteDecision, Router
+
+#: Errors after which the same task is retried once on the next-best *other* pool.
+FAILOVER_ERRORS = frozenset({"quota", "auth", "invalid-output"})
+
+
+async def pool_views(
+    settings: Settings, providers: Mapping[ProviderName, Provider], store: StateStore
+) -> dict[tuple[ProviderName, str], PoolView]:
+    views: dict[tuple[ProviderName, str], PoolView] = {}
+    for view in await service.collect_quota(providers, store):
+        if view.snapshot is None:
+            continue
+        reserve = settings.routing.claude_reserve if view.provider == "claude-code" else 0.0
+        pool = view.snapshot.pool
+        views[(view.provider, pool)] = assess(
+            view.provider, pool, view.snapshot, settings.routing, reserve=reserve
+        )
+    return views
+
+
+async def make_router(
+    settings: Settings,
+    providers: Mapping[ProviderName, Provider],
+    store: StateStore,
+    strategy: Strategy | None = None,
+) -> Router:
+    pools = await pool_views(settings, providers, store)
+    return Router(
+        settings, pools, available=providers, cost=CostModel(store).estimate, strategy=strategy
+    )
+
+
+def explain_empty(decision: RouteDecision) -> str:
+    reasons = "; ".join(f"{role}: {why}" for role, why in decision.excluded) or "no candidates"
+    return f"no agent available for role {decision.role_name!r} ({reasons})"
+
+
+# ----------------------------------------------------------------- cost samples
+async def _quota_now(provider: Provider, store: StateStore, pool: str) -> QuotaSnapshot | None:
+    if provider.direct_quota:
+        try:
+            snapshots = await provider.quota()
+        except OrchestraError:
+            return None
+        for snapshot in snapshots:
+            store.record_quota(snapshot)
+    else:
+        snapshots = store.latest_quota(provider.name)
+    return next((s for s in snapshots if s.pool == pool), None)
+
+
+@dataclass(frozen=True, slots=True)
+class AutoRun:
+    result: TaskResult
+    decision: RouteDecision
+    attempts: tuple[Ranked, ...]
+    cost_sample: float | None = None
+
+
+async def run_routed(
+    settings: Settings,
+    providers: Mapping[ProviderName, Provider],
+    store: StateStore,
+    *,
+    prompt: str,
+    cwd: Path,
+    role_name: str,
+    tier: Tier | None = None,
+    access: Access = "read-only",
+    timeout_s: float | None = None,
+    strategy: Strategy | None = None,
+) -> AutoRun:
+    """Route one task, run it, fail over once to another pool on quota/auth errors."""
+    router = await make_router(settings, providers, store, strategy)
+    decision = router.decide(role_name, tier)
+    if decision.chosen is None:
+        raise OrchestraError(explain_empty(decision))
+    run_id = store.start_run(f"ask:{role_name}")
+    record = service.make_recorder(store, run_id)
+    attempts: list[Ranked] = []
+    tried_pools: set[tuple[ProviderName, str]] = set()
+    result: TaskResult | None = None
+    sample: float | None = None
+    for choice in decision.ranked:
+        if (choice.role.provider, choice.pool) in tried_pools:
+            continue
+        if len(attempts) == 2:
+            break
+        provider = providers[choice.role.provider]
+        before = (
+            await _quota_now(provider, store, choice.pool)
+            if settings.routing.measure_cost
+            else None
+        )
+        request = TaskRequest(
+            prompt=prompt,
+            cwd=cwd,
+            model=choice.role.model,
+            effort=choice.role.effort,
+            access=access,
+            timeout_s=timeout_s,
+        )
+        result = await provider.run(request)
+        record(role_name, provider, request, result)
+        attempts.append(choice)
+        tried_pools.add((choice.role.provider, choice.pool))
+        if before is not None and result.ok:
+            after = next((s for s in result.quota if s.pool == choice.pool), None)
+            if after is None:
+                after = await _quota_now(provider, store, choice.pool)
+            if after is not None:
+                sample = CostModel(store).record(
+                    provider.name, choice.role.model, choice.role.effort, before, after
+                )
+        if result.ok or result.error not in FAILOVER_ERRORS:
+            break
+    if result is None:  # pragma: no cover - decision.chosen guarantees one attempt
+        raise OrchestraError(explain_empty(decision))
+    store.finish_run(run_id, "done" if result.ok else "failed")
+    return AutoRun(result, decision, tuple(attempts), sample)
+
+
+# ------------------------------------------------------------- role selection
+def pick_members(router: Router, size: int) -> list[RoleSpec]:
+    """``size`` council members from distinct vendors, best-ranked first."""
+    members: list[RoleSpec] = []
+    vendors: set[str] = set()
+    for _ in range(size):
+        decision = router.decide("member", exclude_vendors=vendors)
+        if decision.chosen is None:
+            break
+        members.append(decision.chosen.role)
+        vendors.add(decision.chosen.role.vendor)
+    if len(members) < 2:
+        raise OrchestraError("fewer than two vendors are available for a council")
+    return members
+
+
+def pick_one(
+    router: Router, role_name: str, *, exclude_vendors: set[str] | None = None
+) -> RoleSpec:
+    decision = router.decide(role_name, exclude_vendors=exclude_vendors or set())
+    if decision.chosen is None:
+        raise OrchestraError(explain_empty(decision))
+    return decision.chosen.role

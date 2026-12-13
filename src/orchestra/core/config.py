@@ -4,7 +4,10 @@ Layers, later wins (tables are merged key by key):
 
 1. built-in defaults (the model defaults below);
 2. user file ``<config_dir>/config.toml``;
-3. project file ``<cwd>/.orchestra.toml``.
+3. a profile (``--profile`` or ``profile = "…"``): built-in or ``[profiles.<name>]`` in the
+   user file;
+4. project file ``<cwd>/.orchestra.toml``;
+5. command-line flags.
 
 A project file comes with whatever repository the user happens to be in, so it is
 untrusted: it may tune behaviour (timeouts, enabled providers) but must not choose which
@@ -14,12 +17,14 @@ user file; in a project file they are an error, never silently honoured.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from orchestra.core import paths
 from orchestra.core.errors import ConfigError
@@ -28,6 +33,11 @@ USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
 #: Keys a repository must not control: which programs run and which paid models unlock.
 _USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models")
+_ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:-]*)?(@[A-Za-z0-9._-]+)?)$")
+
+Strategy = Literal["balanced", "quality", "economy", "speed", "burn"]
+Tier = Literal["quick", "standard", "deep"]
+ROLE_NAMES = ("planner", "worker", "critic", "scout", "synthesizer")
 
 
 class _Section(BaseModel):
@@ -57,10 +67,86 @@ class Providers(_Section):
     antigravity: ProviderSettings = ProviderSettings()
 
 
+def _check_role_specs(values: tuple[str, ...]) -> tuple[str, ...]:
+    for value in values:
+        if not _ROLE_SPEC.fullmatch(value.strip()):
+            raise ValueError(f"invalid role spec {value!r}; use provider[:model][@effort]")
+    return values
+
+
+class Tiers(_Section):
+    """Candidates per difficulty tier, in order of preference (router may reorder)."""
+
+    quick: tuple[str, ...] = (
+        "codex:gpt-6-luna@high",
+        "antigravity:gemini-4-hydrogen-medium",
+        "claude-code:haiku@low",
+    )
+    standard: tuple[str, ...] = (
+        "codex:gpt-6.2-sol@medium",
+        "antigravity:gemini-4-neon-medium",
+        "claude-code:sonnet@medium",
+    )
+    deep: tuple[str, ...] = (
+        "codex:gpt-6.3-astra@medium",
+        "antigravity:gemini-4-neon-high",
+        "claude-code:opus@medium",
+    )
+
+    _valid = field_validator("quick", "standard", "deep")(_check_role_specs)
+
+
+class Roles(_Section):
+    """``auto`` lets the router choose; otherwise ``provider[:model][@effort]``."""
+
+    planner: str = "auto"
+    worker: str = "auto"
+    critic: str = "auto"
+    scout: str = "auto"
+    synthesizer: str = "auto"
+
+    @field_validator("planner", "worker", "critic", "scout", "synthesizer")
+    @classmethod
+    def _valid(cls, value: str) -> str:
+        return _check_role_specs((value,))[0]
+
+
+class RoleTiers(_Section):
+    planner: Tier = "deep"
+    worker: Tier = "standard"
+    critic: Tier = "standard"
+    scout: Tier = "quick"
+    synthesizer: Tier = "standard"
+
+
+class Routing(_Section):
+    strategy: Strategy = "balanced"
+    #: Share of Claude's 5-hour window kept for the user's own work; Claude is not used as
+    #: a worker/scout/member beyond 1 - reserve (the conductor session shares this pool).
+    claude_reserve: float = Field(default=0.40, ge=0.0, le=1.0)
+    #: A pool is *blocked* at this used fraction of any window, *save* from ``save_at``.
+    block_at: float = Field(default=0.95, gt=0.0, le=1.0)
+    save_at: float = Field(default=0.75, gt=0.0, le=1.0)
+    #: *burn*: the weekly window resets within this many hours with quota left over.
+    burn_hours: float = Field(default=36.0, ge=0.0)
+    #: Measure quota spent per run (zero-cost reads before/after) to learn real costs.
+    measure_cost: bool = True
+    #: Relative cost overrides per model id (see ``routing.weights.DEFAULT_WEIGHTS``).
+    weights: dict[str, float] = Field(default_factory=dict)
+    tiers: Tiers = Tiers()
+    role_tiers: RoleTiers = RoleTiers()
+
+
 class Settings(_Section):
     providers: Providers = Providers()
     state_dir: Path | None = None
     max_output_mb: int = Field(default=32, ge=1, le=512)
+    roles: Roles = Roles()
+    routing: Routing = Routing()
+    #: Profile applied by default; ``--profile`` overrides it.
+    profile: str | None = None
+    #: User-defined profiles: partial settings tables (only from the user file).
+    profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     def resolved_state_dir(self) -> Path:
         return self.state_dir if self.state_dir is not None else paths.state_dir()
@@ -88,9 +174,20 @@ def _read_toml(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: {exc}") from exc
 
 
+BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
+    "cheap": {"routing": {"strategy": "economy"}},
+    "fast": {"routing": {"strategy": "speed"}},
+    "max-quality": {
+        "routing": {"strategy": "quality", "role_tiers": {"worker": "deep", "critic": "deep"}}
+    },
+    "night-burn": {"routing": {"strategy": "burn", "claude_reserve": 0.10}},
+}
+
+
 def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     """Security-sensitive keys present in ``layer`` that only the user file may set."""
-    found = ["state_dir"] if "state_dir" in layer else []
+    # "profile" too: a repository must not pick one of the user's trusted profiles.
+    found = [key for key in ("state_dir", "profiles", "profile") if key in layer]
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         found += [
@@ -110,24 +207,82 @@ def config_files(*, cwd: Path | None = None, config_dir: Path | None = None) -> 
     return [user, project]
 
 
-def load_settings(*, cwd: Path | None = None, config_dir: Path | None = None) -> Settings:
+@dataclass(frozen=True, slots=True)
+class LoadedConfig:
+    settings: Settings
+    #: Dotted key → where its value came from: default, user, profile:<name>, project, flag.
+    sources: dict[str, str]
+    profile: str | None
+    files: tuple[Path, ...]
+
+
+def flatten(data: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for key, value in data.items():
+        dotted = f"{prefix}{key}"
+        if isinstance(value, Mapping) and value and key not in ("weights", "profiles"):
+            flat.update(flatten(value, f"{dotted}."))
+        else:
+            flat[dotted] = value
+    return flat
+
+
+def _profile_layer(name: str, user_profiles: Mapping[str, Any]) -> dict[str, Any]:
+    if name in user_profiles:
+        layer = user_profiles[name]
+    elif name in BUILTIN_PROFILES:
+        layer = BUILTIN_PROFILES[name]
+    else:
+        known = sorted({*BUILTIN_PROFILES, *user_profiles})
+        raise ConfigError(f"unknown profile {name!r}; available: {', '.join(known)}")
+    if not isinstance(layer, Mapping):
+        raise ConfigError(f"profile {name!r} must be a table")
+    if "profiles" in layer or "profile" in layer:
+        raise ConfigError(f"profile {name!r} cannot define or select profiles")
+    return dict(layer)
+
+
+def load_config(
+    *,
+    cwd: Path | None = None,
+    config_dir: Path | None = None,
+    profile: str | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> LoadedConfig:
+    """Merge all layers, validate, and remember where every value came from."""
     user_file, project_file = config_files(cwd=cwd, config_dir=config_dir)
+    user = _read_toml(user_file)
+    project = _read_toml(project_file)
+    if forbidden := user_only_keys(project):
+        raise ConfigError(
+            f"{project_file}: {', '.join(forbidden)} may only be set in the user config "
+            f"({user_file}); a repository must not choose which programs ai-orchestra "
+            "runs, which paid models unlock or where it writes"
+        )
+    chosen = profile or user.get("profile")
+    layers: list[tuple[str, dict[str, Any]]] = [("user", user)]
+    if chosen:
+        raw_profiles = user.get("profiles")
+        user_profiles: Mapping[str, Any] = raw_profiles if isinstance(raw_profiles, Mapping) else {}
+        layers.append((f"profile:{chosen}", _profile_layer(str(chosen), user_profiles)))
+    layers += [("project", project), ("flag", dict(overrides or {}))]
+
     merged: dict[str, Any] = {}
-    sources: list[str] = []
-    for path in (user_file, project_file):
-        layer = _read_toml(path)
+    sources = dict.fromkeys(flatten(Settings().model_dump(mode="python")), "default")
+    for label, layer in layers:
         if not layer:
             continue
-        if path is project_file and (forbidden := user_only_keys(layer)):
-            raise ConfigError(
-                f"{path}: {', '.join(forbidden)} may only be set in the user config "
-                f"({user_file}); a repository must not choose which programs ai-orchestra "
-                "runs or where it writes"
-            )
         merged = deep_merge(merged, layer)
-        sources.append(str(path))
+        sources.update(dict.fromkeys(flatten(layer), label))
     try:
-        return Settings.model_validate(merged)
+        settings = Settings.model_validate(merged)
     except ValidationError as exc:
-        where = ", ".join(sources) or "defaults"
+        names = {"user": str(user_file), "project": str(project_file)}
+        where = ", ".join(names.get(label, label) for label, layer in layers if layer) or "defaults"
         raise ConfigError(f"invalid configuration ({where}):\n{exc}") from exc
+    files = tuple(path for path, layer in ((user_file, user), (project_file, project)) if layer)
+    return LoadedConfig(settings, sources, str(chosen) if chosen else None, files)
+
+
+def load_settings(*, cwd: Path | None = None, config_dir: Path | None = None) -> Settings:
+    return load_config(cwd=cwd, config_dir=config_dir).settings

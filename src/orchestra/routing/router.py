@@ -1,0 +1,160 @@
+"""Deterministic, explainable router: which agent, model and effort plays a role.
+
+Every decision is a ranked list with reasons, so ``orchestra route`` can show exactly
+why a candidate won or was excluded. Scoring (higher wins):
+
+* preference order from the tier table: 3, 2, 1, …
+* pool state: burn +3, normal 0, unknown -0.5, save -2 (blocked is excluded)
+* strategy: economy/speed prefer cheap models, quality prefers strong ones,
+  burn doubles the burn bonus, balanced lightly prefers cheap
+* measured cost (when ≥ 3 samples): minus 20 x the share of a 5-hour window per task
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+
+from orchestra.core.config import Settings, Strategy, Tier
+from orchestra.core.models import ProviderName
+from orchestra.providers.antigravity import pool_for
+from orchestra.roles import RoleSpec, parse_role
+from orchestra.routing.costmodel import CostEstimate
+from orchestra.routing.pools import PoolState, PoolView
+from orchestra.routing.weights import CLAUDE_HEADLESS_FACTOR, model_weight
+
+_STATE_BONUS: Mapping[PoolState, float] = {
+    "burn": 3.0,
+    "normal": 0.0,
+    "unknown": -0.5,
+    "save": -2.0,
+    "blocked": 0.0,
+}
+_LEARNED_SCALE = 20.0
+
+CostLookup = Callable[[ProviderName, str | None, str | None], CostEstimate | None]
+
+
+def pool_of(role: RoleSpec) -> str:
+    if role.provider == "antigravity":
+        return pool_for(role.model or "")
+    return {"claude-code": "claude", "codex": "codex"}.get(role.provider, role.provider)
+
+
+@dataclass(frozen=True, slots=True)
+class Ranked:
+    role: RoleSpec
+    pool: str
+    state: PoolState
+    score: float
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RouteDecision:
+    role_name: str
+    tier: Tier
+    strategy: Strategy
+    explicit: bool
+    ranked: tuple[Ranked, ...]
+    excluded: tuple[tuple[RoleSpec, str], ...] = field(default=())
+
+    @property
+    def chosen(self) -> Ranked | None:
+        return self.ranked[0] if self.ranked else None
+
+
+class Router:
+    def __init__(
+        self,
+        settings: Settings,
+        pools: Mapping[tuple[ProviderName, str], PoolView],
+        *,
+        available: Collection[ProviderName],
+        cost: CostLookup | None = None,
+        strategy: Strategy | None = None,
+    ) -> None:
+        self.settings = settings
+        self.pools = pools
+        self.available = set(available)
+        self.cost = cost
+        self.strategy: Strategy = strategy or settings.routing.strategy
+
+    def tier_for(self, role_name: str) -> Tier:
+        tier: Tier = getattr(self.settings.routing.role_tiers, role_name, "standard")
+        return tier
+
+    def candidates(self, role_name: str, tier: Tier) -> tuple[list[RoleSpec], bool]:
+        configured = getattr(self.settings.roles, role_name, "auto")
+        if configured != "auto":
+            return [parse_role(configured).with_defaults()], True
+        specs = getattr(self.settings.routing.tiers, tier)
+        return [parse_role(spec).with_defaults() for spec in specs], False
+
+    def decide(
+        self,
+        role_name: str,
+        tier: Tier | None = None,
+        *,
+        exclude_vendors: Collection[str] = (),
+        exclude: Collection[RoleSpec] = (),
+    ) -> RouteDecision:
+        tier = tier or self.tier_for(role_name)
+        candidates, explicit = self.candidates(role_name, tier)
+        ranked: list[Ranked] = []
+        excluded: list[tuple[RoleSpec, str]] = []
+        for index, role in enumerate(candidates):
+            reason = self._exclusion(role, exclude_vendors, exclude)
+            if reason:
+                excluded.append((role, reason))
+                continue
+            pool = pool_of(role)
+            view = self.pools.get((role.provider, pool))
+            state: PoolState = view.state if view else "unknown"
+            if state == "blocked":
+                excluded.append((role, f"pool {pool} blocked: {view.reason if view else ''}"))
+                continue
+            score, reasons = self._score(role, index, len(candidates), state, view)
+            ranked.append(Ranked(role, pool, state, score, tuple(reasons)))
+        ranked.sort(key=lambda item: item.score, reverse=True)
+        return RouteDecision(
+            role_name, tier, self.strategy, explicit, tuple(ranked), tuple(excluded)
+        )
+
+    def _exclusion(
+        self, role: RoleSpec, exclude_vendors: Collection[str], exclude: Collection[RoleSpec]
+    ) -> str | None:
+        if role.provider not in self.available:
+            return "provider not enabled"
+        if role.vendor in exclude_vendors:
+            return f"same vendor as the author ({role.vendor})"
+        if any(role.provider == other.provider and role.model == other.model for other in exclude):
+            return "already chosen"
+        return None
+
+    def _score(
+        self, role: RoleSpec, index: int, total: int, state: PoolState, view: PoolView | None
+    ) -> tuple[float, list[str]]:
+        reasons = [f"preference #{index + 1}"]
+        score = float(total - index)
+        bonus = _STATE_BONUS[state] * (2.0 if self.strategy == "burn" and state == "burn" else 1.0)
+        score += bonus
+        reasons.append(f"pool {state}" + (f" ({view.reason})" if view else ""))
+        weight = model_weight(role.model, role.effort, self.settings.routing.weights)
+        if role.provider == "claude-code":
+            weight *= CLAUDE_HEADLESS_FACTOR
+        learned = self.cost(role.provider, role.model, role.effort) if self.cost else None
+        if learned is not None:
+            score -= learned.mean_fraction * _LEARNED_SCALE
+            reasons.append(
+                f"measured {learned.mean_fraction:.1%} of 5h per task ({learned.samples} runs)"
+            )
+        if self.strategy in ("economy", "speed"):
+            score -= 2.0 * weight
+            reasons.append(f"{self.strategy}: cost weight {weight:.2f}")
+        elif self.strategy == "quality":
+            score += min(weight, 4.0)
+            reasons.append(f"quality: strength proxy {weight:.2f}")
+        elif self.strategy == "balanced":
+            score -= 0.5 * weight
+        return round(score, 3), reasons

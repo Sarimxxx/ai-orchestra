@@ -12,12 +12,16 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, roles, service
+from orchestra import __version__, autoroute, roles, service
 from orchestra.core import config, paths
 from orchestra.core.errors import OrchestraError
+from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
 from orchestra.modes.review import ReviewReport, git_diff
-from orchestra.providers import TaskRequest
+from orchestra.providers import ModelInfo, Provider, TaskRequest
+from orchestra.providers.base import Access
+from orchestra.routing.pools import PoolView, assess
+from orchestra.routing.weights import model_weight
 
 _STATUS_MARK = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
 
@@ -29,13 +33,21 @@ def _force_utf8(*streams: object) -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argparse spec
     parser = argparse.ArgumentParser(
         prog="orchestra",
         description="Subscription-only orchestrator for the Claude Code, Codex and "
         "Antigravity CLIs.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--profile", help="apply a profile (cheap, fast, max-quality, night-burn, …)"
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=["balanced", "quality", "economy", "speed", "burn"],
+        help="routing strategy for this command",
+    )
     commands = parser.add_subparsers(dest="command", metavar="<command>")
 
     show_paths = commands.add_parser("paths", help="show configuration and state locations")
@@ -51,8 +63,11 @@ def _build_parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="show subscription quota of every pool")
     status.add_argument("--json", action="store_true")
 
-    ask = commands.add_parser("ask", help="run one task on one provider")
-    ask.add_argument("--provider", required=True, choices=sorted(service.PROVIDER_TYPES))
+    ask = commands.add_parser("ask", help="run one task (routed automatically by default)")
+    ask.add_argument(
+        "--provider", default="auto", choices=["auto", *sorted(service.PROVIDER_TYPES)]
+    )
+    ask.add_argument("--tier", choices=["quick", "standard", "deep"], help="task difficulty")
     ask.add_argument("--model")
     ask.add_argument("--effort")
     ask.add_argument(
@@ -68,12 +83,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     council.add_argument(
         "--members",
-        default="codex,antigravity",
-        help="comma-separated roles provider[:model][@effort] (default: codex,antigravity)",
+        default="auto",
+        help="'auto' (distinct vendors chosen by the router) or roles provider[:model][@effort]",
     )
     council.add_argument(
-        "--synthesizer", default="codex", help="role that compares the answers, or 'none'"
+        "--synthesizer", default="auto", help="role that compares the answers, 'auto' or 'none'"
     )
+    council.add_argument("--size", type=int, default=2, help="members when --members auto")
     council.add_argument("--cwd", type=Path, default=None)
     council.add_argument("--json", action="store_true")
     council.add_argument("question", nargs="*", help="'-' or nothing reads stdin")
@@ -83,7 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
     source.add_argument("--base", help="review <base>...HEAD (default: uncommitted vs HEAD)")
     source.add_argument("--staged", action="store_true", help="review staged changes")
     source.add_argument("--diff-file", type=Path, help="review a saved diff")
-    review.add_argument("--critics", help="comma-separated roles (default: one other vendor)")
+    review.add_argument("--critics", help="comma-separated roles (default: routed, other vendor)")
     review.add_argument(
         "--author",
         help="who wrote the change (claude/codex/agy); critics must be another vendor",
@@ -98,15 +114,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     review.add_argument("--cwd", type=Path, default=None)
     review.add_argument("--json", action="store_true")
+    route = commands.add_parser("route", help="explain which agent the router would pick")
+    route.add_argument(
+        "--role",
+        default="worker",
+        choices=["planner", "worker", "critic", "scout", "synthesizer", "member"],
+    )
+    route.add_argument("--tier", choices=["quick", "standard", "deep"])
+    route.add_argument("--author", help="exclude this vendor (as for critics)")
+    route.add_argument("--json", action="store_true")
+
+    models = commands.add_parser("models", help="live model catalogs with pools and weights")
+    models.add_argument("--json", action="store_true")
+
+    cfg = commands.add_parser("config", help="show the effective configuration")
+    cfg.add_argument("--sources", action="store_true", help="show where each value came from")
+    cfg.add_argument("--json", action="store_true")
+
+    commands.add_parser("profiles", help="list built-in and user profiles")
+
+    init = commands.add_parser("init", help="write a commented user config to start from")
+    init.add_argument("--force", action="store_true", help="overwrite an existing config")
     return parser
+
+
+def _loaded(args: argparse.Namespace) -> config.LoadedConfig:
+    overrides = {"routing": {"strategy": args.strategy}} if args.strategy else None
+    return config.load_config(profile=args.profile, overrides=overrides)
 
 
 def _print_json(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
 
-def _cmd_paths(as_json: bool) -> int:
-    settings = config.load_settings()
+def _cmd_paths(args: argparse.Namespace) -> int:
+    as_json = args.json
+    settings = _loaded(args).settings
     info = {
         "config_files": [str(path) for path in config.config_files()],
         "state_dir": str(settings.resolved_state_dir()),
@@ -124,7 +167,7 @@ def _cmd_paths(as_json: bool) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    providers = service.build_providers(config.load_settings(), only=args.provider)
+    providers = service.build_providers(_loaded(args).settings, only=args.provider)
     checks = asyncio.run(service.doctor(providers, deep=args.deep))
     if args.json:
         _print_json([asdict(check) for check in checks])
@@ -139,30 +182,41 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if any(check.status == "fail" for check in checks) else 0
 
 
-def _cmd_status(as_json: bool) -> int:
-    settings = config.load_settings()
+def _cmd_status(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
     providers = service.build_providers(settings)
     with service.open_store(settings) as store:
         views = asyncio.run(service.collect_quota(providers, store))
-    if as_json:
-        _print_json(
-            [
+    states: dict[tuple[str, str], PoolView] = {}
+    for view in views:
+        if view.snapshot is not None:
+            reserve = settings.routing.claude_reserve if view.provider == "claude-code" else 0.0
+            states[(view.provider, view.snapshot.pool)] = assess(
+                view.provider, view.snapshot.pool, view.snapshot, settings.routing, reserve=reserve
+            )
+    if args.json:
+        rows = []
+        for v in views:
+            state = states.get((v.provider, v.snapshot.pool)) if v.snapshot else None
+            rows.append(
                 {
                     "provider": v.provider,
                     "fresh": v.fresh,
                     "error": v.error,
+                    "state": state.state if state else None,
+                    "reason": state.reason if state else None,
                     "snapshot": v.snapshot.model_dump(mode="json") if v.snapshot else None,
                 }
-                for v in views
-            ]
-        )
+            )
+        _print_json(rows)
         return 0
     for view in views:
         if view.snapshot is None:
             print(f"{view.provider:<12} {view.error}")
             continue
+        state = states[(view.provider, view.snapshot.pool)]
         age = "" if view.fresh else f" (as of {service.humanize_ago(view.snapshot.observed_at)})"
-        print(f"{view.provider:<12} {service.describe(view.snapshot)}{age}")
+        print(f"{view.provider:<12} [{state.state:<7}] {service.describe(view.snapshot)}{age}")
     return 0
 
 
@@ -178,21 +232,57 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     prompt = _read_prompt(args.prompt).strip()
     if not prompt:
         raise OrchestraError("empty prompt")
-    settings = config.load_settings()
-    provider = service.build_providers(settings, only=[args.provider])[args.provider]
-    request = TaskRequest(
-        prompt=prompt,
-        cwd=(args.cwd or Path.cwd()).resolve(),
-        model=args.model,
-        effort=args.effort,
-        access="workspace-write" if args.write else "read-only",
-        timeout_s=args.timeout,
-    )
-    with service.open_store(settings) as store:
-        result = asyncio.run(service.ask(provider, request, store))
+    settings = _loaded(args).settings
+    cwd = (args.cwd or Path.cwd()).resolve()
+    access: Access = "workspace-write" if args.write else "read-only"
+    route_info: dict[str, Any] | None = None
+    if args.provider == "auto":
+        if args.model or args.effort:
+            raise OrchestraError("--model/--effort need an explicit --provider")
+        providers = service.build_providers(settings)
+        with service.open_store(settings) as store:
+            run = asyncio.run(
+                autoroute.run_routed(
+                    settings,
+                    providers,
+                    store,
+                    prompt=prompt,
+                    cwd=cwd,
+                    role_name="worker",
+                    tier=args.tier,
+                    access=access,
+                    timeout_s=args.timeout,
+                    strategy=args.strategy,
+                )
+            )
+        result = run.result
+        route_info = {
+            "tried": [str(choice.role) for choice in run.attempts],
+            "strategy": run.decision.strategy,
+            "tier": run.decision.tier,
+        }
+        if not args.json:
+            print(
+                f"routed: {' -> '.join(route_info['tried'])} "
+                f"({run.decision.tier}, {run.decision.strategy})",
+                file=sys.stderr,
+            )
+    else:
+        provider = service.build_providers(settings, only=[args.provider])[args.provider]
+        request = TaskRequest(
+            prompt=prompt,
+            cwd=cwd,
+            model=args.model,
+            effort=args.effort,
+            access=access,
+            timeout_s=args.timeout,
+        )
+        with service.open_store(settings) as store:
+            result = asyncio.run(service.ask(provider, request, store))
     if args.json:
         payload = asdict(result)
         payload["quota"] = [s.model_dump(mode="json") for s in result.quota]
+        payload["route"] = route_info
         _print_json(payload)
     else:
         for warning in result.warnings:
@@ -211,19 +301,29 @@ def _cmd_council(args: argparse.Namespace) -> int:
     question = _read_prompt(args.question).strip()
     if not question:
         raise OrchestraError("empty question")
-    members = roles.parse_roles(args.members)
-    synthesizer = None if args.synthesizer.lower() == "none" else roles.parse_role(args.synthesizer)
-    members = [member.with_defaults() for member in members]
-    synthesizer = synthesizer.with_defaults() if synthesizer else None
-    settings = config.load_settings()
+    settings = _loaded(args).settings
     providers = service.build_providers(settings)
     cwd = (args.cwd or Path.cwd()).resolve()
-    with service.open_store(settings) as store:
-        result = asyncio.run(
-            service.council(
-                providers, store, question, cwd, members=members, synthesizer=synthesizer
-            )
+
+    async def go(store: StateStore) -> CouncilResult:
+        router = await autoroute.make_router(settings, providers, store, args.strategy)
+        if args.members.strip().lower() == "auto":
+            members = autoroute.pick_members(router, max(2, args.size))
+        else:
+            members = [member.with_defaults() for member in roles.parse_roles(args.members)]
+        choice = args.synthesizer.strip().lower()
+        if choice == "none":
+            synthesizer = None
+        elif choice == "auto":
+            synthesizer = autoroute.pick_one(router, "synthesizer")
+        else:
+            synthesizer = roles.parse_role(args.synthesizer).with_defaults()
+        return await service.council(
+            providers, store, question, cwd, members=members, synthesizer=synthesizer
         )
+
+    with service.open_store(settings) as store:
+        result = asyncio.run(go(store))
     if args.json:
         _print_json(
             {
@@ -289,12 +389,15 @@ def _cmd_review(args: argparse.Namespace) -> int:
     else:
         diff = asyncio.run(git_diff(cwd, base=args.base, staged=args.staged))
     author_vendor = roles.parse_role(args.author).vendor if args.author else None
-    settings = config.load_settings()
+    settings = _loaded(args).settings
     providers = service.build_providers(settings)
     if args.critics:
         critics = [critic.with_defaults() for critic in roles.parse_roles(args.critics)]
     else:
-        critics = service.default_critics(providers, author_vendor)
+        excluded = {author_vendor} if author_vendor else set()
+        with service.open_store(settings) as store:
+            router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+            critics = [autoroute.pick_one(router, "critic", exclude_vendors=excluded)]
     test_log = args.test_log.read_text(encoding="utf-8") if args.test_log else None
     with service.open_store(settings) as store:
         report = asyncio.run(
@@ -356,17 +459,191 @@ def _print_review(report: ReviewReport) -> None:
         print(f"         fix: {finding.suggestion}")
 
 
+def _cmd_route(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    providers = service.build_providers(settings)
+    exclude = {roles.parse_role(args.author).vendor} if args.author else set()
+    with service.open_store(settings) as store:
+        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+        decision = router.decide(args.role, args.tier, exclude_vendors=exclude)
+    if args.json:
+        _print_json(
+            {
+                "role": decision.role_name,
+                "tier": decision.tier,
+                "strategy": decision.strategy,
+                "explicit": decision.explicit,
+                "ranked": [
+                    {
+                        "role": str(r.role),
+                        "pool": r.pool,
+                        "state": r.state,
+                        "score": r.score,
+                        "reasons": list(r.reasons),
+                    }
+                    for r in decision.ranked
+                ],
+                "excluded": [{"role": str(role), "reason": why} for role, why in decision.excluded],
+            }
+        )
+        return 0 if decision.chosen else 1
+    print(
+        f"role {decision.role_name} · tier {decision.tier} · strategy {decision.strategy}"
+        + (" · fixed by [roles]" if decision.explicit else "")
+    )
+    for index, ranked in enumerate(decision.ranked):
+        mark = "→" if index == 0 else " "
+        print(f" {mark} {ranked.score:>6.2f}  {ranked.role}  [{ranked.pool}: {ranked.state}]")
+        print(f"            {'; '.join(ranked.reasons)}")
+    for role, why in decision.excluded:
+        print(f"   ✗ {role}: {why}")
+    return 0 if decision.chosen else 1
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    providers = service.build_providers(settings)
+
+    async def gather() -> list[tuple[str, list[ModelInfo] | str]]:
+        async def one(provider: Provider) -> tuple[str, list[ModelInfo] | str]:
+            try:
+                return provider.name, await provider.catalog()
+            except OrchestraError as exc:
+                return provider.name, str(exc)
+
+        return list(await asyncio.gather(*(one(p) for p in providers.values())))
+
+    catalogs = asyncio.run(gather())
+    rows: list[dict[str, Any]] = []
+    for name, models in catalogs:
+        if isinstance(models, str):
+            rows.append({"provider": name, "error": models})
+            continue
+        for model in models:
+            effort = model.default_effort or (model.efforts[0] if model.efforts else None)
+            rows.append(
+                {
+                    "provider": name,
+                    "model": model.id,
+                    "label": model.label,
+                    "pool": model.pool,
+                    "efforts": list(model.efforts),
+                    "weight": round(model_weight(model.id, effort, settings.routing.weights), 3),
+                }
+            )
+    if args.json:
+        _print_json(rows)
+        return 0
+    for row in rows:
+        if "error" in row:
+            print(f"{row['provider']:<12} error: {row['error']}")
+        else:
+            efforts = ",".join(row["efforts"]) or "-"
+            print(
+                f"{row['provider']:<12} {row['model']:<32} pool={row['pool']:<22} "
+                f"weight={row['weight']:<6} efforts={efforts}"
+            )
+    return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    loaded = _loaded(args)
+    data = loaded.settings.model_dump(mode="json")
+    if args.json:
+        _print_json(
+            {
+                "profile": loaded.profile,
+                "files": [str(f) for f in loaded.files],
+                "settings": data,
+                "sources": loaded.sources if args.sources else None,
+            }
+        )
+        return 0
+    print(f"profile: {loaded.profile or '(none)'}")
+    print("files:   " + (", ".join(str(f) for f in loaded.files) or "(defaults only)"))
+    for key, value in sorted(config.flatten(data).items()):
+        source = f"   [{loaded.sources.get(key, 'default')}]" if args.sources else ""
+        print(f"  {key} = {json.dumps(value, ensure_ascii=False)}{source}")
+    return 0
+
+
+def _cmd_profiles(args: argparse.Namespace) -> int:
+    loaded = _loaded(args)
+    for name, layer in config.BUILTIN_PROFILES.items():
+        print(f"  {name:<12} (built-in)  {json.dumps(layer)}")
+    for name, layer in loaded.settings.profiles.items():
+        print(f"  {name:<12} (user)      {json.dumps(layer)}")
+    return 0
+
+
+INIT_TEMPLATE = """\
+# ai-orchestra user configuration — see `orchestra config --sources` for what is active.
+# Everything is optional; delete what you do not need.
+
+# profile = "cheap"            # default profile: cheap | fast | max-quality | night-burn | yours
+
+[routing]
+strategy = "balanced"          # balanced | quality | economy | speed | burn
+claude_reserve = 0.40          # share of Claude's 5-hour window kept for you
+# block_at = 0.95              # pool counts as exhausted at this used fraction
+# save_at = 0.75               # ... and is spared from this fraction on
+# measure_cost = true          # learn real cost per model from quota deltas
+
+[routing.role_tiers]           # difficulty used when a role is "auto"
+planner = "deep"
+worker = "standard"
+critic = "standard"
+scout = "quick"
+synthesizer = "standard"
+
+# [routing.tiers]              # candidates per tier, best first: provider[:model][@effort]
+# standard = ["codex:gpt-6.2-sol@medium", "agy:gemini-4-neon-medium", "claude:sonnet@medium"]
+
+# [routing.weights]            # relative cost overrides per model id
+# "gpt-6.3-astra" = 1.0
+
+[roles]                        # "auto" or a fixed provider[:model][@effort]
+planner = "auto"
+worker = "auto"
+critic = "auto"                # always from a different vendor than the author
+scout = "auto"
+synthesizer = "auto"
+
+# [profiles.exam-week]         # your own profile: any of the tables above
+# routing = { strategy = "economy", claude_reserve = 0.6 }
+
+# [providers.claude_code]
+# blocked_models = ["fable"]   # models billed outside your plan (user file only)
+"""
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    target = config.config_files()[0]
+    if target.exists() and not args.force:
+        raise OrchestraError(f"{target} already exists; use --force to overwrite")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(INIT_TEMPLATE, encoding="utf-8")
+    config.load_config()  # fail loudly if the template ever stops validating
+    print(f"wrote {target}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _force_utf8(sys.stdout, sys.stderr)
     parser = _build_parser()
     args = parser.parse_args(argv)
     handlers = {
-        "paths": lambda: _cmd_paths(args.json),
+        "paths": lambda: _cmd_paths(args),
         "doctor": lambda: _cmd_doctor(args),
-        "status": lambda: _cmd_status(args.json),
+        "status": lambda: _cmd_status(args),
         "ask": lambda: _cmd_ask(args),
         "council": lambda: _cmd_council(args),
         "review": lambda: _cmd_review(args),
+        "route": lambda: _cmd_route(args),
+        "models": lambda: _cmd_models(args),
+        "config": lambda: _cmd_config(args),
+        "profiles": lambda: _cmd_profiles(args),
+        "init": lambda: _cmd_init(args),
     }
     handler = handlers.get(args.command)
     if handler is None:

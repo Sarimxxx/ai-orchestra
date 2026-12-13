@@ -27,6 +27,11 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   mode. Verified with a negative control: without `--setting-sources user` the canary's
   repository hook ran; with it, it did not. Only the user's own settings load; slash
   commands and MCP servers are disabled with `--disable-slash-commands --strict-mcp-config`.
+- Antigravity's 5-hour window **slides**: a tiny task can read as a small *decrease*
+  (4.936% → 4.928% live), because old usage expires while it runs. The cost model
+  treats drift under 0.5% as ≈ free and larger drops as a rolled-over window.
+- Cached quota is aged correctly: a window whose reset time has passed counts as empty
+  (a 3-hour-old Claude snapshot used to keep the pool blocked after its reset).
 - Known limit: read-only modes block writes and shell, not network reads (web/MCP fetch).
   Critics only receive spec + diff + test log, never secrets.
 - Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that

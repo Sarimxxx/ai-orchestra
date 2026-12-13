@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 4: router, cost model, configurability
+- Deterministic quota-aware router with explainable rankings (`orchestra route`), pool
+  states burn/normal/save/blocked/unknown, Claude reserve, failover to another pool once.
+- `ask` is routed by default (`--tier quick|standard|deep`); council members and
+  synthesizer, and review critics, default to `auto`.
+- Learned cost model: quota deltas measured around each routed run, EWMA per model.
+- Configurable roles, tier tables, strategies, thresholds, weights; profiles (built-in
+  `cheap`, `fast`, `max-quality`, `night-burn` + user `[profiles.*]`); global
+  `--profile` / `--strategy`; per-key provenance.
+- Commands: `route`, `models`, `config [--sources]`, `profiles`, `init`; `status` shows
+  pool states.
+
+### Fixed
+- Cached quota windows past their reset time now count as empty (stale Claude snapshot
+  kept the pool blocked).
+- Antigravity's sliding 5-hour window: small negative drift is treated as ≈ zero cost.
+
 ### Added — phase 3: council and review
 - `orchestra council`: independent answers from several agents (any `provider:model@effort`),
   anonymized synthesis, no debate rounds (ADR 0004).

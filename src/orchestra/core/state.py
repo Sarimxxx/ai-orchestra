@@ -48,6 +48,18 @@ _MIGRATIONS: Final[tuple[str, ...]] = (
     );
     CREATE INDEX quota_latest ON quota_windows(provider, pool, observed_at);
     """,
+    """
+    CREATE TABLE cost_samples (
+        id          INTEGER PRIMARY KEY,
+        provider    TEXT NOT NULL,
+        model       TEXT NOT NULL,
+        effort      TEXT NOT NULL,
+        pool        TEXT NOT NULL,
+        delta       REAL NOT NULL,
+        observed_at REAL NOT NULL
+    );
+    CREATE INDEX cost_by_model ON cost_samples(provider, model, effort, id);
+    """,
 )
 
 SCHEMA_VERSION: Final = len(_MIGRATIONS)
@@ -233,6 +245,28 @@ class StateStore:
             )
             for pool, pool_rows in grouped.items()
         ]
+
+    # ----------------------------------------------------------------- costs
+    def record_cost_sample(
+        self, provider: ProviderName, model: str, effort: str, pool: str, delta: float
+    ) -> None:
+        self._db.execute(
+            """INSERT INTO cost_samples (provider, model, effort, pool, delta, observed_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (provider, model, effort, pool, delta, datetime.now(UTC).timestamp()),
+        )
+
+    def cost_samples(
+        self, provider: ProviderName, model: str, effort: str, limit: int = 50
+    ) -> list[float]:
+        """Most recent ``limit`` deltas, oldest first."""
+        rows = self._db.execute(
+            """SELECT delta FROM (SELECT id, delta FROM cost_samples
+                                  WHERE provider = ? AND model = ? AND effort = ?
+                                  ORDER BY id DESC LIMIT ?) ORDER BY id""",
+            (provider, model, effort, limit),
+        ).fetchall()
+        return [float(row["delta"]) for row in rows]
 
     def _transaction(self) -> _Transaction:
         return _Transaction(self._db)

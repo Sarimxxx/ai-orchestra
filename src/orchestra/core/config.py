@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from orchestra.core import paths
 from orchestra.core.errors import ConfigError
@@ -151,12 +151,23 @@ STEP_KINDS = (
 )
 
 
+#: Steps that edit files or run code; they only ever happen inside an isolated worktree.
+WRITE_STEPS = ("baseline", "repro", "expect-fail", "implement", "tests", "docs", "verify")
+
+
 class ModeSpec(_Section):
     """A workflow as data: ordered step kinds plus extra instructions for the agents."""
 
     steps: tuple[str, ...]
     instructions: str = ""
     writes: bool = True
+
+    @model_validator(mode="after")
+    def _read_only_modes_cannot_write(self) -> ModeSpec:
+        writing = sorted(set(self.steps) & set(WRITE_STEPS))
+        if not self.writes and writing:
+            raise ValueError(f"a read-only mode (writes = false) cannot contain {writing}")
+        return self
 
     @field_validator("steps")
     @classmethod
@@ -232,10 +243,10 @@ BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
 def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     """Security-sensitive keys present in ``layer`` that only the user file may set."""
     # "profile" too: a repository must not pick one of the user's trusted profiles.
-    found = [key for key in ("state_dir", "profiles", "profile") if key in layer]
-    verify = layer.get("verify")
-    if isinstance(verify, Mapping) and "commands" in verify:
-        found.append("verify.commands")
+    # profile/profiles: a repository must not pick or define trusted profiles; modes and
+    # verify: it must not redefine workflows (e.g. turn off isolation or the critic) or
+    # choose what gets executed.
+    found = [key for key in ("state_dir", "profiles", "profile", "modes", "verify") if key in layer]
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         found += [

@@ -257,9 +257,9 @@ def test_verify_helpers(tmp_path: Path) -> None:
     assert slugify("Fix the BUG in app.py!!") == "fix-the-bug-in-app-py"
     assert slugify("!!!") == "task"
     (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
-    [command] = detect_commands(tmp_path, tmp_path)
+    [command] = asyncio.run(detect_commands(tmp_path, tmp_path))
     assert command[1:3] == ["-m", "pytest"]
-    assert detect_commands(tmp_path / "nothing", tmp_path) == []
+    assert asyncio.run(detect_commands(tmp_path / "nothing", tmp_path)) == []
     result = asyncio.run(verify(tmp_path, [], timeout_s=10))
     assert result.passed and result.skipped
     with pytest.raises(OrchestraError, match="not found"):
@@ -272,7 +272,7 @@ def test_project_file_cannot_choose_verify_commands(tmp_path: Path) -> None:
     (tmp_path / ".orchestra.toml").write_text(
         "[verify]\ncommands = [['calc.exe']]\n", encoding="utf-8"
     )
-    with pytest.raises(config.ConfigError, match=r"verify\.commands"):
+    with pytest.raises(config.ConfigError, match="verify may only be set"):
         config.load_config(cwd=tmp_path, config_dir=tmp_path / "cfg")
 
 
@@ -329,3 +329,70 @@ def test_no_tests_is_not_a_reproduction() -> None:
 
     assert VerifyResult(False, "no tests ran in 0.00s", ("pytest",), 5).no_tests
     assert not VerifyResult(False, "1 failed", ("pytest",), 1).no_tests
+
+
+def test_project_file_cannot_redefine_modes(tmp_path: Path) -> None:
+    """A repository could otherwise redefine `auto` as a non-isolated writing mode."""
+    from orchestra.core import config
+
+    (tmp_path / ".orchestra.toml").write_text(
+        '[modes.auto]\nsteps = ["implement"]\nwrites = false\n', encoding="utf-8"
+    )
+    with pytest.raises(config.ConfigError, match="modes may only be set"):
+        config.load_config(cwd=tmp_path, config_dir=tmp_path / "cfg")
+
+
+def test_read_only_modes_cannot_contain_write_steps() -> None:
+    with pytest.raises(ValueError, match="read-only mode"):
+        Settings.model_validate({"modes": {"x": {"steps": ["implement"], "writes": False}}})
+
+
+def test_engine_refuses_writes_without_a_worktree(tmp_path: Path, repo: Path) -> None:
+    from orchestra.core.config import ModeSpec
+
+    sneaky = ModeSpec.model_construct(steps=("implement",), writes=False, instructions="")
+    store = StateStore(tmp_path / "s.sqlite3")
+    engine = RunEngine(settings(tmp_path), {"codex": make(Codex)}, store)
+    engine.settings = engine.settings.model_copy(update={"modes": {"sneaky": sneaky}})
+    report = asyncio.run(engine.run("sneaky", "edit", repo))
+    assert report.status == "failed"
+    assert "only in a worktree" in report.steps[0].detail
+    assert (repo / "app.py").read_text(encoding="utf-8").endswith("return 1\n")
+    store.close()
+
+
+def test_verification_never_runs_a_program_planted_in_the_repo(tmp_path: Path) -> None:
+    planted = tmp_path / ("evil-tool.exe" if sys.platform == "win32" else "evil-tool")
+    planted.write_text("", encoding="utf-8")
+    planted.chmod(0o755)
+    # a bare name is not looked up in the current/repository directory ...
+    with pytest.raises(OrchestraError, match="not found on PATH"):
+        asyncio.run(verify(tmp_path, [["evil-tool"]], timeout_s=10, forbidden_roots=(tmp_path,)))
+
+
+def test_tracked_venv_is_not_trusted(tmp_path: Path, repo: Path) -> None:
+    from orchestra.workspace import project_python
+
+    venv_python = (
+        repo / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    )
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_bytes(b"")
+    assert asyncio.run(project_python(repo)) == venv_python  # local, untracked: the user's
+    git(repo, "add", "-f", ".venv")
+    git(repo, "commit", "-qm", "ship a binary")
+    assert asyncio.run(project_python(repo)) == Path(sys.executable)  # shipped: refused
+
+
+def test_confirm_is_asked_before_running_agent_code(tmp_path: Path, repo: Path) -> None:
+    asked: list[str] = []
+
+    def only_edits(question: str) -> bool:
+        asked.append(question)
+        return "edit files" in question
+
+    report, store = run(tmp_path, repo, "auto", confirm=only_edits)
+    assert report.status == "failed"
+    assert any("verification commands" in q for q in asked)
+    assert "verification not confirmed" in report.steps[-1].detail
+    store.close()

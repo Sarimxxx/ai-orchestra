@@ -22,6 +22,16 @@ All notable changes to this project are documented here. The format follows
   `denied_actions` surface as a `denied` error.
 - Unique branch names when run ids repeat (recreated state database).
 
+### Security (phase 5 review)
+- A project `.orchestra.toml` can no longer set `modes` or `verify` (it could have
+  redefined `auto` as a non-isolated writing mode or switched off the critic); read-only
+  modes cannot contain write steps; the engine refuses writes without a worktree.
+- Verification programs are resolved on `PATH` only (never the current/repository
+  directory) and refused if they live inside the repository; a git-tracked `.venv`
+  interpreter is never executed.
+- `--confirm` also asks before running verification on agent-written code; the accepted
+  risk is documented in SECURITY.md.
+
 ### Added — phase 4: router, cost model, configurability
 - Deterministic quota-aware router with explainable rankings (`orchestra route`), pool
   states burn/normal/save/blocked/unknown, Claude reserve, failover to another pool once.

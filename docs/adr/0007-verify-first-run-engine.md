@@ -28,6 +28,10 @@ feedback beats uncoordinated agents.
   `PYTHONPATH`. Build by-products (`__pycache__`, caches, `node_modules`) are never
   committed.
 
+- Trust boundary (SECURITY.md): repositories cannot define modes or verification; the
+  verification step runs agent-written code on the host inside the worktree, with
+  `--confirm` as the human gate.
+
 ## Consequences
 - Parallel workers on disjoint files are not implemented yet; reviews already run in
   parallel. Sequential single-writer runs are the safe default.

@@ -140,7 +140,7 @@ class RunEngine:
             roles={name: str(role) for name, role in roles.items()},
         )
         repo = await repo_root(cwd) if mode.writes else cwd
-        commands = self._commands(repo, repo)
+        commands = await self._commands(repo, repo)
         if dry_run:
             report.steps = [StepLog(kind, "planned") for kind in mode.steps]
             report.notes.append("verify: " + (" && ".join(" ".join(c) for c in commands) or "none"))
@@ -218,9 +218,9 @@ class RunEngine:
             roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors=exclude)
         return roles
 
-    def _commands(self, workspace_path: Path, repo: Path) -> list[list[str]]:
+    async def _commands(self, workspace_path: Path, repo: Path) -> list[list[str]]:
         configured = [list(command) for command in self.settings.verify.commands]
-        return configured or detect_commands(workspace_path, repo)
+        return configured or await detect_commands(workspace_path, repo)
 
     async def _execute(self, ctx: _Context, report: RunReport) -> RunReport:
         report.run_id = ctx.run_id
@@ -318,6 +318,8 @@ class RunEngine:
         return True, f"{len(research.references)} references ({research.confidence} confidence)"
 
     async def _work(self, kind: str, ctx: _Context, *, findings: str = "") -> tuple[bool, str]:
+        if ctx.workspace is None:  # defence in depth: ModeSpec validation already forbids it
+            raise OrchestraError(f"refusing step {kind!r}: writes happen only in a worktree")
         if self.confirm and not self.confirm(
             f"Let {ctx.roles['worker']} edit files in {self._workdir(ctx)} ({kind})?"
         ):
@@ -353,10 +355,21 @@ class RunEngine:
         return True, summary
 
     async def _verify_step(self, kind: str, ctx: _Context) -> tuple[bool, str]:
+        if ctx.workspace is None:
+            raise OrchestraError(f"refusing step {kind!r}: code runs only in a worktree")
+        if self.confirm and not self.confirm(
+            f"Run the verification commands on agent-written code in {ctx.workspace.path}?"
+        ):
+            raise OrchestraError("stopped: verification not confirmed")
         workdir = self._workdir(ctx)
         repo = ctx.workspace.repo if ctx.workspace else ctx.cwd
-        commands = self._commands(workdir, repo)
-        result = await verify(workdir, commands, timeout_s=self.settings.verify.timeout_s)
+        commands = await self._commands(workdir, repo)
+        result = await verify(
+            workdir,
+            commands,
+            timeout_s=self.settings.verify.timeout_s,
+            forbidden_roots=(repo, workdir),
+        )
         ctx.verification = result
         if kind == "expect-fail":
             if result.skipped:

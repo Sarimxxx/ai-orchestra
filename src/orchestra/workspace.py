@@ -8,6 +8,7 @@ reviews and merges the branch themselves.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -129,37 +130,64 @@ class VerifyResult:
         return self.returncode == 5 or "no tests ran" in self.log
 
 
-def detect_commands(workspace_path: Path, repo: Path) -> list[list[str]]:
-    """Best-effort default: pytest for Python projects (with the repo's own venv)."""
+async def detect_commands(workspace_path: Path, repo: Path) -> list[list[str]]:
+    """Best-effort default: pytest for Python projects (with the user's local venv)."""
     if any(
         (workspace_path / name).exists()
         for name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
     ):
-        return [[str(project_python(repo)), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]]
+        python = await project_python(repo)
+        return [[str(python), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]]
     return []
 
 
-def project_python(repo: Path) -> Path:
+async def project_python(repo: Path) -> Path:
+    """The repository's ``.venv`` interpreter — only if that venv is the user's own.
+
+    A ``.venv`` tracked by git ships with the repository: running its binary would let
+    the repository choose what executes, so ai-orchestra's own interpreter is used then.
+    """
     for candidate in (repo / ".venv" / "Scripts" / "python.exe", repo / ".venv" / "bin" / "python"):
         if candidate.is_file():
-            return candidate
+            tracked = await git(repo, "ls-files", "--error-unmatch", "--", ".venv")
+            return Path(sys.executable) if tracked.ok else candidate
     return Path(sys.executable)
 
 
-def _resolve_argv(command: Sequence[str]) -> tuple[str, ...]:
+def _resolve_argv(command: Sequence[str], forbidden_roots: Sequence[Path]) -> tuple[str, ...]:
+    """Absolute path of the program.
+
+    Bare names are searched on PATH only — never in the current or the repository's
+    directory (Windows would otherwise prefer a planted ``python.exe``) — and a hit inside
+    the repository or worktree is refused. Absolute paths come from the user's config or
+    from :func:`project_python`, which already checked that a ``.venv`` is the user's own.
+    """
     if not command:
         raise OrchestraError("empty verification command")
     head = Path(command[0])
-    if not head.is_absolute():
-        found = shutil.which(command[0])
-        if found is None:
-            raise OrchestraError(f"verification command not found: {command[0]!r}")
-        head = Path(found)
-    return (str(head), *command[1:])
+    if head.is_absolute():
+        return (str(head), *command[1:])
+    search = os.pathsep.join(
+        entry
+        for entry in os.environ.get("PATH", "").split(os.pathsep)
+        if entry.strip() and Path(entry.strip().strip('"')).is_absolute()
+    )
+    found = shutil.which(command[0], path=search)
+    if found is None:
+        raise OrchestraError(f"verification command not found on PATH: {command[0]!r}")
+    resolved = Path(found).resolve()
+    for root in forbidden_roots:
+        if resolved.is_relative_to(root.resolve()):
+            raise OrchestraError(f"refusing to run {resolved}: it lives inside the repository")
+    return (found, *command[1:])
 
 
 async def verify(
-    workspace_path: Path, commands: Sequence[Sequence[str]], *, timeout_s: float
+    workspace_path: Path,
+    commands: Sequence[Sequence[str]],
+    *,
+    timeout_s: float,
+    forbidden_roots: Sequence[Path] = (),
 ) -> VerifyResult:
     """Run each command in the worktree; stop at the first failure.
 
@@ -174,7 +202,7 @@ async def verify(
     log_parts: list[str] = []
     shown: list[str] = []
     for command in commands:
-        argv = _resolve_argv(command)
+        argv = _resolve_argv(command, forbidden_roots)
         shown.append(" ".join(command))
         result = await run_process(
             ProcessSpec(argv=argv, env=env, cwd=workspace_path, timeout_s=timeout_s)

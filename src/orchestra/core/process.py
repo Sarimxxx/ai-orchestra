@@ -169,7 +169,7 @@ else:
         def close(self) -> None:
             self.kill()
 
-    _CREATION_KWARGS = {"start_new_session": True}
+    _CREATION_KWARGS: dict[str, Any] = {"start_new_session": True}
 
 
 async def run_process(spec: ProcessSpec) -> ProcessResult:

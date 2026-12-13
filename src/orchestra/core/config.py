@@ -5,6 +5,11 @@ Layers, later wins (tables are merged key by key):
 1. built-in defaults (the model defaults below);
 2. user file ``<config_dir>/config.toml``;
 3. project file ``<cwd>/.orchestra.toml``.
+
+A project file comes with whatever repository the user happens to be in, so it is
+untrusted: it may tune behaviour (timeouts, enabled providers) but must not choose which
+programs ai-orchestra launches or where it writes. Such keys are accepted only from the
+user file; in a project file they are an error, never silently honoured.
 """
 
 from __future__ import annotations
@@ -72,6 +77,19 @@ def _read_toml(path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: {exc}") from exc
 
 
+def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
+    """Security-sensitive keys present in ``layer`` that only the user file may set."""
+    found = ["state_dir"] if "state_dir" in layer else []
+    providers = layer.get("providers")
+    if isinstance(providers, Mapping):
+        found += [
+            f"providers.{name}.executable"
+            for name, section in providers.items()
+            if isinstance(section, Mapping) and "executable" in section
+        ]
+    return found
+
+
 def config_files(*, cwd: Path | None = None, config_dir: Path | None = None) -> list[Path]:
     """The candidate files in the order they are applied."""
     user = (config_dir if config_dir is not None else paths.config_dir()) / USER_FILE_NAME
@@ -80,13 +98,21 @@ def config_files(*, cwd: Path | None = None, config_dir: Path | None = None) -> 
 
 
 def load_settings(*, cwd: Path | None = None, config_dir: Path | None = None) -> Settings:
+    user_file, project_file = config_files(cwd=cwd, config_dir=config_dir)
     merged: dict[str, Any] = {}
     sources: list[str] = []
-    for path in config_files(cwd=cwd, config_dir=config_dir):
+    for path in (user_file, project_file):
         layer = _read_toml(path)
-        if layer:
-            merged = deep_merge(merged, layer)
-            sources.append(str(path))
+        if not layer:
+            continue
+        if path is project_file and (forbidden := user_only_keys(layer)):
+            raise ConfigError(
+                f"{path}: {', '.join(forbidden)} may only be set in the user config "
+                f"({user_file}); a repository must not choose which programs ai-orchestra "
+                "runs or where it writes"
+            )
+        merged = deep_merge(merged, layer)
+        sources.append(str(path))
     try:
         return Settings.model_validate(merged)
     except ValidationError as exc:

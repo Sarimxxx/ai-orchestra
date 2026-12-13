@@ -21,6 +21,9 @@ child running and burning quota. `agy -p` hangs if stdin is left open.
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumed; on POSIX it gets its own session.
   Timeouts (wall-clock and idle) terminate the whole tree.
 - stdout and stderr are drained concurrently into bounded buffers.
+- Executable overrides (`providers.*.executable`) and `state_dir` are accepted only from
+  the user config file. A project `.orchestra.toml` arrives with any cloned repository and
+  is untrusted, so those keys there are a configuration error.
 
 ## Consequences
 - No argument injection and no command-line length limit for prompts.

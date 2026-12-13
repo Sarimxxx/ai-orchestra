@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-orchestra"
+dynamic = ["version"]
+description = "Subscription-only orchestrator for the official Claude Code, Codex and Antigravity CLIs: quota-aware routing, verify-first execution, Windows-native."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ai-orchestra contributors" }]
+keywords = ["ai", "agents", "orchestrator", "claude-code", "codex", "antigravity", "cli"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Typing :: Typed",
+]
+dependencies = ["pydantic>=2.9,<3"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[project.scripts]
+orchestra = "orchestra.cli:main"
+
+[tool.hatch.version]
+path = "src/orchestra/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orchestra"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/orchestra", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "B", "A", "C4", "SIM", "RUF", "S", "PTH",
+    "PIE", "PT", "RET", "TRY", "PERF", "PL", "ARG", "ERA",
+]
+# TC (type-checking-only imports) is off on purpose: pydantic resolves annotations at runtime.
+ignore = [
+    "TRY003",   # long exception messages are deliberate: they are the user's diagnostics
+    "PLR2004",  # magic values are fine in protocol constants
+    "PLR0913",  # dataclass-like constructors legitimately take many arguments
+    "S603",     # subprocess calls are validated by core.process.validate_argv
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S108", "S603", "S607", "PLR2004", "PLR0911", "ARG001", "PLC0415", "S311"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+files = ["src"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "live: talks to the real claude/codex/agy CLIs and spends subscription quota (opt-in: -m live)",
+]
+filterwarnings = ["error"]
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+source = ["orchestra"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+]

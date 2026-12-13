@@ -1,0 +1,262 @@
+"""Windows Job Objects and process helpers via ctypes (ADR 0003).
+
+Import this module only on Windows. Every foreign function gets explicit ``argtypes`` and
+``restype``: without them 64-bit handles are truncated to a 32-bit ``int`` and calls fail
+with ``ERROR_INVALID_HANDLE``.
+"""
+
+from __future__ import annotations
+
+import sys
+
+assert sys.platform == "win32"  # noqa: S101 - mypy skips the rest of this module elsewhere
+
+import ctypes  # noqa: E402
+from ctypes import wintypes  # noqa: E402
+from typing import Any  # noqa: E402
+
+CREATE_SUSPENDED = 0x0000_0004
+CREATE_NO_WINDOW = 0x0800_0000
+
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x0000_2000
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_THREAD_SUSPEND_RESUME = 0x0002
+_TH32CS_SNAPTHREAD = 0x0000_0004
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+_RESUME_FAILED = 0xFFFF_FFFF
+_INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+class _IoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _BasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+        ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _ExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _BasicLimitInformation),
+        ("IoInfo", _IoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _BasicAccountingInformation(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", wintypes.LARGE_INTEGER),
+        ("TotalKernelTime", wintypes.LARGE_INTEGER),
+        ("ThisPeriodTotalUserTime", wintypes.LARGE_INTEGER),
+        ("ThisPeriodTotalKernelTime", wintypes.LARGE_INTEGER),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _ThreadEntry32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def _bind(name: str, restype: Any, *argtypes: Any) -> Any:
+    function = getattr(_kernel32, name)
+    function.restype = restype
+    function.argtypes = list(argtypes)
+    return function
+
+
+_H = wintypes.HANDLE
+_CreateJobObjectW = _bind("CreateJobObjectW", _H, wintypes.LPVOID, wintypes.LPCWSTR)
+_SetInformationJobObject = _bind(
+    "SetInformationJobObject", wintypes.BOOL, _H, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD
+)
+_QueryInformationJobObject = _bind(
+    "QueryInformationJobObject",
+    wintypes.BOOL,
+    _H,
+    ctypes.c_int,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+)
+_AssignProcessToJobObject = _bind("AssignProcessToJobObject", wintypes.BOOL, _H, _H)
+_TerminateJobObject = _bind("TerminateJobObject", wintypes.BOOL, _H, wintypes.UINT)
+_OpenProcess = _bind("OpenProcess", _H, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_TerminateProcess = _bind("TerminateProcess", wintypes.BOOL, _H, wintypes.UINT)
+_GetExitCodeProcess = _bind("GetExitCodeProcess", wintypes.BOOL, _H, ctypes.POINTER(wintypes.DWORD))
+_OpenThread = _bind("OpenThread", _H, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_ResumeThread = _bind("ResumeThread", wintypes.DWORD, _H)
+_CreateToolhelp32Snapshot = _bind("CreateToolhelp32Snapshot", _H, wintypes.DWORD, wintypes.DWORD)
+_Thread32First = _bind("Thread32First", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
+_Thread32Next = _bind("Thread32Next", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
+_CloseHandle = _bind("CloseHandle", wintypes.BOOL, _H)
+
+
+def _last_error() -> OSError:
+    return ctypes.WinError(ctypes.get_last_error())
+
+
+class JobObject:
+    """An anonymous job: every process assigned to it dies when the job is closed."""
+
+    def __init__(self) -> None:
+        handle: int | None = _CreateJobObjectW(None, None)
+        if not handle:
+            raise _last_error()
+        self._handle: int | None = handle
+        info = _ExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _SetInformationJobObject(
+            handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            error = _last_error()
+            self.close()
+            raise error
+
+    def __enter__(self) -> JobObject:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._handle is None
+
+    def _require(self) -> int:
+        if self._handle is None:
+            raise ValueError("job object is closed")
+        return self._handle
+
+    def assign(self, pid: int) -> None:
+        """Put process ``pid`` (ideally still suspended) into this job."""
+        job = self._require()
+        process: int | None = _OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not process:
+            raise _last_error()
+        try:
+            if not _AssignProcessToJobObject(job, process):
+                raise _last_error()
+        finally:
+            _CloseHandle(process)
+
+    def active_processes(self) -> int:
+        info = _BasicAccountingInformation()
+        if not _QueryInformationJobObject(
+            self._require(),
+            _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            None,
+        ):
+            raise _last_error()
+        return int(info.ActiveProcesses)
+
+    def terminate(self, exit_code: int = 1) -> None:
+        """Kill every process in the job. Safe to call on an empty or closed job."""
+        if self._handle is not None:
+            _TerminateJobObject(self._handle, exit_code)
+
+    def close(self) -> None:
+        """Release the handle; ``KILL_ON_JOB_CLOSE`` kills anything still running."""
+        if self._handle is not None:
+            handle, self._handle = self._handle, None
+            _CloseHandle(handle)
+
+
+def resume_process(pid: int) -> int:
+    """Resume every thread of a process created with ``CREATE_SUSPENDED``.
+
+    Returns the number of threads resumed; raises ``OSError`` if none could be resumed.
+    """
+    snapshot: int | None = _CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snapshot or snapshot == _INVALID_HANDLE_VALUE:
+        raise _last_error()
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        more = _Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread: int | None = _OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if thread:
+                    try:
+                        if _ResumeThread(thread) != _RESUME_FAILED:
+                            resumed += 1
+                    finally:
+                        _CloseHandle(thread)
+            entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+            more = _Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        _CloseHandle(snapshot)
+    if not resumed:
+        raise OSError(f"no thread of process {pid} could be resumed")
+    return resumed
+
+
+def terminate_pid(pid: int, exit_code: int = 1) -> bool:
+    """Best-effort kill of a single process. Returns ``True`` if the call succeeded."""
+    process: int | None = _OpenProcess(_PROCESS_TERMINATE, False, pid)
+    if not process:
+        return False
+    try:
+        return bool(_TerminateProcess(process, exit_code))
+    finally:
+        _CloseHandle(process)
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this PID is still running."""
+    process: int | None = _OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        code = wintypes.DWORD()
+        if not _GetExitCodeProcess(process, ctypes.byref(code)):
+            return False
+        return code.value == _STILL_ACTIVE
+    finally:
+        _CloseHandle(process)

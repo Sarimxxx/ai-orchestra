@@ -1,0 +1,26 @@
+# ai-orchestra — notes for AI assistants
+
+Subscription-only orchestrator for the official `claude`, `codex` and `agy` CLIs.
+The approved design lives in `docs/adr/` and `docs/architecture.md` (phase 7); research
+inputs are in `docs/research/` (AI-generated — treat as leads, verify before relying).
+
+## Commands (Windows PowerShell)
+- Setup: `python -m venv .venv; .venv\Scripts\python -m pip install -e ".[dev]"`
+- Tests: `.venv\Scripts\python -m pytest` (live CLI tests are opt-in: `-m live`)
+- Lint/format: `.venv\Scripts\python -m ruff check .` · `.venv\Scripts\python -m ruff format .`
+- Types: `.venv\Scripts\python -m mypy`
+
+## Invariants (never break; see ADRs)
+1. Subscriptions only: child env comes from `core/env.py` allowlist; no API keys, no `claude --bare`, no `codex --oss`.
+2. No paid overflow: never route to models outside the plan (e.g. Fable on Claude Pro); park until reset instead.
+3. Zero credential custody: never read tokens, keyrings or `auth.json`; never call private endpoints.
+4. Whole tasks, not a proxy: each CLI runs its own agent loop; we never execute model tool calls.
+5. One account per vendor; failover only across vendors.
+6. Unmodified binaries; never spoof `CLAUDE_CODE_ENTRYPOINT`.
+7. Local, human-supervised runs; no daemon/server mode.
+
+## Engineering rules
+- Launch only native executables via `core/process.run_process`; prompts go through stdin, never argv.
+- `mypy --strict` and ruff must stay clean; core coverage ≥ 85%.
+- Unit tests must not touch the network or real CLIs; use `sys.executable` + helper scripts.
+- One branch per phase (`phase-N-…`), PR into `main`, merge only after the owner's OK.

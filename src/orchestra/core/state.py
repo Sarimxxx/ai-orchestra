@@ -1,0 +1,254 @@
+"""Persistent state in SQLite (WAL): runs, attempts and quota snapshots.
+
+The schema is versioned with ``PRAGMA user_version``; migrations run in order inside a
+transaction when the store is opened.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Final
+
+from orchestra.core.models import AttemptRecord, ProviderName, QuotaSnapshot, QuotaWindow
+
+_MIGRATIONS: Final[tuple[str, ...]] = (
+    """
+    CREATE TABLE runs (
+        id          INTEGER PRIMARY KEY,
+        mode        TEXT    NOT NULL,
+        status      TEXT    NOT NULL DEFAULT 'running',
+        created_at  REAL    NOT NULL,
+        finished_at REAL
+    );
+    CREATE TABLE attempts (
+        id          INTEGER PRIMARY KEY,
+        run_id      INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        provider    TEXT    NOT NULL,
+        model       TEXT,
+        effort      TEXT,
+        role        TEXT    NOT NULL,
+        outcome     TEXT    NOT NULL,
+        duration_s  REAL    NOT NULL,
+        error       TEXT,
+        started_at  REAL    NOT NULL
+    );
+    CREATE INDEX attempts_run ON attempts(run_id);
+    CREATE TABLE quota_windows (
+        id            INTEGER PRIMARY KEY,
+        provider      TEXT NOT NULL,
+        pool          TEXT NOT NULL,
+        kind          TEXT NOT NULL,
+        used_fraction REAL,
+        resets_at     REAL,
+        observed_at   REAL NOT NULL,
+        source        TEXT NOT NULL
+    );
+    CREATE INDEX quota_latest ON quota_windows(provider, pool, observed_at);
+    """,
+)
+
+SCHEMA_VERSION: Final = len(_MIGRATIONS)
+
+
+def _ts(value: datetime | None) -> float | None:
+    return None if value is None else value.timestamp()
+
+
+def _dt(value: float | None) -> datetime | None:
+    return None if value is None else datetime.fromtimestamp(value, UTC)
+
+
+class StateStore:
+    """Thin, explicit wrapper around one SQLite connection."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
+        try:
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA foreign_keys=ON")
+            self._migrate()
+        except BaseException:
+            self._db.close()
+            raise
+
+    def __enter__(self) -> StateStore:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._db.close()
+
+    @property
+    def schema_version(self) -> int:
+        row = self._db.execute("PRAGMA user_version").fetchone()
+        return int(row[0])
+
+    def _migrate(self) -> None:
+        current = self.schema_version
+        if current > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"state database {self.path} has schema v{current}; this ai-orchestra "
+                f"understands up to v{SCHEMA_VERSION}. Upgrade ai-orchestra."
+            )
+        for version, script in enumerate(_MIGRATIONS[current:], start=current + 1):
+            statements = [part.strip() for part in script.split(";") if part.strip()]
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in statements:
+                    self._db.execute(statement)
+                self._db.execute(f"PRAGMA user_version = {version}")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
+    # ----------------------------------------------------------------- runs
+    def start_run(self, mode: str) -> int:
+        cursor = self._db.execute(
+            "INSERT INTO runs (mode, created_at) VALUES (?, ?)",
+            (mode, datetime.now(UTC).timestamp()),
+        )
+        if cursor.lastrowid is None:  # pragma: no cover - sqlite always sets it on INSERT
+            raise RuntimeError("sqlite did not return a row id")
+        return cursor.lastrowid
+
+    def finish_run(self, run_id: int, status: str) -> None:
+        cursor = self._db.execute(
+            "UPDATE runs SET status = ?, finished_at = ? WHERE id = ?",
+            (status, datetime.now(UTC).timestamp(), run_id),
+        )
+        if cursor.rowcount != 1:
+            raise KeyError(f"no run with id {run_id}")
+
+    def run_status(self, run_id: int) -> str:
+        row = self._db.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no run with id {run_id}")
+        return str(row["status"])
+
+    # ------------------------------------------------------------- attempts
+    def record_attempt(self, attempt: AttemptRecord) -> int:
+        cursor = self._db.execute(
+            """INSERT INTO attempts
+               (run_id, provider, model, effort, role, outcome, duration_s, error, started_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                attempt.run_id,
+                attempt.provider,
+                attempt.model,
+                attempt.effort,
+                attempt.role,
+                attempt.outcome,
+                attempt.duration_s,
+                attempt.error,
+                attempt.started_at.timestamp(),
+            ),
+        )
+        if cursor.lastrowid is None:  # pragma: no cover
+            raise RuntimeError("sqlite did not return a row id")
+        return cursor.lastrowid
+
+    def attempts(self, run_id: int) -> list[AttemptRecord]:
+        rows = self._db.execute(
+            "SELECT * FROM attempts WHERE run_id = ? ORDER BY id", (run_id,)
+        ).fetchall()
+        return [
+            AttemptRecord(
+                run_id=row["run_id"],
+                provider=row["provider"],
+                model=row["model"],
+                effort=row["effort"],
+                role=row["role"],
+                outcome=row["outcome"],
+                duration_s=row["duration_s"],
+                error=row["error"],
+                started_at=datetime.fromtimestamp(row["started_at"], UTC),
+            )
+            for row in rows
+        ]
+
+    # ---------------------------------------------------------------- quota
+    def record_quota(self, snapshot: QuotaSnapshot) -> None:
+        observed = snapshot.observed_at.timestamp()
+        with self._transaction():
+            self._db.executemany(
+                """INSERT INTO quota_windows
+                   (provider, pool, kind, used_fraction, resets_at, observed_at, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        snapshot.provider,
+                        snapshot.pool,
+                        window.kind,
+                        window.used_fraction,
+                        _ts(window.resets_at),
+                        observed,
+                        snapshot.source,
+                    )
+                    for window in snapshot.windows
+                ],
+            )
+
+    def latest_quota(self, provider: ProviderName) -> list[QuotaSnapshot]:
+        """The most recent snapshot of every pool of ``provider``."""
+        rows = self._db.execute(
+            """SELECT q.* FROM quota_windows q
+               JOIN (SELECT pool, MAX(observed_at) AS latest FROM quota_windows
+                     WHERE provider = ? GROUP BY pool) newest
+                 ON q.pool = newest.pool AND q.observed_at = newest.latest
+               WHERE q.provider = ?
+               ORDER BY q.pool, q.id""",
+            (provider, provider),
+        ).fetchall()
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            grouped.setdefault(row["pool"], []).append(row)
+        return [
+            QuotaSnapshot(
+                provider=provider,
+                pool=pool,
+                windows=tuple(
+                    QuotaWindow(
+                        kind=row["kind"],
+                        used_fraction=row["used_fraction"],
+                        resets_at=_dt(row["resets_at"]),
+                    )
+                    for row in pool_rows
+                ),
+                observed_at=datetime.fromtimestamp(pool_rows[0]["observed_at"], UTC),
+                source=pool_rows[0]["source"],
+            )
+            for pool, pool_rows in grouped.items()
+        ]
+
+    def _transaction(self) -> _Transaction:
+        return _Transaction(self._db)
+
+
+class _Transaction:
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
+
+    def __enter__(self) -> None:
+        self._db.execute("BEGIN IMMEDIATE")
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._db.execute("ROLLBACK" if exc_type is not None else "COMMIT")

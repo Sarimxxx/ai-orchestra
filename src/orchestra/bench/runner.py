@@ -15,6 +15,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -72,6 +73,8 @@ class PairResult(BaseModel):
     error: str | None = None
     #: Tail of the hidden-test log.
     detail: str = ""
+    #: Tail of the agent's final message (solo arms), for diagnosing odd results.
+    agent_text: str = ""
     finished_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -213,7 +216,9 @@ class BenchRunner:
         *,
         scenario: str,
         emit: Emit = lambda _line: None,
+        work_root: Path | None = None,
     ) -> None:
+        self.work_root = work_root or settings.resolved_state_dir() / "bench" / "work"
         self.settings = settings
         self.providers = providers
         self.store = store
@@ -224,25 +229,26 @@ class BenchRunner:
         return _five_hour(await service.collect_quota(self.providers, self.store))
 
     async def run_pair(self, task: BenchTask, arm: Arm) -> PairResult:
-        with tempfile.TemporaryDirectory(
-            prefix="orchestra-bench-", ignore_cleanup_errors=True
-        ) as tmp:
-            root = Path(tmp)
-            try:
-                return await self._run_pair(task, arm, root)
-            finally:
-                rmtree(root / "repo")
-                rmtree(root / "state")
+        # Not tempfile.mkdtemp: since Python 3.12 it gives the folder an owner-only ACL on
+        # Windows, and Codex's sandbox (a separate restricted account) then gets "access
+        # denied" for every file. A plain mkdir inherits normal permissions.
+        root = self.work_root / f"pair-{uuid.uuid4().hex[:12]}"
+        root.mkdir(parents=True)
+        try:
+            return await self._run_pair(task, arm, root)
+        finally:
+            rmtree(root)
 
     async def _run_pair(self, task: BenchTask, arm: Arm, root: Path) -> PairResult:
         repo = root / "repo"
         base = await init_repo(repo, task.files)
         before = await self._quota()
         started = time.monotonic()
+        agent_text = ""
         if arm.role is None:
             workdir, error, retry = await self._orchestra(task, repo, root / "state")
         else:
-            workdir, error, retry = await self._solo(task, arm, repo)
+            workdir, error, retry, agent_text = await self._solo(task, arm, repo)
         duration = time.monotonic() - started
         spent = quota_delta(before, await self._quota())
         lines = await patch_lines(workdir, base)
@@ -259,6 +265,7 @@ class BenchRunner:
             quota=spent,
             error=error,
             detail=log,
+            agent_text=agent_text[-1500:],
         )
 
     async def _orchestra(
@@ -278,13 +285,15 @@ class BenchRunner:
         )
         return workdir, error, bool(outcomes & _RETRY_OUTCOMES)
 
-    async def _solo(self, task: BenchTask, arm: Arm, repo: Path) -> tuple[Path, str | None, bool]:
+    async def _solo(
+        self, task: BenchTask, arm: Arm, repo: Path
+    ) -> tuple[Path, str | None, bool, str]:
         role = arm.role
         if role is None:
             raise OrchestraError("a solo arm needs a role")
         provider = self.providers.get(role.provider)
         if provider is None:
-            return repo, f"provider {role.provider} is not enabled", True
+            return repo, f"provider {role.provider} is not enabled", True, ""
         request = TaskRequest(
             prompt=solo_prompt(task),
             cwd=repo,
@@ -305,5 +314,6 @@ class BenchRunner:
             record("worker", provider, request, result)
         self.store.finish_run(run_id, "done" if result.ok else "failed")
         if result.ok:
-            return repo, None, False
-        return repo, f"{result.error}: {result.error_message}", result.error in _RETRY_OUTCOMES
+            return repo, None, False, result.text
+        error = f"{result.error}: {result.error_message}"
+        return repo, error, result.error in _RETRY_OUTCOMES, result.text

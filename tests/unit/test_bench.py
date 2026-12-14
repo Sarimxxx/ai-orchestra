@@ -277,6 +277,10 @@ def test_orchestra_and_solo_arms_are_judged_by_hidden_tests(tmp_path: Path) -> N
     assert by_arm["orchestra"].patch_lines > 0
     assert by_arm["solo:codex:gpt-6.2-sol@medium"].status == "solved"
     assert all(r.duration_s >= 0 for r in results)
+    # Pairs work below the state dir (normal ACLs, see runner.run_pair) and clean up.
+    work = tmp_path / "state" / "bench" / "work"
+    assert work.is_dir()
+    assert list(work.iterdir()) == []
 
 
 def test_quota_errors_pause_and_resume_skips_finished_pairs(tmp_path: Path) -> None:

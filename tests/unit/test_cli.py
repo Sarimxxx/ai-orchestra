@@ -56,3 +56,30 @@ def test_output_is_utf8_through_a_pipe(tmp_path: Path) -> None:
     )
     assert result.ok, result.stderr_text
     assert json.loads(result.stdout_text)["state_dir"] == str(state)
+
+
+# ------------------------------------------------------------------ nesting guard
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ask", "hi"],
+        ["council", "q"],
+        ["review", "--diff-file", "x.diff"],
+        ["run", "task"],
+        ["doctor", "--deep"],
+    ],
+)
+def test_nested_agent_commands_are_refused(
+    argv: list[str], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ORCHESTRA_DEPTH", "1")
+    assert main(argv) == 2
+    assert "nested runs are refused" in capsys.readouterr().err
+
+
+def test_nested_read_only_commands_still_work(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ORCHESTRA_DEPTH", "1")
+    assert main(["paths", "--json"]) == 0
+    assert "state_dir" in capsys.readouterr().out

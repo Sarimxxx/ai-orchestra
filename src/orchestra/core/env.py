@@ -90,6 +90,24 @@ BASE_EXTRAS: Mapping[str, str] = {
 }
 
 
+#: How many ai-orchestra runs are above this process. Every child gets ours + 1, so an
+#: agent we launched that calls ``orchestra`` again (through an installed plugin) is
+#: recognised and refused instead of recursing and spending quota twice.
+DEPTH_VAR = "ORCHESTRA_DEPTH"
+
+
+def current_depth(environ: Mapping[str, str] | None = None) -> int:
+    """Nesting depth of this process; a malformed value counts as nested (fail closed)."""
+    raw = (os.environ if environ is None else environ).get(DEPTH_VAR)
+    if raw is None or not raw.strip():
+        return 0
+    try:
+        depth = int(raw.strip())
+    except ValueError:
+        return 1
+    return depth if depth >= 0 else 1
+
+
 def is_denied(name: str) -> bool:
     """Whether a variable name looks like a credential or a parent-session marker."""
     return _DENY.search(name) is not None
@@ -126,7 +144,8 @@ def build_child_env(
         for name, value in environ.items()
         if _is_allowed(name, windows=windows, passthrough=keep) and not is_denied(name)
     }
-    additions = {**BASE_EXTRAS, **(extra or {})}
+    # The depth marker is computed, never taken from ``extra``, so it cannot be reset.
+    additions = {**BASE_EXTRAS, **(extra or {}), DEPTH_VAR: str(current_depth(environ) + 1)}
     leaked = sorted(name for name in additions if is_denied(name))
     if leaked:
         raise ValueError(f"refusing to inject credential-like variables: {', '.join(leaked)}")

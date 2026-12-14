@@ -30,3 +30,6 @@ def _isolated_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Never touch the real user config/state from tests."""
     monkeypatch.setenv("ORCHESTRA_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("ORCHESTRA_STATE_DIR", str(tmp_path / "state"))
+    # The suite may itself run as a verify step of `orchestra run` (depth 1); tests start
+    # at the top level unless they set a depth themselves.
+    monkeypatch.delenv("ORCHESTRA_DEPTH", raising=False)

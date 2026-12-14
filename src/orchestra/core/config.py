@@ -61,16 +61,33 @@ class ClaudeCodeSettings(ProviderSettings):
     blocked_models: tuple[str, ...] = ("fable",)
 
 
+class ManualSettings(ProviderSettings):
+    """The human relay (web chats) is opt-in and waits for a person, not a program."""
+
+    enabled: bool = False
+    timeout_s: float = Field(default=1800.0, gt=0)
+    idle_timeout_s: float | None = None
+
+
 class Providers(_Section):
     claude_code: ClaudeCodeSettings = ClaudeCodeSettings()
     codex: ProviderSettings = ProviderSettings()
     antigravity: ProviderSettings = ProviderSettings()
+    manual: ManualSettings = ManualSettings()
 
 
 def _check_role_specs(values: tuple[str, ...]) -> tuple[str, ...]:
     for value in values:
         if not _ROLE_SPEC.fullmatch(value.strip()):
             raise ValueError(f"invalid role spec {value!r}; use provider[:model][@effort]")
+    return values
+
+
+def _no_manual(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Tiers feed the automatic router, which must never block on a person."""
+    for value in values:
+        if value.strip().partition(":")[0].partition("@")[0] == "manual":
+            raise ValueError("the manual relay cannot be a routing candidate; name it explicitly")
     return values
 
 
@@ -93,7 +110,10 @@ class Tiers(_Section):
         "claude-code:opus@medium",
     )
 
-    _valid = field_validator("quick", "standard", "deep")(_check_role_specs)
+    @field_validator("quick", "standard", "deep")
+    @classmethod
+    def _valid(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return _no_manual(_check_role_specs(values))
 
 
 class Roles(_Section):
@@ -249,6 +269,9 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     found = [key for key in ("state_dir", "profiles", "profile", "modes", "verify") if key in layer]
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
+        # Turning on the human relay makes runs wait for a person: the user decides that.
+        if "manual" in providers:
+            found.append("providers.manual")
         found += [
             f"providers.{name}.{key}"
             for name, section in providers.items()

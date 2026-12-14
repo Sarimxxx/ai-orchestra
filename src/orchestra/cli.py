@@ -15,6 +15,7 @@ from typing import Any
 
 from orchestra import __version__, autoroute, roles, service
 from orchestra.core import config, paths
+from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
@@ -779,6 +780,25 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _spawns_agents(args: argparse.Namespace) -> bool:
+    """Commands that hand work to an agent CLI (and so spend quota)."""
+    if args.command in ("ask", "council", "review"):
+        return True
+    if args.command == "run":
+        return not args.dry_run
+    return args.command == "doctor" and bool(args.deep)
+
+
+def _refuse_nested(args: argparse.Namespace) -> None:
+    depth = current_depth()
+    if depth > 0 and _spawns_agents(args):
+        raise OrchestraError(
+            f"'{args.command}' was called from inside an agent that ai-orchestra itself "
+            f"launched ({DEPTH_VAR}={depth}); nested runs are refused so a plugin cannot "
+            "recurse or spend quota twice. Run it from your own terminal or host session."
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _force_utf8(sys.stdout, sys.stderr)
     parser = _build_parser()
@@ -803,6 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        _refuse_nested(args)
         return handler()
     except OrchestraError as exc:
         print(f"orchestra: error: {exc}", file=sys.stderr)

@@ -20,7 +20,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from orchestra import service
+from orchestra import autoroute, service
 from orchestra.bench.arms import Arm
 from orchestra.bench.tasks import BenchTask, write_tree
 from orchestra.core.config import Settings
@@ -31,6 +31,7 @@ from orchestra.core.state import StateStore
 from orchestra.modes.run import NUDGE, STEP_PROMPTS, WORKER_RULES, RunEngine
 from orchestra.prompts import compose
 from orchestra.providers import Provider, TaskRequest
+from orchestra.routing.router import pool_of
 from orchestra.workspace import JUNK_PATHSPECS, git, verify
 
 HIDDEN_DIR = "_bench_hidden"
@@ -267,6 +268,12 @@ class BenchRunner:
         provider = self.providers.get(role.provider)
         if provider is None:
             return repo, f"provider {role.provider} is not enabled", True, ""
+        # A solo arm calls its CLI directly, so it must honour what the router enforces for
+        # the orchestrator: a blocked pool (Claude's reserve included) is parked, not spent.
+        pools = await autoroute.pool_views(self.settings, self.providers, self.store)
+        view = pools.get((role.provider, pool_of(role)))
+        if view is not None and view.state == "blocked":
+            return repo, f"quota: {role.provider} pool blocked ({view.reason})", True, ""
         request = TaskRequest(
             prompt=solo_prompt(task),
             cwd=repo,

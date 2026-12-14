@@ -315,6 +315,38 @@ def test_solo_prompt_matches_the_orchestrators_worker() -> None:
     assert "BEGIN-DATA" in prompt  # the data rule comes first, as for every agent
 
 
+def test_solo_arm_parks_on_a_blocked_pool(tmp_path: Path) -> None:
+    """Solo arms bypass the router, so they check the pool themselves (Claude's reserve)."""
+    from datetime import UTC, datetime, timedelta
+
+    from orchestra.core.config import ClaudeCodeSettings
+    from orchestra.core.models import QuotaSnapshot, QuotaWindow
+    from orchestra.providers import ClaudeCode
+
+    claude = ClaudeCode(
+        ClaudeCodeSettings(executable=(sys.executable, str(FAKE), "claude", "solve"), timeout_s=60)
+    )
+    soon = datetime.now(UTC) + timedelta(hours=2)
+    out = tmp_path / "r.jsonl"
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        store.record_quota(
+            QuotaSnapshot(
+                provider="claude-code",
+                pool="claude",
+                windows=(QuotaWindow(kind="5h", used_fraction=0.81, resets_at=soon),),
+                source="test",
+            )
+        )
+        runner = BenchRunner(
+            bench_settings(tmp_path), {"claude-code": claude}, store, scenario="full"
+        )
+        arms = parse_arms(["solo:claude:sonnet@low"])
+        outcome = asyncio.run(run_session(runner, [TOY], arms, out))
+    assert outcome.paused is not None
+    assert "pool blocked" in (outcome.paused.error or "")
+    assert outcome.paused.patch_lines == 0
+
+
 def test_a_disabled_provider_is_an_error_not_a_failure(tmp_path: Path) -> None:
     [row] = run_pairs(tmp_path, ["solo:claude:sonnet@low"])
     assert row.status == "error"

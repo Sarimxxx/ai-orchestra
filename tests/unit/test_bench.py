@@ -32,7 +32,11 @@ TOY = BenchTask(
     title="toy",
     mode="auto",
     prompt="make f return 2",
-    files={"app.py": b"def f():\n    return 1\n", "pyproject.toml": b"[project]\nname='t'\n"},
+    files={
+        "app.py": b"def f():\n    return 1\n",
+        "pyproject.toml": b"[project]\nname='t'\n",
+        ".gitignore": b"prompts.log\n",  # the fake CLIs' own log
+    },
     hidden={"test_toy_hidden.py": b"import app\n\n\ndef test_f():\n    assert app.f() == 2\n"},
     solution={"app.py": b"def f():\n    return 2\n"},
 )
@@ -287,6 +291,24 @@ def test_quota_errors_pause_and_resume_skips_finished_pairs(tmp_path: Path) -> N
     ]
     again = run_pairs(tmp_path, ["solo:codex", "orchestra"])
     assert len(again) == 3  # nothing ran twice
+
+
+def test_a_lazy_solo_agent_gets_the_same_single_nudge(tmp_path: Path) -> None:
+    [row] = run_pairs(tmp_path, ["solo:codex"], codex="lazy-once")
+    assert row.status == "solved"
+    [lazy] = run_pairs(tmp_path / "again", ["solo:codex"], codex="lazy")
+    assert lazy.status == "failed"
+    assert lazy.patch_lines == 0
+
+
+def test_solo_prompt_matches_the_orchestrators_worker() -> None:
+    from orchestra.bench.runner import solo_prompt
+    from orchestra.modes.run import WORKER_RULES
+
+    prompt = solo_prompt(TOY)
+    assert WORKER_RULES in prompt
+    assert "make f return 2" in prompt
+    assert "BEGIN-DATA" in prompt  # the data rule comes first, as for every agent
 
 
 def test_a_disabled_provider_is_an_error_not_a_failure(tmp_path: Path) -> None:

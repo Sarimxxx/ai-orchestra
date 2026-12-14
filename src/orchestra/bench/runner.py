@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -29,7 +30,8 @@ from orchestra.core.config import Settings
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
 from orchestra.core.state import StateStore
-from orchestra.modes.run import RunEngine
+from orchestra.modes.run import NUDGE, STEP_PROMPTS, WORKER_RULES, RunEngine
+from orchestra.prompts import compose
 from orchestra.providers import Provider, TaskRequest
 from orchestra.workspace import JUNK_PATHSPECS, git, verify
 
@@ -38,10 +40,21 @@ Status = Literal["solved", "failed", "error"]
 Emit = Callable[[str], None]
 #: A run that failed for these reasons says nothing about ability: retry after the reset.
 _RETRY_OUTCOMES = frozenset({"quota", "auth"})
-SOLO_SUFFIX = (
-    "\n\nWork in the current directory and finish the whole task: the result is judged by "
-    "tests you cannot see. You may write and run your own tests."
-)
+#: Tells every arm the same thing about how it is judged.
+JUDGED_NOTE = "The result is judged by tests you cannot see; you may write and run your own."
+
+
+def solo_prompt(task: BenchTask) -> str:
+    """The orchestrator's own implementer prompt, minus what only the orchestrator adds
+    (plan, verification loop, critic, repairs): the comparison measures those, not
+    wording."""
+    return compose(
+        "You are the implementer. Implement the task completely, with tests for new behaviour.",
+        WORKER_RULES,
+        STEP_PROMPTS["implement"],
+        f"Task:\n{task.prompt}",
+        JUDGED_NOTE,
+    )
 
 
 class PairResult(BaseModel):
@@ -104,6 +117,12 @@ async def init_repo(path: Path, files: Mapping[str, bytes]) -> str:
     await _git_ok(path, "add", "-A")
     await _git_ok(path, "commit", "--quiet", "-m", "task")
     return await _git_ok(path, "rev-parse", "HEAD")
+
+
+async def _tree_state(path: Path) -> str:
+    """Staged diff against HEAD: equal before and after means nothing was changed."""
+    await _git_ok(path, "add", "-A", "--", ".", *JUNK_PATHSPECS)
+    return await _git_ok(path, "diff", "--cached", "--no-color", "--no-ext-diff", "HEAD")
 
 
 async def patch_lines(path: Path, base: str) -> int:
@@ -267,15 +286,23 @@ class BenchRunner:
         if provider is None:
             return repo, f"provider {role.provider} is not enabled", True
         request = TaskRequest(
-            prompt=task.prompt + SOLO_SUFFIX,
+            prompt=solo_prompt(task),
             cwd=repo,
             model=role.model,
             effort=role.effort,
             access="workspace-write",
         )
         run_id = self.store.start_run("bench:solo")
+        record = service.make_recorder(self.store, run_id)
+        before = await _tree_state(repo)
         result = await provider.run(request)
-        service.make_recorder(self.store, run_id)("worker", provider, request, result)
+        record("worker", provider, request, result)
+        if result.ok and await _tree_state(repo) == before:
+            # The same single nudge the orchestrator's worker gets (modes/run.py).
+            request = replace(request, prompt=compose(request.prompt, NUDGE))
+            self.emit("    solo agent changed nothing — asking once more")
+            result = await provider.run(request)
+            record("worker", provider, request, result)
         self.store.finish_run(run_id, "done" if result.ok else "failed")
         if result.ok:
             return repo, None, False

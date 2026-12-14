@@ -40,3 +40,14 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   Critics only receive spec + diff + test log, never secrets.
 - Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that
   uses paid overage produces a warning.
+
+## Plugins (verified 2026-12-14)
+
+| | Claude Code | Codex | Antigravity |
+|---|---|---|---|
+| Manifest read | `.claude-plugin/plugin.json` | `.codex-plugin/`, else `.claude-plugin/plugin.json` | `.antigravity-plugin/plugin.json` or root `plugin.json` |
+| Local marketplace | `claude plugin marketplace add <repo>` | `codex plugin marketplace add <repo>` (reads `.claude-plugin/marketplace.json`) | not used: `source` must be an object, Claude's string paths fail to parse |
+| Install | `claude plugin install orchestra@ai-orchestra` | `codex plugin add orchestra@ai-orchestra` | `agy plugin install <repo>/plugin` |
+| Check | `claude plugin validate --strict` | `codex debug prompt-input` lists `orchestra:*` skills | `agy plugin validate --strict` |
+| Isolated config | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` (warns under the system temp dir; harmless) | none found |
+| `disable-model-invocation` | honoured | ignored (skill still listed) | — |

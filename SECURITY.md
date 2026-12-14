@@ -10,8 +10,9 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
 ## What is not trusted
 - **The repository you run in.** Its `.orchestra.toml` may tune behaviour (timeouts,
   roles, strategy) but can never set: executables, `blocked_models`, `state_dir`,
-  `profile`/`profiles`, `modes` or `verify` — so it cannot choose what runs, unlock paid
-  models, turn off isolation or the critic. Claude Code runs never load the repository's
+  `profile`/`profiles`, `modes`, `verify` or `providers.manual` — so it cannot choose what
+  runs, unlock paid models, turn off isolation or the critic, or make runs wait for a
+  person. Claude Code runs never load the repository's
   `.claude/settings*.json` hooks. A git-tracked `.venv` interpreter is never executed.
 - **Agent output.** Every reply is schema-validated; untrusted text (diffs, logs, other
   agents' answers) is fenced as data with random boundaries; invisible/bidi characters are
@@ -22,6 +23,11 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   variables (see ADR 0001). Only native executables are launched; prompts go via stdin.
 - Read-only roles are enforced per CLI and verified by `orchestra doctor --deep` (create,
   edit, shell and repository-hook escapes all checked).
+- **No nesting:** every child gets `ORCHESTRA_DEPTH` = parent + 1; an agent launched by
+  ai-orchestra cannot start `ask`, `council`, `review`, `run` or `doctor --deep` through
+  an installed plugin (ADR 0008).
+- The **plugin** (`plugin/`) is instructions only — no hooks, MCP servers or code — and
+  acts solely by calling the local `orchestra` CLI under the host's own permissions.
 - Writing runs happen in a **separate git worktree** on a fresh branch; your working tree
   and branches are never modified; only the controller commits.
 

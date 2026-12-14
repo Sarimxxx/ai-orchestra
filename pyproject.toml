@@ -47,7 +47,10 @@ path = "src/orchestra/__init__.py"
 packages = ["src/orchestra"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/orchestra", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+include = [
+    "src/orchestra", "tests", "plugin", ".claude-plugin", "docs/adr",
+    "README.md", "README.ru.md", "COMPLIANCE.md", "SECURITY.md", "LICENSE", "CHANGELOG.md",
+]
 
 # ---------------------------------------------------------------- ruff
 [tool.ruff]

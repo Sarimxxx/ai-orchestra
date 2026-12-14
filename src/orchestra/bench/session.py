@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestra.bench.arms import Arm
-from orchestra.bench.runner import BenchRunner, PairResult, init_repo, judge, rmtree
+from orchestra.bench.runner import BenchRunner, PairResult, init_repo, judge
 from orchestra.bench.tasks import BenchTask
+from orchestra.core.scratch import rmtree
 
 Emit = Callable[[str], None]
 

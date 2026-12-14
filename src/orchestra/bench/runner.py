@@ -9,18 +9,14 @@ may have written. Quota is read before and after each pair (zero-cost reads).
 
 from __future__ import annotations
 
-import os
-import shutil
-import stat
 import sys
 import tempfile
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -30,6 +26,7 @@ from orchestra.bench.tasks import BenchTask, write_tree
 from orchestra.core.config import Settings
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
+from orchestra.core.scratch import new_agent_dir, rmtree
 from orchestra.core.state import StateStore
 from orchestra.modes.run import NUDGE, STEP_PROMPTS, WORKER_RULES, RunEngine
 from orchestra.prompts import compose
@@ -76,26 +73,6 @@ class PairResult(BaseModel):
     #: Tail of the agent's final message (solo arms), for diagnosing odd results.
     agent_text: str = ""
     finished_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-
-
-#: ``os.path.isjunction`` exists from Python 3.12; before that rmtree is the only guard.
-_isjunction: Callable[[str], bool] = getattr(os.path, "isjunction", lambda _path: False)
-
-
-def _force_remove(function: Callable[..., Any], path: str, _exc: object) -> None:
-    # git marks its objects read-only on Windows; never change rights through a link.
-    if not (Path(path).is_symlink() or _isjunction(path)):
-        os.chmod(path, stat.S_IWRITE)  # noqa: PTH101 - str path from shutil
-    function(path)
-
-
-def rmtree(path: Path) -> None:
-    if not path.exists():
-        return
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_force_remove)
-    else:  # pragma: no cover - Python 3.11
-        shutil.rmtree(path, onerror=_force_remove)
 
 
 async def _git_ok(cwd: Path, *args: str) -> str:
@@ -229,11 +206,7 @@ class BenchRunner:
         return _five_hour(await service.collect_quota(self.providers, self.store))
 
     async def run_pair(self, task: BenchTask, arm: Arm) -> PairResult:
-        # Not tempfile.mkdtemp: since Python 3.12 it gives the folder an owner-only ACL on
-        # Windows, and Codex's sandbox (a separate restricted account) then gets "access
-        # denied" for every file. A plain mkdir inherits normal permissions.
-        root = self.work_root / f"pair-{uuid.uuid4().hex[:12]}"
-        root.mkdir(parents=True)
+        root = new_agent_dir(self.work_root, "pair-")  # see core/scratch.py
         try:
             return await self._run_pair(task, arm, root)
         finally:

@@ -44,11 +44,68 @@ def fake_structured(schema: dict, who: str, scenario: str, prompt: str) -> dict:
                              "suggestion": "use range(n)"})  # fmt: skip
         verdict = "request-changes" if findings else "approve"
         return {"verdict": verdict, "summary": f"{who} review", "findings": findings}
+    if "steps" in properties:
+        return {
+            "summary": f"{who} plan",
+            "steps": [
+                {
+                    "title": "make f return 2",
+                    "files": ["app.py"],
+                    "details": "change the return value",
+                }
+            ],
+            "tests": ["f() == 2"],
+            "risks": [],
+        }
+    if "references" in properties:
+        return {
+            "answer": f"{who}: f is defined in app.py",
+            "references": ["app.py:1"],
+            "confidence": "high",
+        }
     if "agreements" in properties:
         return {"agreements": ["both say 42"], "disagreements": [], "risks": ["none"],
                 "recommendation": f"{who}: go with 42"}  # fmt: skip
     return {"answer": f"{who} says 42", "confidence": "high", "key_points": ["math"],
             "risks": []}  # fmt: skip
+
+
+def fake_edit(prompt: str, scenario: str) -> None:
+    """Worker behaviour in write mode, inside the run's worktree."""
+    with Path("prompts.log").open("a", encoding="utf-8") as log:
+        log.write(f"=== worker\n{prompt}\n")
+    if scenario == "lazy":
+        return  # claims success, changes nothing
+    if scenario == "lazy-once" and "You did not change any file" not in prompt:
+        return
+    if "reproduces the problem" in prompt:
+        Path("test_repro.py").write_text(
+            "import app\n\ndef test_f():\n    assert app.f() == 2\n", encoding="utf-8"
+        )
+        return
+    if "Add or extend automated tests" in prompt:
+        Path("test_extra.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        return
+    if "Write or update documentation" in prompt:
+        Path("NOTES.md").write_text("# notes\n", encoding="utf-8")
+        return
+    retry = "previous attempt was rejected" in prompt
+    value = {"solve": 2, "buggy": 2 if retry else 3, "stubborn": 4 if retry else 3}.get(scenario, 2)
+    Path("app.py").write_text(f"def f():\n    return {value}\n", encoding="utf-8")
+    Path("__pycache__").mkdir(exist_ok=True)
+    Path("__pycache__", "app.cpython-314.pyc").write_bytes(b"junk")  # must never be committed
+
+
+def writes(args: list[str]) -> bool:
+    def value(flag: str) -> str | None:
+        if flag in args and args.index(flag) + 1 < len(args):
+            return args[args.index(flag) + 1]
+        return None
+
+    tools = value("--tools")
+    if tools is not None:
+        return "Edit" in tools
+    return value("--sandbox") == "workspace-write" or value("--mode") == "accept-edits"
 
 
 def schema_arg(args: list[str], flag: str) -> dict | None:
@@ -69,6 +126,8 @@ def claude(scenario: str, args: list[str]) -> int:
         print(json.dumps({"loggedIn": True, "authMethod": method, "apiProvider": "firstParty"}))
         return 0
     prompt = sys.stdin.read()
+    if writes(args) and scenario not in ("quota", "hang", "garbage"):
+        fake_edit(prompt, scenario)
     if scenario == "hang":
         time.sleep(600)
     if scenario == "garbage":
@@ -155,6 +214,8 @@ def codex(scenario: str, args: list[str]) -> int:
                     emit({"id": message["id"], "result": rate})
         return 0
     prompt = sys.stdin.read()
+    if writes(args) and scenario not in ("quota", "hang", "garbage"):
+        fake_edit(prompt, scenario)
     if scenario == "hang":
         time.sleep(600)
     if scenario == "leaky":
@@ -193,6 +254,8 @@ def agy(scenario: str, args: list[str]) -> int:
         return 0
     line = sys.stdin.readline()
     prompt = json.loads(line)["message"]["content"]
+    if writes(args) and scenario not in ("quota", "hang", "garbage"):
+        fake_edit(prompt, scenario)
     if scenario == "hang":
         time.sleep(600)
     if scenario == "leaky":

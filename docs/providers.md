@@ -32,6 +32,10 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   treats drift under 0.5% as ≈ free and larger drops as a rolled-over window.
 - Cached quota is aged correctly: a window whose reset time has passed counts as empty
   (a 3-hour-old Claude snapshot used to keep the pool blocked after its reset).
+- Antigravity **writers** need `--sandbox` + `toolPermission: proceed-in-sandbox`: their
+  first shell command (often a file listing) otherwise needs an approval nobody can give
+  in print mode, and agy returns an empty response with status SUCCESS and
+  `denied_actions`. Denials are now surfaced as errors.
 - Known limit: read-only modes block writes and shell, not network reads (web/MCP fetch).
   Critics only receive spec + diff + test log, never secrets.
 - Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that

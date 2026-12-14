@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import io
 import json
+import shlex
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -17,7 +18,9 @@ from orchestra.core import config, paths
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
+from orchestra.modes.pipelines import all_modes
 from orchestra.modes.review import ReviewReport, git_diff
+from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.routing.pools import PoolView, assess
@@ -132,6 +135,33 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     cfg.add_argument("--json", action="store_true")
 
     commands.add_parser("profiles", help="list built-in and user profiles")
+
+    run = commands.add_parser("run", help="verify-first workflow in an isolated git worktree")
+    run.add_argument(
+        "--mode",
+        default="auto",
+        help="auto, fix, refactor, test, docs, plan, research or a custom mode",
+    )
+    run.add_argument(
+        "--dry-run", action="store_true", help="show steps, routed roles and checks; run nothing"
+    )
+    run.add_argument(
+        "--confirm", action="store_true", help="ask before every edit and before the commit"
+    )
+    run.add_argument("--resume", type=int, metavar="RUN_ID", help="continue a stopped run")
+    run.add_argument(
+        "--verify",
+        action="append",
+        metavar="CMD",
+        help='verification command (repeatable), e.g. --verify "python -m pytest -q"',
+    )
+    run.add_argument("--max-fixes", type=int, help="repair rounds after a failed check")
+    run.add_argument("--critic", choices=["always", "on-failure", "never"])
+    run.add_argument("--cwd", type=Path, default=None)
+    run.add_argument("--json", action="store_true")
+    run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
+
+    commands.add_parser("modes", help="list built-in and custom workflows")
 
     init = commands.add_parser("init", help="write a commented user config to start from")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -617,6 +647,127 @@ synthesizer = "auto"
 """
 
 
+def _run_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    verify: dict[str, Any] = {}
+    if args.verify:
+        verify["commands"] = [split_command(command) for command in args.verify]
+    if args.max_fixes is not None:
+        verify["max_fixes"] = args.max_fixes
+    if args.critic:
+        verify["critic"] = args.critic
+    overrides: dict[str, Any] = {"verify": verify} if verify else {}
+    if args.strategy:
+        overrides["routing"] = {"strategy": args.strategy}
+    return overrides
+
+
+def split_command(command: str, *, windows: bool = sys.platform == "win32") -> list[str]:
+    """Split a command line the way the user typed it on this platform (quotes removed)."""
+    if not windows:
+        return shlex.split(command)
+    parts = shlex.split(command, posix=False)
+    return [part[1:-1] if len(part) > 1 and part[0] == part[-1] == '"' else part for part in parts]
+
+
+def _ask_yes(question: str) -> bool:
+    if sys.stdin is None or not sys.stdin.isatty():
+        print(f"{question} [y/N] (no terminal: treating as 'no')", file=sys.stderr)
+        return False
+    answer = input(f"{question} [y/N] ").strip().lower()
+    return answer in ("y", "yes", "д", "да")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
+    settings = loaded.settings
+    providers = service.build_providers(settings)
+    cwd = (args.cwd or Path.cwd()).resolve()
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(line, file=sys.stderr)
+
+    with service.open_store(settings) as store:
+        engine = RunEngine(
+            settings,
+            providers,
+            store,
+            emit=emit,
+            confirm=_ask_yes if args.confirm else None,
+            strategy=args.strategy,
+        )
+        if args.resume is not None:
+            report = asyncio.run(engine.resume(args.resume))
+        else:
+            task = _read_prompt(args.task).strip()
+            if not task:
+                raise OrchestraError("empty task")
+            report = asyncio.run(engine.run(args.mode, task, cwd, dry_run=args.dry_run))
+    if args.json:
+        _print_json(
+            {
+                "run_id": report.run_id,
+                "mode": report.mode,
+                "status": report.status,
+                "roles": report.roles,
+                "branch": report.branch,
+                "worktree": report.worktree,
+                "commit": report.commit,
+                "notes": report.notes,
+                "steps": [asdict(step) for step in report.steps],
+                "plan": report.plan.model_dump() if report.plan else None,
+                "research": report.research.model_dump() if report.research else None,
+                "verification": {
+                    "passed": report.verification.passed,
+                    "commands": list(report.verification.commands),
+                }
+                if report.verification
+                else None,
+                "findings": [item.finding.model_dump() for item in report.review.findings]
+                if report.review
+                else [],
+            }
+        )
+    else:
+        _print_run(report)
+    return 0 if report.status in ("done", "dry-run") else 1
+
+
+def _print_run(report: RunReport) -> None:
+    title = f"run {report.run_id}" if report.run_id is not None else "dry run"
+    print(f"\n=== {title} · mode {report.mode} · {report.status.upper()}")
+    for name, role in report.roles.items():
+        print(f"  {name:<11} {role}")
+    for step in report.steps:
+        print(f"  [{step.status:<7}] {step.kind:<11} {step.detail[:160]}")
+    if report.research is not None:
+        print(f"\n{report.research.answer}")
+        for ref in report.research.references:
+            print(f"   • {ref}")
+    if report.plan is not None and report.mode == "plan":
+        print(f"\nPlan: {report.plan.summary}")
+        for number, plan_step in enumerate(report.plan.steps, 1):
+            print(f"  {number}. {plan_step.title} ({', '.join(plan_step.files) or '—'})")
+    if report.review is not None:
+        for item in report.review.findings:
+            finding = item.finding
+            print(f"  {finding.severity.upper():<8} {finding.file}:{finding.line} {finding.title}")
+    for note in report.notes:
+        print(f"  note: {note}")
+    if report.branch and report.status == "done":
+        print(f"\nBranch {report.branch} (commit {report.commit}); worktree {report.worktree}")
+        print(f"Review and merge it yourself:  git diff HEAD...{report.branch}")
+
+
+def _cmd_modes(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    for name, mode in all_modes(settings).items():
+        kind = "custom" if name in settings.modes else "built-in"
+        writes = "writes" if mode.writes else "read-only"
+        print(f"  {name:<10} ({kind}, {writes})  {' → '.join(mode.steps)}")
+    return 0
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     target = config.config_files()[0]
     if target.exists() and not args.force:
@@ -644,6 +795,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "config": lambda: _cmd_config(args),
         "profiles": lambda: _cmd_profiles(args),
         "init": lambda: _cmd_init(args),
+        "run": lambda: _cmd_run(args),
+        "modes": lambda: _cmd_modes(args),
     }
     handler = handlers.get(args.command)
     if handler is None:

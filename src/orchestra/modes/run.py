@@ -1,0 +1,471 @@
+"""The verify-first run engine (STORM pattern: one central controller).
+
+* Writing modes work in an isolated git worktree on a fresh branch; the user's files are
+  never touched and only the controller commits.
+* A single worker edits; a critic from a *different vendor* reviews the diff with the
+  test log; up to ``max_fixes`` repair rounds; tests — not agents — decide success.
+* Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
+  quota pause.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orchestra import autoroute, service
+from orchestra.core.config import ModeSpec, Settings, Strategy
+from orchestra.core.errors import OrchestraError
+from orchestra.core.models import ProviderName
+from orchestra.core.state import StateStore
+from orchestra.modes.common import checked
+from orchestra.modes.pipelines import get_mode
+from orchestra.modes.review import ReviewReport, run_review
+from orchestra.prompts import compose, data_block
+from orchestra.providers import Provider, TaskRequest, TaskResult
+from orchestra.providers.base import Access
+from orchestra.roles import RoleSpec, parse_role
+from orchestra.routing.router import Router
+from orchestra.schemas import Plan, Research, strict_json_schema
+from orchestra.workspace import (
+    VerifyResult,
+    Workspace,
+    commit,
+    create_workspace,
+    detect_commands,
+    has_uncommitted_changes,
+    repo_root,
+    slugify,
+    verify,
+    workspace_diff,
+)
+
+Confirm = Callable[[str], bool]
+Emit = Callable[[str], None]
+
+WORKER_RULES = (
+    "Rules: make the minimal change that fully solves the task; work only inside the current "
+    "directory; do not run git commands; do not touch unrelated files; keep existing tests "
+    "passing."
+)
+NUDGE = (
+    "You did not change any file. Make the edits now with your file-editing tools; do not "
+    "only describe them, and do not ask questions — decide and act."
+)
+STEP_PROMPTS: Mapping[str, str] = {
+    "implement": "Implement the task in this repository.",
+    "repro": (
+        "Add ONE automated test that reproduces the problem described in the task and FAILS "
+        "with the current code. Do not fix the problem yet and do not change production code."
+    ),
+    "tests": "Add or extend automated tests for the task. Do not change production code.",
+    "docs": "Write or update documentation for the task. Do not change code behaviour.",
+}
+
+
+@dataclass
+class StepLog:
+    kind: str
+    status: str  # done | failed | skipped
+    detail: str = ""
+
+
+@dataclass
+class RunReport:
+    run_id: int | None
+    mode: str
+    task: str
+    status: str  # done | failed | dry-run
+    roles: dict[str, str] = field(default_factory=dict)
+    steps: list[StepLog] = field(default_factory=list)
+    branch: str | None = None
+    worktree: str | None = None
+    commit: str | None = None
+    plan: Plan | None = None
+    research: Research | None = None
+    review: ReviewReport | None = None
+    verification: VerifyResult | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Context:
+    run_id: int
+    mode: ModeSpec
+    task: str
+    cwd: Path
+    roles: dict[str, RoleSpec]
+    workspace: Workspace | None = None
+    plan: Plan | None = None
+    verification: VerifyResult | None = None
+    review: ReviewReport | None = None
+    fixes: int = 0
+
+
+class RunEngine:
+    def __init__(
+        self,
+        settings: Settings,
+        providers: Mapping[ProviderName, Provider],
+        store: StateStore,
+        *,
+        emit: Emit = lambda _line: None,
+        confirm: Confirm | None = None,
+        strategy: Strategy | None = None,
+    ) -> None:
+        self.settings = settings
+        self.providers = providers
+        self.store = store
+        self.emit = emit
+        self.confirm = confirm
+        self.strategy = strategy
+
+    # ------------------------------------------------------------- public
+    async def run(
+        self, mode_name: str, task: str, cwd: Path, *, dry_run: bool = False
+    ) -> RunReport:
+        mode = get_mode(self.settings, mode_name)
+        router = await autoroute.make_router(
+            self.settings, self.providers, self.store, self.strategy
+        )
+        roles = self._pick_roles(router, mode)
+        report = RunReport(
+            None,
+            mode_name,
+            task,
+            "dry-run",
+            roles={name: str(role) for name, role in roles.items()},
+        )
+        repo = await repo_root(cwd) if mode.writes else cwd
+        commands = await self._commands(repo, repo)
+        if dry_run:
+            report.steps = [StepLog(kind, "planned") for kind in mode.steps]
+            report.notes.append("verify: " + (" && ".join(" ".join(c) for c in commands) or "none"))
+            if mode.writes:
+                report.branch = f"orchestra/<id>-{slugify(task)}"
+                if await has_uncommitted_changes(repo):
+                    report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
+            return report
+        run_id = self.store.start_run(f"run:{mode_name}")
+        meta = {
+            "mode": mode_name,
+            "task": task,
+            "cwd": str(cwd),
+            "repo": str(repo),
+            **{f"role.{name}": str(role) for name, role in roles.items()},
+        }
+        for key, value in meta.items():
+            self.store.set_meta(run_id, key, value)
+        ctx = _Context(run_id, mode, task, cwd, roles)
+        if mode.writes:
+            if await has_uncommitted_changes(repo):
+                report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
+            root = self.settings.resolved_state_dir() / "worktrees"
+            ctx.workspace = await create_workspace(repo, root, run_id, task)
+            for key, value in (
+                ("worktree", str(ctx.workspace.path)),
+                ("branch", ctx.workspace.branch),
+                ("base", ctx.workspace.base),
+            ):
+                self.store.set_meta(run_id, key, value)
+        return await self._execute(ctx, report)
+
+    async def resume(self, run_id: int) -> RunReport:
+        meta = self.store.meta(run_id)
+        if not meta.get("mode"):
+            raise OrchestraError(f"run {run_id} has no checkpoint to resume")
+        mode = get_mode(self.settings, meta["mode"])
+        roles = {
+            key.removeprefix("role."): parse_role(value)
+            for key, value in meta.items()
+            if key.startswith("role.")
+        }
+        ctx = _Context(
+            run_id, mode, meta["task"], Path(meta["cwd"]), roles, fixes=int(meta.get("fixes", "0"))
+        )
+        if "worktree" in meta:
+            ctx.workspace = Workspace(
+                Path(meta["repo"]), Path(meta["worktree"]), meta["branch"], meta["base"]
+            )
+        if "plan" in meta:
+            ctx.plan = Plan.model_validate_json(meta["plan"])
+        report = RunReport(
+            run_id,
+            meta["mode"],
+            meta["task"],
+            "failed",
+            roles={name: str(role) for name, role in roles.items()},
+        )
+        report.notes.append(f"resumed run {run_id}")
+        return await self._execute(ctx, report)
+
+    # ---------------------------------------------------------- internals
+    def _pick_roles(self, router: Router, mode: ModeSpec) -> dict[str, RoleSpec]:
+        roles: dict[str, RoleSpec] = {}
+        needs = set(mode.steps)
+        if "plan" in needs:
+            roles["planner"] = autoroute.pick_one(router, "planner")
+        if "research" in needs:
+            roles["scout"] = autoroute.pick_one(router, "scout")
+        if needs & {"implement", "repro", "tests", "docs"}:
+            roles["worker"] = autoroute.pick_one(router, "worker")
+        if "review" in needs and self.settings.verify.critic != "never":
+            author = roles.get("worker")
+            exclude = {author.vendor} if author else set()
+            roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors=exclude)
+        return roles
+
+    async def _commands(self, workspace_path: Path, repo: Path) -> list[list[str]]:
+        configured = [list(command) for command in self.settings.verify.commands]
+        return configured or await detect_commands(workspace_path, repo)
+
+    async def _execute(self, ctx: _Context, report: RunReport) -> RunReport:
+        report.run_id = ctx.run_id
+        if ctx.workspace:
+            report.branch, report.worktree = ctx.workspace.branch, str(ctx.workspace.path)
+        done = {idx for idx, _kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
+        total = len(ctx.mode.steps)
+        ok = True
+        for idx, kind in enumerate(ctx.mode.steps):
+            if idx in done:
+                report.steps.append(StepLog(kind, "done", "(checkpoint)"))
+                continue
+            self.emit(f"[{idx + 1}/{total}] {kind} …")
+            self.store.set_step(ctx.run_id, idx, kind, "running")
+            try:
+                ok, detail = await self._step(kind, ctx, report)
+            except OrchestraError as exc:
+                ok, detail = False, str(exc)
+            self.store.set_step(ctx.run_id, idx, kind, "done" if ok else "failed", detail[:2000])
+            report.steps.append(StepLog(kind, "done" if ok else "failed", detail))
+            self.emit(f"[{idx + 1}/{total}] {kind}: {'ok' if ok else 'FAILED'} — {detail[:200]}")
+            if not ok:
+                break
+        if ok and ctx.workspace is not None:
+            ok = await self._repair_loop(ctx, report)
+        report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
+        if ok and ctx.workspace is not None:
+            ok = await self._commit(ctx, report)
+        report.status = "done" if ok else "failed"
+        self.store.finish_run(ctx.run_id, report.status)
+        return report
+
+    async def _step(self, kind: str, ctx: _Context, report: RunReport) -> tuple[bool, str]:
+        if kind == "plan":
+            return await self._plan(ctx)
+        if kind == "research":
+            return await self._research(ctx, report)
+        if kind in ("baseline", "verify", "expect-fail"):
+            return await self._verify_step(kind, ctx)
+        if kind == "review":
+            return await self._review(ctx)
+        return await self._work(kind, ctx)
+
+    def _workdir(self, ctx: _Context) -> Path:
+        return ctx.workspace.path if ctx.workspace else ctx.cwd
+
+    async def _agent(
+        self,
+        role_name: str,
+        ctx: _Context,
+        prompt: str,
+        *,
+        access: Access = "read-only",
+        schema: dict[str, Any] | None = None,
+    ) -> TaskResult:
+        role = ctx.roles[role_name]
+        provider = self.providers[role.provider]
+        request = TaskRequest(
+            prompt=prompt,
+            cwd=self._workdir(ctx),
+            model=role.model,
+            effort=role.effort,
+            access=access,
+            json_schema=schema,
+        )
+        result = await provider.run(request)
+        service.make_recorder(self.store, ctx.run_id)(role_name, provider, request, result)
+        return result
+
+    async def _plan(self, ctx: _Context) -> tuple[bool, str]:
+        prompt = compose(
+            "You are the planner. Read the repository and plan the change; modify nothing. "
+            f"{ctx.mode.instructions}",
+            f"Task:\n{ctx.task}",
+        )
+        result = await self._agent("planner", ctx, prompt, schema=strict_json_schema(Plan))
+        plan, result = checked(Plan, result)
+        if plan is None:
+            return False, result.error_message or "no plan"
+        ctx.plan = plan
+        self.store.set_meta(ctx.run_id, "plan", plan.model_dump_json())
+        return True, f"{len(plan.steps)} steps: {plan.summary}"
+
+    async def _research(self, ctx: _Context, report: RunReport) -> tuple[bool, str]:
+        prompt = compose(
+            "Answer the question from this repository's code. Modify nothing. Cite file:line "
+            "references for every claim.",
+            f"Question:\n{ctx.task}",
+        )
+        result = await self._agent("scout", ctx, prompt, schema=strict_json_schema(Research))
+        research, result = checked(Research, result)
+        if research is None:
+            return False, result.error_message or "no answer"
+        report.research = research
+        return True, f"{len(research.references)} references ({research.confidence} confidence)"
+
+    async def _work(self, kind: str, ctx: _Context, *, findings: str = "") -> tuple[bool, str]:
+        if ctx.workspace is None:  # defence in depth: ModeSpec validation already forbids it
+            raise OrchestraError(f"refusing step {kind!r}: writes happen only in a worktree")
+        if self.confirm and not self.confirm(
+            f"Let {ctx.roles['worker']} edit files in {self._workdir(ctx)} ({kind})?"
+        ):
+            raise OrchestraError("stopped: edit not confirmed")
+        parts = [
+            f"You are the implementer. {ctx.mode.instructions}",
+            WORKER_RULES,
+            STEP_PROMPTS.get(kind, STEP_PROMPTS["implement"]),
+            f"Task:\n{ctx.task}",
+        ]
+        if ctx.plan is not None:
+            parts.append(data_block("PLAN", ctx.plan.model_dump_json(indent=2)))
+        if findings:
+            parts.append("The previous attempt was rejected. Fix every problem below.")
+            parts.append(findings)
+        before = await workspace_diff(ctx.workspace) if ctx.workspace else ""
+        result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
+        if not result.ok:
+            return False, f"{result.error}: {result.error_message}"
+        if ctx.workspace is not None and await workspace_diff(ctx.workspace) == before:
+            # The agent *said* it worked; the tree says otherwise. Claims have zero weight.
+            self.emit("    worker changed nothing — asking once more")
+            parts.append(NUDGE)
+            result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
+            if not result.ok:
+                return False, f"{result.error}: {result.error_message}"
+            if await workspace_diff(ctx.workspace) == before:
+                claim = result.text.strip().splitlines()[-1][:200] if result.text.strip() else ""
+                return False, "the worker changed no file" + (
+                    f" (it claimed: {claim})" if claim else ""
+                )
+        summary = result.text.strip().splitlines()[-1][:300] if result.text.strip() else "edited"
+        return True, summary
+
+    async def _verify_step(self, kind: str, ctx: _Context) -> tuple[bool, str]:
+        if ctx.workspace is None:
+            raise OrchestraError(f"refusing step {kind!r}: code runs only in a worktree")
+        if self.confirm and not self.confirm(
+            f"Run the verification commands on agent-written code in {ctx.workspace.path}?"
+        ):
+            raise OrchestraError("stopped: verification not confirmed")
+        workdir = self._workdir(ctx)
+        repo = ctx.workspace.repo if ctx.workspace else ctx.cwd
+        commands = await self._commands(workdir, repo)
+        result = await verify(
+            workdir,
+            commands,
+            timeout_s=self.settings.verify.timeout_s,
+            forbidden_roots=(repo, workdir),
+        )
+        ctx.verification = result
+        if kind == "expect-fail":
+            if result.skipped:
+                return False, "no verification command; cannot prove the reproduction"
+            if result.no_tests:
+                return False, "no test ran, so nothing was reproduced"
+            return (
+                not result.passed,
+                "reproduction test fails as expected"
+                if not result.passed
+                else "the new test passes — the bug was NOT reproduced",
+            )
+        if kind == "baseline" and not result.passed:
+            return False, "baseline is already failing; fix the tests before refactoring"
+        detail = (
+            "skipped (no commands)" if result.skipped else ("passed" if result.passed else "FAILED")
+        )
+        # a failed `verify` is not fatal: the repair loop gets the log
+        return True if kind == "verify" else result.passed, detail
+
+    async def _review(self, ctx: _Context) -> tuple[bool, str]:
+        policy = self.settings.verify.critic
+        failed = ctx.verification is not None and not ctx.verification.passed
+        if (
+            "critic" not in ctx.roles
+            or policy == "never"
+            or (policy == "on-failure" and not failed)
+        ):
+            return True, "skipped by policy"
+        if ctx.workspace is None:
+            return True, "skipped (nothing written)"
+        diff = await workspace_diff(ctx.workspace)
+        if not diff.strip():
+            return False, "the worker changed nothing"
+        worker = ctx.roles.get("worker")
+        spec = ctx.task + (f"\n\nPlan:\n{ctx.plan.model_dump_json(indent=2)}" if ctx.plan else "")
+        log = ctx.verification.log if ctx.verification else None
+        ctx.review = await run_review(
+            self.providers,
+            diff,
+            ctx.workspace.path,
+            [ctx.roles["critic"]],
+            spec=spec,
+            test_log=log,
+            author_vendor=worker.vendor if worker else None,
+            record=service.make_recorder(self.store, ctx.run_id),
+        )
+        reviewed = [o for o in ctx.review.outcomes if o.review is not None]
+        if not reviewed:
+            return True, "critic failed to answer; relying on tests"
+        return True, f"{len(ctx.review.findings)} finding(s)"
+
+    def _needs_repair(self, ctx: _Context) -> str:
+        problems = []
+        if ctx.verification is not None and not ctx.verification.passed:
+            problems.append(data_block("TEST-LOG", ctx.verification.log))
+        if ctx.review is not None and ctx.review.blocks_at(self.settings.verify.fail_on):
+            findings = [item.finding.model_dump() for item in ctx.review.findings]
+            problems.append(
+                data_block("FINDINGS", json.dumps(findings, indent=2, ensure_ascii=False))
+            )
+        return "\n\n".join(problems)
+
+    async def _repair_loop(self, ctx: _Context, report: RunReport) -> bool:
+        while problems := self._needs_repair(ctx):
+            if ctx.fixes >= self.settings.verify.max_fixes:
+                report.notes.append(f"still failing after {ctx.fixes} repair round(s)")
+                return False
+            ctx.fixes += 1
+            self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
+            self.emit(f"[repair {ctx.fixes}/{self.settings.verify.max_fixes}] …")
+            ok, detail = await self._work("implement", ctx, findings=problems)
+            report.steps.append(StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail))
+            if not ok:
+                return False
+            await self._verify_step("verify", ctx)
+            if "review" in ctx.mode.steps:
+                await self._review(ctx)
+        return True
+
+    async def _commit(self, ctx: _Context, report: RunReport) -> bool:
+        assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
+        if self.confirm and not self.confirm(
+            f"Commit the result to branch {ctx.workspace.branch}?"
+        ):
+            report.notes.append("commit not confirmed; changes left in the worktree")
+            return False
+        worker = ctx.roles.get("worker")
+        message = (
+            f"orchestra {report.mode}: {ctx.task.strip().splitlines()[0][:72]}\n\n"
+            f"Run {ctx.run_id}; worker {worker}; critic {ctx.roles.get('critic')}."
+        )
+        sha = await commit(ctx.workspace, message)
+        report.commit = sha
+        if sha is None:
+            report.notes.append("nothing to commit")
+        else:
+            self.store.set_meta(ctx.run_id, "commit", sha)
+        return True

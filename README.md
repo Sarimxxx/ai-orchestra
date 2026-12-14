@@ -1,7 +1,7 @@
 # ai-orchestra
 
-> **Status: pre-alpha, under active development (phase 4 of 8 — router).**
-> Verify-first runs (plan/auto/fix modes) and plugins come next.
+> **Status: pre-alpha, under active development (phase 5 of 8 — verify-first runs).**
+> Plugins for the three CLIs, the benchmark and full docs come next.
 
 ```powershell
 orchestra init                       # commented config: roles, strategies, profiles
@@ -11,6 +11,8 @@ orchestra route --role critic --author codex    # who would be picked, and why
 orchestra ask --tier quick "Explain this repo in one paragraph"   # routed automatically
 orchestra --profile cheap council "Raise or return None?"         # independent answers
 orchestra review --base main --author claude    # blind critic from another vendor
+orchestra run --mode fix --dry-run "average() crashes on [1, 2, 3]"   # plan + cost, no changes
+orchestra run --mode fix "average() crashes on [1, 2, 3]"   # failing test → fix → review → branch
 orchestra config --sources           # effective settings and where each came from
 ```
 

@@ -1,0 +1,16 @@
+title = "Parse and format durations"
+mode = "auto"
+prompt = """
+Add `parse_duration(text) -> datetime.timedelta` in `timeparse/parse.py` and
+`format_duration(delta) -> str` in `timeparse/format.py`, both exported from `timeparse`.
+Use the unit table in `timeparse/units.py`.
+
+`parse_duration` accepts one or more parts `<integer><unit>` with units `d`, `h`, `m`, `s`
+(case-insensitive), optional spaces between parts and around the text, each unit at most
+once and in the order d, h, m, s. Examples: `1h30m`, `90s`, `2d 4h`, ` 1H 5M `. Anything
+else raises `ValueError`: an empty string, `1x`, `1.5h`, `30m1h`, `1h1h`, `-5m`, `h`.
+
+`format_duration` renders the canonical form: largest units first, no spaces, zero parts
+omitted, `0s` for zero; e.g. 5400 seconds -> `1h30m`, 90061 seconds -> `1d1h1m1s`.
+Negative durations and durations with a fraction of a second raise `ValueError`.
+"""

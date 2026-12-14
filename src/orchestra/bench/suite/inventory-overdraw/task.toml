@@ -1,0 +1,10 @@
+title = "Stock can go negative"
+mode = "fix"
+prompt = """
+`inventory.Stock.remove` lets stock go negative. Removing more units than are available
+must raise `inventory.errors.InsufficientStock` (with its `sku`, `requested` and
+`available` attributes set) and leave the stock unchanged; this also applies to a SKU that
+was never added (available 0). `Stock.remove_many(items)` must be all-or-nothing: if any
+item is short, raise `InsufficientStock` for the first short item in the dict's order and
+change nothing at all.
+"""

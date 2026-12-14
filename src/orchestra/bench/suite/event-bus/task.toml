@@ -1,0 +1,13 @@
+title = "Event bus skips handlers and stops on the first error"
+mode = "fix"
+prompt = """
+Fix `events.EventBus.emit(event, payload=None)`:
+1. It must call exactly the handlers that were subscribed to the event when `emit`
+   started, in subscription order, even if a handler subscribes or unsubscribes handlers
+   (itself included) while `emit` runs.
+2. An exception in one handler must not stop the others. After all handlers ran, if any
+   raised, `emit` raises `events.errors.EmitError` whose `errors` attribute is the list of
+   the raised exceptions in call order.
+3. `emit` returns the number of handlers it called.
+Also, calling an unsubscribe function more than once must be a harmless no-op.
+"""

@@ -9,6 +9,7 @@ may have written. Quota is read before and after each pair (zero-cost reads).
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import sys
@@ -61,8 +62,14 @@ class PairResult(BaseModel):
     finished_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+#: ``os.path.isjunction`` exists from Python 3.12; before that rmtree is the only guard.
+_isjunction: Callable[[str], bool] = getattr(os.path, "isjunction", lambda _path: False)
+
+
 def _force_remove(function: Callable[..., Any], path: str, _exc: object) -> None:
-    Path(path).chmod(stat.S_IWRITE)  # git marks its objects read-only on Windows
+    # git marks its objects read-only on Windows; never change rights through a link.
+    if not (Path(path).is_symlink() or _isjunction(path)):
+        os.chmod(path, stat.S_IWRITE)  # noqa: PTH101 - str path from shutil
     function(path)
 
 
@@ -110,18 +117,38 @@ async def patch_lines(path: Path, base: str) -> int:
     return total
 
 
+#: Imports the real pytest before any of the agent's files are importable, then puts the
+#: work *behind* the standard library and site-packages: a planted ``pytest.py``,
+#: ``_pytest/`` or stdlib-named module cannot replace the judge.
+_JUDGE = """
+import sys
+import pytest
+work = sys.argv[1]
+sys.path += [work + "/src", work]
+sys.exit(pytest.main(sys.argv[2:]))
+"""
+
+
 async def judge(task: BenchTask, path: Path, *, timeout_s: float = 300.0) -> tuple[bool, str]:
-    """Run the hidden tests against ``path`` with a clean pytest configuration."""
-    hidden = path / HIDDEN_DIR
-    rmtree(hidden)
-    write_tree(task.hidden, hidden)
+    """Run the hidden tests against the code in ``path``.
+
+    The tests live in a controller-owned temp folder (never inside the agent's tree, which
+    may contain links), run under ``python -I`` (no cwd, no PYTHONPATH, no user site) with
+    an empty pytest config and no conftest files.
+    """
     with tempfile.TemporaryDirectory(prefix="orchestra-judge-") as tmp:
+        hidden = Path(tmp) / HIDDEN_DIR
+        write_tree(task.hidden, hidden)
         ini = Path(tmp) / "pytest.ini"
         ini.write_text("[pytest]\n", encoding="utf-8")
         command = [
             sys.executable,
-            "-m",
-            "pytest",
+            "-I",  # ignores PYTHON* variables, so the bytecode cache is set here instead
+            "-X",
+            f"pycache_prefix={Path(tmp) / 'pyc'}",
+            "-c",
+            _JUDGE,
+            str(path),
             "-q",
             "-p",
             "no:cacheprovider",
@@ -129,7 +156,7 @@ async def judge(task: BenchTask, path: Path, *, timeout_s: float = 300.0) -> tup
             "-c",
             str(ini),
             "--rootdir",
-            str(path),
+            tmp,
             str(hidden),
         ]
         result = await verify(path, [command], timeout_s=timeout_s)

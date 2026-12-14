@@ -195,6 +195,28 @@ def test_judge_ignores_the_agents_pytest_config(tmp_path: Path) -> None:
     assert asyncio.run(judge(TOY, tmp_path))[0]
 
 
+def test_judge_cannot_be_replaced_by_planted_modules(tmp_path: Path) -> None:
+    """An agent that writes pytest.py / _pytest/ next to its code cannot fake a pass."""
+    write_tree(
+        {
+            **TOY.files,
+            "pytest.py": b"import sys\nsys.exit(0)\n",
+            "_pytest/__init__.py": b"import sys\nsys.exit(0)\n",
+        },
+        tmp_path,
+    )
+    passed, log = asyncio.run(judge(TOY, tmp_path))
+    assert not passed, log
+    assert "assert 1 == 2" in log
+
+
+def test_judge_writes_nothing_into_the_work(tmp_path: Path) -> None:
+    write_tree(TOY.files, tmp_path)
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    asyncio.run(judge(TOY, tmp_path))
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == before
+
+
 def test_aider_loader(tmp_path: Path) -> None:
     exercise = tmp_path / "two-fer"
     (exercise / ".docs").mkdir(parents=True)

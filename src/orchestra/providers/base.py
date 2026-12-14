@@ -158,6 +158,8 @@ class Provider(ABC):
     #: Cheapest model/effort for probes such as the read-only canary.
     probe_model: ClassVar[str]
     probe_effort: ClassVar[str | None] = None
+    #: A person answering by hand: no binary, no quota, never routed automatically.
+    human: ClassVar[bool] = False
 
     def __init__(self, settings: ProviderSettings, *, environ: Mapping[str, str] | None = None):
         self.settings = settings

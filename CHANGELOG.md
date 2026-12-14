@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 6: plugins and manual relay
+- `plugin/`: skills `ask`, `council`, `review`, `run`, `status`, `doctor` for Claude
+  Code, Codex and Antigravity, with a local marketplace in `.claude-plugin/`. Installs
+  from a local path in all three CLIs (ADR 0008).
+- Manual relay (`--provider manual`, `--members codex,manual`): prompt and answer travel
+  through files in `<state>/relay/` so a web chat can take part; opt-in, read-only,
+  never routed automatically.
+- Opt-in live tests: `pytest -m live` (now actually skipped unless selected).
+
+### Security (phase 6)
+- `ORCHESTRA_DEPTH`: agents launched by ai-orchestra cannot start nested `ask`,
+  `council`, `review`, `run` or `doctor --deep` (no plugin recursion, no double spend).
+- A project `.orchestra.toml` cannot configure `providers.manual`.
+
+### Fixed — phase 6
+- Naming a disabled provider (`ask --provider X`) now explains how to enable it instead
+  of failing with a `KeyError`.
+- CI on Windows ignored `ruff check` failures (multi-line `pwsh` steps only fail on their
+  last command); each check is now its own step.
+
 ### Added — phase 5: verify-first runs
 - `orchestra run --mode auto|fix|refactor|test|docs|plan|research` (custom modes in
   `[modes.*]`): isolated git worktree on a fresh `orchestra/<run>-<slug>` branch, one

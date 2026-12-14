@@ -1,7 +1,7 @@
 # ai-orchestra
 
-> **Status: pre-alpha, under active development (phase 5 of 8 — verify-first runs).**
-> Plugins for the three CLIs, the benchmark and full docs come next.
+> **Status: pre-alpha, under active development (phase 6 of 8 — plugins).**
+> The benchmark and full docs come next.
 
 ```powershell
 orchestra init                       # commented config: roles, strategies, profiles
@@ -33,6 +33,23 @@ measures quality per 1% of quota spent.
 - **Native Windows.** No tmux, WSL or Electron; process trees are bound to Job Objects.
 
 See [`docs/adr`](docs/adr) for the decisions behind these rules.
+
+## Use it from Claude Code, Codex or Antigravity
+
+The [`plugin/`](plugin) folder adds `/orchestra:ask`, `council`, `review`, `run`, `status`
+and `doctor` skills to all three CLIs; they call the local `orchestra` command. Install
+from this checkout (see [`plugin/README.md`](plugin/README.md) for removal):
+
+```powershell
+claude plugin marketplace add E:\path\to\ai-orchestra; claude plugin install orchestra@ai-orchestra
+codex plugin marketplace add E:\path\to\ai-orchestra; codex plugin add orchestra@ai-orchestra
+agy plugin install E:\path\to\ai-orchestra\plugin
+```
+
+An agent that ai-orchestra launched cannot call it again, so installing the plugin
+everywhere is safe. Web chats join through the opt-in manual relay
+(`[providers.manual] enabled = true`, then e.g. `--members codex,manual`): you paste the
+prompt and save the reply to a file.
 
 ## Development
 

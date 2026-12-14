@@ -21,14 +21,17 @@ from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest, TaskResult
+from orchestra.providers.manual import ManualRelay
 from orchestra.roles import RoleSpec
 
 PROVIDER_TYPES: Mapping[ProviderName, type[Provider]] = {
     "claude-code": ClaudeCode,
     "codex": Codex,
     "antigravity": Antigravity,
+    "manual": ManualRelay,
 }
 STATE_FILE_NAME = "state.sqlite3"
+RELAY_DIR_NAME = "relay"
 
 #: Overflow billing cannot be checked without reading credentials (ADR 0001), so the user
 #: confirms it once per account (ADR 0002).
@@ -103,6 +106,7 @@ def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
         "claude-code": settings.providers.claude_code,
         "codex": settings.providers.codex,
         "antigravity": settings.providers.antigravity,
+        "manual": settings.providers.manual,
     }[name]
 
 
@@ -122,8 +126,18 @@ def build_providers(
         if wanted is not None and name not in wanted:
             continue
         if not provider_settings.enabled:
+            if wanted is not None:
+                section = name.replace("-", "_")
+                raise OrchestraError(
+                    f"provider {name!r} is disabled; set [providers.{section}] enabled = true "
+                    "in your user config"
+                )
             continue
-        providers[name] = provider_type(provider_settings, environ=environ)
+        if provider_type is ManualRelay:
+            relay_dir = settings.resolved_state_dir() / RELAY_DIR_NAME
+            providers[name] = ManualRelay(provider_settings, environ=environ, relay_dir=relay_dir)
+        else:
+            providers[name] = provider_type(provider_settings, environ=environ)
     return providers
 
 
@@ -138,7 +152,8 @@ async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = Fal
     for provider_checks in results:
         checks += provider_checks
     if deep:
-        canaries = await asyncio.gather(*(_canary(p) for p in providers.values()))
+        programs = [p for p in providers.values() if not p.human]
+        canaries = await asyncio.gather(*(_canary(p) for p in programs))
         checks += canaries
     checks += [
         Check(name, "overage", "info", text)
@@ -159,6 +174,8 @@ def _env_check() -> Check:
 
 async def _provider_checks(provider: Provider) -> list[Check]:
     name = provider.name
+    if provider.human:
+        return [Check(name, "relay", "info", await provider.version())]
     try:
         exe = provider.executable()
     except OrchestraError as exc:
@@ -229,6 +246,8 @@ async def collect_quota(
     providers: Mapping[ProviderName, Provider], store: StateStore
 ) -> list[QuotaView]:
     async def one(provider: Provider) -> list[QuotaView]:
+        if provider.human:
+            return []  # a person has no quota window
         if not provider.direct_quota:
             cached = store.latest_quota(provider.name)
             return [QuotaView(provider.name, s, fresh=False) for s in cached] or [

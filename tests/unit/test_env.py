@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from orchestra.core.env import BASE_EXTRAS, build_child_env, find_leaks, is_denied
+from orchestra.core.env import (
+    BASE_EXTRAS,
+    DEPTH_VAR,
+    build_child_env,
+    current_depth,
+    find_leaks,
+    is_denied,
+)
 
 PARENT_SESSION = {
     # what a Claude Code desktop session really exports (names verified 2026-12-13)
@@ -94,7 +101,7 @@ def test_passthrough_cannot_reopen_a_denied_name() -> None:
         passthrough=["ANTHROPIC_API_KEY", "MY_TOOL_DIR"],
         windows=False,
     )
-    assert child == {**BASE_EXTRAS, "MY_TOOL_DIR": "/t"}
+    assert child == {**BASE_EXTRAS, DEPTH_VAR: "1", "MY_TOOL_DIR": "/t"}
 
 
 def test_windows_matching_is_case_insensitive() -> None:
@@ -124,3 +131,22 @@ def test_find_leaks_lists_offenders_sorted() -> None:
         "CLAUDECODE",
         "OPENAI_API_KEY",
     ]
+
+
+# ------------------------------------------------------------------ nesting depth
+def test_children_are_one_level_deeper() -> None:
+    assert build_child_env({}, windows=True)[DEPTH_VAR] == "1"
+    assert build_child_env({DEPTH_VAR: "1"}, windows=True)[DEPTH_VAR] == "2"
+
+
+def test_depth_cannot_be_reset_through_extra() -> None:
+    child = build_child_env({DEPTH_VAR: "2"}, extra={DEPTH_VAR: "0"}, windows=False)
+    assert child[DEPTH_VAR] == "3"
+
+
+@pytest.mark.parametrize(
+    ("raw", "depth"), [(None, 0), ("", 0), (" 0 ", 0), ("3", 3), ("x", 1), ("-4", 1)]
+)
+def test_current_depth_fails_closed(raw: str | None, depth: int) -> None:
+    environ = {} if raw is None else {DEPTH_VAR: raw}
+    assert current_depth(environ) == depth

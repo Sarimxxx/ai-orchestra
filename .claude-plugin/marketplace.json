@@ -1,0 +1,14 @@
+{
+  "name": "ai-orchestra",
+  "description": "Local marketplace for the ai-orchestra plugin (Claude Code, Codex, Antigravity).",
+  "owner": {
+    "name": "Sarimxxx"
+  },
+  "plugins": [
+    {
+      "name": "orchestra",
+      "source": "./plugin",
+      "description": "Hand tasks, councils, reviews and verify-first runs to Claude Code, Codex and Antigravity on your own subscriptions."
+    }
+  ]
+}

@@ -37,12 +37,18 @@ def append_result(path: Path, result: PairResult) -> None:
         handle.write(result.model_dump_json() + "\n")
 
 
-def schedule(tasks: Sequence[BenchTask], arms: Sequence[Arm]) -> list[tuple[BenchTask, Arm]]:
-    """Task by task; the arm order rotates so no arm always runs first in a window."""
-    pairs: list[tuple[BenchTask, Arm]] = []
-    for index, task in enumerate(tasks):
-        shift = index % len(arms)
-        pairs.extend((task, arm) for arm in [*arms[shift:], *arms[:shift]])
+def schedule(
+    tasks: Sequence[BenchTask], arms: Sequence[Arm], k: int = 1
+) -> list[tuple[BenchTask, Arm, int]]:
+    """Repeat by repeat, task by task; the arm order rotates so no arm always runs first
+    in a window. A paused run therefore finishes repeat 0 of every task before repeat 1."""
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    pairs: list[tuple[BenchTask, Arm, int]] = []
+    for rep in range(k):
+        for index, task in enumerate(tasks):
+            shift = (index + rep) % len(arms)
+            pairs.extend((task, arm, rep) for arm in [*arms[shift:], *arms[:shift]])
     return pairs
 
 
@@ -60,22 +66,24 @@ async def run_session(
     arms: Sequence[Arm],
     results_path: Path,
     *,
+    k: int = 1,
     emit: Emit = lambda _line: None,
 ) -> SessionOutcome:
     previous = [r for r in load_results(results_path) if r.scenario == runner.scenario]
-    done = {(r.arm, r.task) for r in previous if r.status != "error"}
-    pairs = schedule(tasks, arms)
+    done = {(r.arm, r.task, r.rep) for r in previous if r.status != "error"}
+    pairs = schedule(tasks, arms, k)
     ran = skipped = 0
-    for number, (task, arm) in enumerate(pairs, 1):
-        if (arm.name, task.id) in done:
+    for number, (task, arm, rep) in enumerate(pairs, 1):
+        if (arm.name, task.id, rep) in done:
             skipped += 1
             continue
-        emit(f"[{number}/{len(pairs)}] {task.id} x {arm.name} …")
-        result = await runner.run_pair(task, arm)
+        label = f"{task.id} x {arm.name}" + (f" #{rep + 1}" if k > 1 else "")
+        emit(f"[{number}/{len(pairs)}] {label} …")
+        result = await runner.run_pair(task, arm, rep)
         append_result(results_path, result)
         ran += 1
         emit(
-            f"[{number}/{len(pairs)}] {task.id} x {arm.name}: {result.status} "
+            f"[{number}/{len(pairs)}] {label}: {result.status} "
             f"({result.duration_s:.0f}s, {result.patch_lines} lines)"
         )
         if result.status == "error":

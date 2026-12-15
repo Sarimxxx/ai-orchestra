@@ -1,0 +1,9 @@
+title = "Config cannot say where a value came from; env values are untyped"
+mode = "auto"
+prompt = """
+Two requests for `layercfg`. First, users want to know where a setting came from: add
+`Config.origin(key)` as described in README.md. Second, settings from environment
+variables behave differently from the same settings given with `--set`: they stay
+strings, invalid values are not reported, and misspelled variables are silently
+accepted. Make environment variables follow README.md.
+"""

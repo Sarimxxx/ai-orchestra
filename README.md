@@ -58,8 +58,11 @@ flowchart LR
 
 `orchestra bench` runs the orchestrator and single agents on the same tasks and judges every
 result with **hidden tests** the agents never see. The suites are 10 own multi-file tasks
-(5 bug fixes, 5 features) and Aider Polyglot's 34 Python exercises, downloaded on first use.
-Method: [ADR 0009](docs/adr/0009-benchmark-method.md).
+(5 bug fixes, 5 features), 10 **hard** tasks (small projects whose README states rules that
+are easy to miss, often in more than one place) and Aider Polyglot's 34 Python exercises,
+downloaded on first use. The main result is a **paired** comparison: on how many tasks the
+orchestrator beat each solo agent and lost to it, with an exact sign test. Method:
+[ADR 0009](docs/adr/0009-benchmark-method.md), [ADR 0010](docs/adr/0010-hard-suite-and-paired-statistics.md).
 
 <!-- bench-results:start -->
 **Smoke run, 2026-12-14/15** (10 tasks: 5 own + 5 Aider; k = 1; `scenario full`):
@@ -89,9 +92,10 @@ What this shows, honestly:
 orchestra bench --dry-run            # what would run
 orchestra bench --self-check         # every task fails as given and passes when solved
 orchestra bench --smoke              # 10 tasks x 4 arms; resumable, pauses at a quota limit
-orchestra bench --full               # all 44 tasks, spread over quota windows
+orchestra bench --full               # all 54 tasks, spread over quota windows
+orchestra bench --suite hard --full --k 2   # the hard suite, every pair twice
 orchestra bench --exhausted claude-code   # deficit scenario: as if Claude's quota were gone
-orchestra bench --report             # summary of saved results
+orchestra bench --report             # summary and paired comparison of saved results
 ```
 
 ## Use it from Claude Code, Codex or Antigravity

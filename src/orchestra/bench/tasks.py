@@ -16,8 +16,10 @@ from typing import Literal
 
 from orchestra.core.errors import OrchestraError
 
-Source = Literal["own", "aider"]
+Source = Literal["own", "hard", "aider"]
 SUITE_DIR = Path(__file__).parent / "suite"
+#: Harder multi-module tasks (ADR 0010); same layout as the own suite.
+HARD_DIR = SUITE_DIR / "hard"
 SMOKE_SIZE = 10
 _ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _MODES = ("fix", "auto")
@@ -57,9 +59,9 @@ def write_tree(files: Mapping[str, bytes], root: Path) -> None:
         target.write_bytes(content)
 
 
-def load_own(root: Path = SUITE_DIR) -> list[BenchTask]:
+def load_own(root: Path = SUITE_DIR, source: Source = "own") -> list[BenchTask]:
     """Tasks shipped with ai-orchestra: ``<name>/task.toml``, ``repo/``, ``hidden/``,
-    ``solution/``."""
+    ``solution/``. ``load_own(HARD_DIR, "hard")`` loads the hard suite."""
     tasks = []
     for spec in sorted(root.glob("*/task.toml")):
         folder = spec.parent
@@ -77,8 +79,8 @@ def load_own(root: Path = SUITE_DIR) -> list[BenchTask]:
         solution_dir = folder / "solution"
         tasks.append(
             BenchTask(
-                id=f"own/{name}",
-                source="own",
+                id=f"{source}/{name}",
+                source=source,
                 title=str(meta["title"]),
                 mode=mode,
                 prompt=str(meta["prompt"]).strip(),

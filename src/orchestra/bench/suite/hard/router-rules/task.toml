@@ -1,0 +1,8 @@
+title = "Router ignores most of its documented matching rules"
+mode = "auto"
+prompt = """
+`minirouter` only follows part of the "Matching rules" in README.md: today the first
+registered route that fits wins, the `path` converter only matches one segment, a wrong
+method looks like a missing page, and trailing slashes are not handled. Implement the
+matching rules exactly as README.md specifies them. Keep the public API as it is.
+"""

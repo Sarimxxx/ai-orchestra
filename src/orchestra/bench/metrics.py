@@ -1,5 +1,6 @@
 """Statistics for benchmark results: solve rate with a 95% Wilson interval, time
-percentiles, patch size and quota spent per solved task."""
+percentiles, patch size, quota spent per solved task, and the paired comparison of the
+orchestrator against each solo arm on the same tasks (ADR 0010)."""
 
 from __future__ import annotations
 
@@ -86,3 +87,64 @@ def summarize(results: Iterable[PairResult]) -> list[ArmSummary]:
             )
         )
     return summaries
+
+
+def sign_test(wins: int, losses: int) -> float:
+    """Exact two-sided sign test (the exact McNemar test for k = 1): the chance of a split
+    at least this uneven if both arms were equally good. Ties are not passed in."""
+    if wins < 0 or losses < 0:
+        raise ValueError("counts must be non-negative")
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1))
+    return min(1.0, 2 * tail / (1 << n))
+
+
+@dataclass(frozen=True, slots=True)
+class PairedComparison:
+    arm: str
+    other: str
+    #: Tasks both arms finished (errors excluded).
+    tasks: int
+    #: Tasks where ``arm`` solved a larger share of its runs than ``other``.
+    wins: int
+    losses: int
+    ties: int
+    p_value: float
+
+
+def paired(results: Iterable[PairResult], baseline: str = "orchestra") -> list[PairedComparison]:
+    """``baseline`` against every other arm, task by task. Each arm's per-task score is its
+    solve fraction over its repeats, so k > 1 reduces noise without inflating the count."""
+    runs: dict[str, dict[str, list[bool]]] = {}
+    for row in results:
+        if row.status != "error":
+            runs.setdefault(row.arm, {}).setdefault(row.task, []).append(row.solved)
+    base = runs.get(baseline)
+    if base is None:
+        return []
+    comparisons = []
+    for other in sorted(set(runs) - {baseline}):
+        wins = losses = ties = 0
+        for task in sorted(set(base) & set(runs[other])):
+            mine = sum(base[task]) / len(base[task])
+            theirs = sum(runs[other][task]) / len(runs[other][task])
+            if mine > theirs:
+                wins += 1
+            elif mine < theirs:
+                losses += 1
+            else:
+                ties += 1
+        comparisons.append(
+            PairedComparison(
+                arm=baseline,
+                other=other,
+                tasks=wins + losses + ties,
+                wins=wins,
+                losses=losses,
+                ties=ties,
+                p_value=sign_test(wins, losses),
+            )
+        )
+    return comparisons

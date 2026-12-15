@@ -62,6 +62,8 @@ class PairResult(BaseModel):
     scenario: str
     arm: str
     task: str
+    #: Repeat number (``--k``); results written before repeats existed are repeat 0.
+    rep: int = Field(default=0, ge=0)
     status: Status
     solved: bool
     duration_s: float = Field(ge=0.0)
@@ -206,12 +208,13 @@ class BenchRunner:
     async def _quota(self) -> dict[str, float]:
         return _five_hour(await service.collect_quota(self.providers, self.store))
 
-    async def run_pair(self, task: BenchTask, arm: Arm) -> PairResult:
+    async def run_pair(self, task: BenchTask, arm: Arm, rep: int = 0) -> PairResult:
         root = new_agent_dir(self.work_root, "pair-")  # see core/scratch.py
         try:
-            return await self._run_pair(task, arm, root)
+            result = await self._run_pair(task, arm, root)
         finally:
             rmtree(root)
+        return result.model_copy(update={"rep": rep}) if rep else result
 
     async def _run_pair(self, task: BenchTask, arm: Arm, root: Path) -> PairResult:
         repo = root / "repo"

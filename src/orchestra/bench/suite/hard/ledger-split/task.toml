@@ -1,0 +1,8 @@
+title = "Invoice and split totals do not reconcile"
+mode = "fix"
+prompt = """
+Customers report two problems with the `ledger` package. Some invoices show a VAT total
+that differs by a cent from the VAT printed on their lines, and splitting a bill between
+people sometimes produces shares that do not add up to the bill. Fix the library so that
+it follows the rounding rules in README.md everywhere they apply.
+"""

@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 9: hard suite and paired statistics
+- Hard benchmark suite (`--suite hard`, ids `hard/<name>`): ten small projects, five fixes
+  and five features, whose README states rules that are easy to miss; reference solutions
+  and hidden tests, all passing `--self-check` (ADR 0010).
+- Paired comparison of the orchestrator against each solo arm on the same tasks (wins,
+  losses, ties, exact two-sided sign test), in `bench` output, `--report` and `--json`.
+- `bench --k N` runs every pair N times; results carry a `rep` number and resume by it.
+
+### Changed
+- `bench --report --json` returns `{"summary": [...], "paired": [...]}` instead of a list.
+- `--suite all` (the default) now includes the hard suite.
+
 ## [0.1.0] - 2026-12-15
 
 First public release (pre-alpha). Everything below, phases 1–7, ships in it.

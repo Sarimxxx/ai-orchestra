@@ -17,10 +17,10 @@ from typing import Any
 from orchestra import __version__, autoroute, roles, service
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
-from orchestra.bench.metrics import ArmSummary, summarize
+from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
 from orchestra.bench.runner import BenchRunner
 from orchestra.bench.session import load_results, run_session, self_check
-from orchestra.bench.tasks import BenchTask, load_own, select
+from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select
 from orchestra.core import config, paths
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
@@ -42,6 +42,16 @@ def _force_utf8(*streams: object) -> None:
     for stream in streams:
         if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() != "utf-8":
             stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at least 1, got {text!r}")
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argparse spec
@@ -178,7 +188,10 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     size.add_argument("--smoke", action="store_true", help="10 tasks, k=1 (the default)")
     size.add_argument("--full", action="store_true", help="every task of the suite")
     size.add_argument("--tasks", help="comma-separated task ids (own/x, aider/y or bare names)")
-    bench.add_argument("--suite", default="all", choices=["own", "aider", "all"])
+    bench.add_argument("--suite", default="all", choices=["own", "hard", "aider", "all"])
+    bench.add_argument(
+        "--k", type=_positive_int, default=1, help="runs per task and arm (default 1)"
+    )
     bench.add_argument(
         "--arms",
         default=",".join(DEFAULT_ARMS),
@@ -823,6 +836,8 @@ def _bench_tasks(args: argparse.Namespace, state_dir: Path, *, download: bool) -
     tasks: list[BenchTask] = []
     if args.suite in ("own", "all"):
         tasks += load_own()
+    if args.suite in ("hard", "all"):
+        tasks += load_own(HARD_DIR, "hard")
     if args.suite in ("aider", "all"):
         cache = state_dir / "bench" / "polyglot-benchmark"
         if download or (cache / ".git").is_dir():
@@ -854,13 +869,32 @@ def _print_summary(summaries: list[ArmSummary]) -> None:
             print(f"{'':<34} {pool}: {share:.1%} of the 5h window per solved task")
 
 
+def _print_paired(comparisons: list[PairedComparison]) -> None:
+    if not comparisons:
+        return
+    print(f"\n{'paired, same tasks':<34} {'wins':>5} {'losses':>7} {'ties':>5} {'p':>7}")
+    for row in comparisons:
+        print(
+            f"{row.arm + ' vs ' + row.other:<34.34} {row.wins:>5} {row.losses:>7} "
+            f"{row.ties:>5} {row.p_value:>7.3f}"
+        )
+
+
 def _bench_report(args: argparse.Namespace, results_path: Path, scenario: str) -> int:
-    summaries = summarize(load_results(results_path))
+    results = load_results(results_path)
+    summaries = summarize(results)
+    comparisons = paired(results)
     if args.json:
-        _print_json([asdict(row) for row in summaries])
+        _print_json(
+            {
+                "summary": [asdict(row) for row in summaries],
+                "paired": [asdict(row) for row in comparisons],
+            }
+        )
     else:
         print(f"results: {results_path} (scenario {scenario})")
         _print_summary(summaries)
+        _print_paired(comparisons)
     return 0
 
 
@@ -883,12 +917,13 @@ def _bench_dry_run(
 ) -> int:
     task_ids = [task.id for task in tasks]
     arm_names = [arm.name for arm in arms]
-    pairs = len(tasks) * len(arms)
+    pairs = len(tasks) * len(arms) * args.k
     if args.json:
         payload = {"scenario": scenario, "results": str(out), "tasks": task_ids}
         _print_json({**payload, "arms": arm_names, "pairs": pairs})
     else:
-        print(f"scenario {scenario}: {len(tasks)} tasks x {len(arms)} arms = {pairs} runs")
+        repeats = f" x k={args.k}" if args.k > 1 else ""
+        print(f"scenario {scenario}: {len(tasks)} tasks x {len(arms)} arms{repeats} = {pairs} runs")
         print("arms : " + ", ".join(arm_names))
         print("tasks: " + ", ".join(task_ids))
         print(f"results -> {out}")
@@ -917,10 +952,12 @@ def _bench_run(
 
     with service.open_store(settings) as store:
         runner = BenchRunner(settings, providers, store, scenario=scenario, emit=emit)
-        outcome = asyncio.run(run_session(runner, tasks, arms, out, emit=emit))
+        outcome = asyncio.run(run_session(runner, tasks, arms, out, k=args.k, emit=emit))
     names = {task.id for task in tasks}
     arm_names = {arm.name for arm in arms}
-    summaries = summarize(r for r in outcome.results if r.task in names and r.arm in arm_names)
+    relevant = [r for r in outcome.results if r.task in names and r.arm in arm_names]
+    summaries = summarize(relevant)
+    comparisons = paired(relevant)
     paused = outcome.paused
     if args.json:
         _print_json(
@@ -931,11 +968,13 @@ def _bench_run(
                 "skipped": outcome.skipped,
                 "paused": paused.model_dump(mode="json") if paused else None,
                 "summary": [asdict(row) for row in summaries],
+                "paired": [asdict(row) for row in comparisons],
             }
         )
     else:
         print(f"ran {outcome.ran}, already done {outcome.skipped}; results: {out}")
         _print_summary(summaries)
+        _print_paired(comparisons)
         if paused is not None:
             print(f"\npaused at {paused.task} x {paused.arm}: {paused.error}")
             print("Run the same command again after the reset to resume.")

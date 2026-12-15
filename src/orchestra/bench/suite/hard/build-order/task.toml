@@ -1,0 +1,9 @@
+title = "Build order is not deterministic and cycles vanish"
+mode = "fix"
+prompt = """
+`deporder` computes the order in which targets are built. Users report two problems:
+the order for the same input file changes from one run to the next, and a dependency
+cycle does not produce an error: the targets on the cycle are silently missing from the
+output. Make the ordering functions behave as README.md describes, including the error
+they raise for a cycle, and make the command line report it as documented.
+"""

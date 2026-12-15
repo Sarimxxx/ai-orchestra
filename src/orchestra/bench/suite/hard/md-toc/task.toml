@@ -1,0 +1,10 @@
+title = "Table of contents misses and invents headings"
+mode = "auto"
+prompt = """
+`mdtoc` generates a table of contents for Markdown files, and on real READMEs it gets
+things wrong: it lists comment lines from code blocks as headings, misses headings
+underlined with `===` or `---`, keeps closing `#` characters in titles, numbers duplicate
+anchors differently from GitHub, and indents the list oddly. Make heading detection and
+the generated table of contents follow the "Headings" and "Table of contents" sections
+of README.md.
+"""

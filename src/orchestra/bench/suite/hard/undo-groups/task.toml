@@ -1,0 +1,8 @@
+title = "Undo goes back one character at a time"
+mode = "auto"
+prompt = """
+Users of `textedit.Editor` say undo is unusable while typing: every undo removes a single
+character, `replace_all` takes one undo per replacement, redo sometimes brings back text
+from an old branch of edits, and the history grows without limit. Make undo and redo
+follow the "Undo" section of README.md.
+"""

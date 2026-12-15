@@ -1,0 +1,8 @@
+title = "Balances change after restoring from a snapshot"
+mode = "fix"
+prompt = """
+`bank.Bank.restore` rebuilds a bank from the latest snapshot plus the events recorded
+after it. Users report that balances after a restore sometimes differ from the balances
+the bank had before, and that an old snapshot can show figures it did not have when it was
+taken. A restored bank must be indistinguishable from the original, as README.md requires.
+"""

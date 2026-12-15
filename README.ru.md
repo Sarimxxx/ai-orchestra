@@ -2,7 +2,7 @@
 
 [English](README.md) · **Русский**
 
-> **Статус: pre-alpha (фаза 7 из 8: бенчмарк и документация).** Ещё не опубликован.
+> **Статус: pre-alpha, v0.1.0.** Возможны несовместимые изменения. На PyPI нет: ставится с GitHub.
 
 ai-orchestra — локальный оркестратор для **официальных** CLI-агентов: Claude Code
 (`claude`), OpenAI Codex (`codex`) и Google Antigravity (`agy`). В первую очередь он
@@ -20,6 +20,16 @@ orchestra council "Бросать исключение или вернуть Non
 orchestra review --base main --author claude    # слепой критик другого вендора
 orchestra run --mode fix "average() падает на [1, 2, 3]"   # падающий тест → фикс → ревью → ветка
 orchestra bench --smoke              # оркестр против одиночных агентов, скрытые тесты
+```
+
+## Установка
+
+Нужны Python 3.11+, git и те CLI, которыми вы хотите пользоваться (`claude`, `codex`,
+`agy`), установленные и залогиненные в вашу подписку.
+
+```powershell
+python -m pip install "git+https://github.com/Sarimxxx/ai-orchestra@v0.1.0"
+orchestra doctor          # проверяет бинарники и логины; лимиты не тратит
 ```
 
 ## Как проходит запуск

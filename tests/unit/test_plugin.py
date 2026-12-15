@@ -62,7 +62,7 @@ def test_manifests_for_every_host_agree() -> None:
 
 
 def test_plugin_version_follows_the_package() -> None:
-    """``0.1.0.dev0`` (PEP 440) is ``0.1.0-dev.0`` in SemVer."""
+    """``0.1.0.dev0`` (PEP 440) is ``0.1.0`` in SemVer."""
     version = _json(PLUGIN / ".claude-plugin" / "plugin.json")["version"]
     assert version.replace("-dev.", ".dev") == __version__
 

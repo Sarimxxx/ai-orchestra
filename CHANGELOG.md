@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
+First public release (pre-alpha). Everything below, phases 1–7, ships in it.
+
+### Changed — phase 8: publication
+- README (EN/RU): status set to v0.1.0, install-from-GitHub section. Not on PyPI yet.
+
 ### Added — phase 7: benchmark and docs
 - `orchestra bench`: orchestrator vs solo agents on the same tasks, judged by hidden
   tests; `--smoke`/`--full`/`--tasks`, `--exhausted` (deficit scenario), resumable JSONL
@@ -132,3 +139,6 @@ All notable changes to this project are documented here. The format follows
 - A project `.orchestra.toml` is untrusted: it can no longer set `providers.*.executable`
   or `state_dir` (only the user config can), so a cloned repository cannot make
   ai-orchestra launch an arbitrary program.
+
+[Unreleased]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Sarimxxx/ai-orchestra/releases/tag/v0.1.0

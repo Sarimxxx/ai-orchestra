@@ -42,6 +42,8 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   by Python's `tempfile.mkdtemp` (3.12+) gets an owner-only ACL, so Codex reports "access
   denied" for every file there, still returns success, and changes nothing. Agent work
   folders are therefore created with a plain `mkdir` below the state directory.
+  Re-run on 2026-12-15 in a folder the sandbox can see: Codex's read-only canary still
+  blocks create, edit, shell and repository hooks.
 - Claude's `rate_limit_event` also reports `overageStatus` / `isUsingOverage`; a run that
   uses paid overage produces a warning.
 

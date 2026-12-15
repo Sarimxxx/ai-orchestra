@@ -52,7 +52,27 @@ result with **hidden tests** the agents never see. The suites are 10 own multi-f
 Method: [ADR 0009](docs/adr/0009-benchmark-method.md).
 
 <!-- bench-results:start -->
-Results will appear here after the first smoke run.
+**Smoke run, 2026-12-14/15** (10 tasks: 5 own + 5 Aider; k = 1; `scenario full`):
+
+| Arm | Solved | 95% CI | Median time | Patch lines | 5-hour window per solved task |
+|---|---|---|---|---|---|
+| orchestra | 10/10 | 72–100% | 153 s | 75 | Codex 1.4%, Gemini 0.3%, Claude 0.3% |
+| solo Codex `gpt-6.2-sol@medium` | 10/10 | 72–100% | 72 s | 65 | Codex 0.7% |
+| solo Antigravity `gemini-4-neon-medium` | 9/10 | 60–98% | 148 s | 127 | Gemini 1.0% |
+| solo Claude `sonnet@low` | 7/7 ¹ | 65–100% | 21 s | 57 | Claude 5.7% |
+
+What this shows, honestly:
+- **No ranking yet.** On these tasks almost every arm solves almost everything, and the
+  intervals overlap completely. Smoke checks that the harness works; `--full` (44 tasks)
+  and harder tasks are needed to tell arms apart.
+- **The orchestrator costs about twice as much Codex quota per task** as solo Codex here
+  (planner + worker + critic) and buys nothing on tasks this easy. Its value has to show on
+  harder tasks or in deficit scenarios, which this run did not test.
+- The one miss: solo Antigravity did not export its new functions as the task required.
+- Claude per task is the most expensive pool by far, even on `sonnet@low`.
+- Caveats: quota shares are noisy (Codex's window is shared with ChatGPT's agent mode,
+  which was in use during part of the run). ¹ Solo Claude was stopped after 7 tasks to
+  protect the weekly window.
 <!-- bench-results:end -->
 
 ```powershell

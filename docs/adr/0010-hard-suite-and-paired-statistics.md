@@ -84,3 +84,11 @@ runs the same tasks.
   comparison. Fix: for writers a denial is only a warning (see `docs/providers.md`); it is
   the same for both arms. Both recorded pairs were discarded and the run restarted from
   zero. The hypothesis, arms, test and α are unchanged; no task was changed.
+- **Result (2026-12-15).** `orchestra:antigravity` 9/10, `solo:antigravity` 9/10: 0 wins,
+  0 losses, 10 ties, exact sign test p = 1.0. The hypothesis is **not supported**. Both
+  arms missed `event-replay`: the orchestrator's worker wrote no repro test even after the
+  nudge, and solo got a Gemini `404 NOT_FOUND` on its first call (counted as a failure, as
+  the rules fixed beforehand say; excluding that pair changes nothing). The orchestrator
+  took about 2.5x the time (median 550 s vs 223 s) and over twice the Gemini quota per
+  solved task (3.9% vs 1.7%), plus 1.1% of Codex. On tasks a solo agent can already solve,
+  the workflow's value has to come from elsewhere (deficit scenarios, harder tasks).

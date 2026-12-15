@@ -36,6 +36,11 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   first shell command (often a file listing) otherwise needs an approval nobody can give
   in print mode, and agy returns an empty response with status SUCCESS and
   `denied_actions`. Denials are now surfaced as errors.
+  Correction, re-checked live on 2026-12-15: on Windows agy 1.5.30 denies shell commands
+  under `--sandbox` even with `proceed-in-sandbox` (plain repo, git worktree and a
+  trusted workspace alike), and then ends with either some text or an empty response.
+  Its file edits stay on disk, and the engine's own tests decide success, so for
+  **writers** a denial is now only a warning; it remains an error for read-only requests.
 - Known limit: read-only modes block writes and shell, not network reads (web/MCP fetch).
   Critics only receive spec + diff + test log, never secrets.
 - Codex on Windows runs its tools as a separate, restricted sandbox account. A folder made

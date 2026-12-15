@@ -12,6 +12,11 @@ All notable changes to this project are documented here. The format follows
 - Hard-suite pilot result (solo Codex 10/10) in the README; ADR 0010 amendment fixes the new
   hypothesis (`orchestra:antigravity` vs `solo:antigravity`) before it ran.
 
+### Fixed — phase 9b
+- An Antigravity writer whose shell command was denied (always, under `--sandbox` on
+  Windows) and that then returned an empty response no longer fails the step; the denial
+  is a warning and tests decide. Read-only requests still fail on a denial.
+
 ### Added — phase 9: hard suite and paired statistics
 - Hard benchmark suite (`--suite hard`, ids `hard/<name>`): ten small projects, five fixes
   and five features, whose README states rules that are easy to miss; reference solutions

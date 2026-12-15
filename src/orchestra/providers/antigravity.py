@@ -158,7 +158,9 @@ class Antigravity(Provider):
         if isinstance(denied, list) and denied:
             names = ", ".join(str(as_dict(item).get("action", "?")) for item in denied)
             warnings = (f"agy was denied: {names}",)
-            if not text.strip():
+            # A writer's edits may still be on disk, and tests (not the agent's
+            # words) decide success, so a denial only fails read-only requests.
+            if not text.strip() and request.access == "read-only":
                 return TaskResult(
                     provider=self.name,
                     ok=False,

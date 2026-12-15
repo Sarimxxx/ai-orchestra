@@ -75,3 +75,12 @@ runs the same tasks.
 - **Bench support:** an arm `orchestra:<role>` pins the orchestrator's worker; its name in
   the results carries the role, and the paired table compares every orchestrator arm with
   every solo arm.
+- **Restart after a harness defect (2026-12-15).** The first measured run was stopped after
+  two pairs (`hard/acl-rules`: orchestrator failed, solo solved). The orchestrator's repro
+  step had failed on "agy stopped after denied actions: command": on Windows agy cannot
+  run shell commands under `--sandbox`, and when it then returns an empty response the
+  provider treated the whole step as failed, without letting tests check the edits on
+  disk. The orchestrator calls agy more often than the solo arm, so this biased the
+  comparison. Fix: for writers a denial is only a warning (see `docs/providers.md`); it is
+  the same for both arms. Both recorded pairs were discarded and the run restarted from
+  zero. The hypothesis, arms, test and α are unchanged; no task was changed.

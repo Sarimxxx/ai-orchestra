@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-> **Status: pre-alpha (phase 7 of 8: benchmark and docs).** Not published yet.
+> **Status: pre-alpha, v0.1.0.** Expect breaking changes. Not on PyPI: install from GitHub.
 
 ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs:
 Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`). It runs
@@ -19,6 +19,16 @@ orchestra council "Raise or return None?"       # independent answers + synthesi
 orchestra review --base main --author claude    # blind critic from another vendor
 orchestra run --mode fix "average() crashes on [1, 2, 3]"   # failing test → fix → review → branch
 orchestra bench --smoke              # orchestrator vs single agents, hidden tests
+```
+
+## Install
+
+You need Python 3.11+, git, and the CLIs you want to use (`claude`, `codex`, `agy`),
+installed and logged in with your own subscription.
+
+```powershell
+python -m pip install "git+https://github.com/Sarimxxx/ai-orchestra@v0.1.0"
+orchestra doctor          # checks binaries and logins; spends no quota
 ```
 
 ## How a run works

@@ -1,6 +1,6 @@
 {
   "name": "orchestra",
-  "version": "0.1.0-dev.0",
+  "version": "0.1.0",
   "description": "Hand tasks, councils, reviews and verify-first runs to Claude Code, Codex and Antigravity on your own subscriptions, through the local `orchestra` CLI.",
   "author": {
     "name": "Sarimxxx"

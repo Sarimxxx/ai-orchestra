@@ -9,5 +9,5 @@ Two independent, AI-generated research reports that informed the design:
 
 These documents are **leads, not ground truth**. Facts that the code depends on were
 re-verified on a real machine (CLI versions, flags, binaries, auth status, quota JSON)
-or are scheduled for live contract tests in phase 2. Embedded chart images were removed
+and are recorded in [docs/providers.md](../providers.md). Embedded chart images were removed
 from the Gemini report to keep the repository small.

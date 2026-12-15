@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 9b: pinned-worker arms
+- Bench arm `orchestra:<role>` pins the orchestrator's worker (e.g. `orchestra:agy`); the
+  paired table compares every orchestrator arm with every solo arm.
+- Hard-suite pilot result (solo Codex 10/10) in the README; ADR 0010 amendment fixes the new
+  hypothesis (`orchestra:antigravity` vs `solo:antigravity`) before it ran.
+
 ### Added — phase 9: hard suite and paired statistics
 - Hard benchmark suite (`--suite hard`, ids `hard/<name>`): ten small projects, five fixes
   and five features, whose README states rules that are easy to miss; reference solutions

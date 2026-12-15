@@ -1,5 +1,6 @@
-"""Benchmark arms: ``orchestra`` (the full verify-first run) or ``solo:<role>`` (one
-agent, one shot, the same prompt)."""
+"""Benchmark arms: ``orchestra`` (the full verify-first run), ``orchestra:<role>`` (the
+same with the worker fixed to ``<role>``, ADR 0010) or ``solo:<role>`` (one agent, one
+shot, the same prompt)."""
 
 from __future__ import annotations
 
@@ -15,12 +16,30 @@ DEFAULT_ARMS = ("orchestra", "solo:codex", "solo:antigravity", "solo:claude-code
 
 @dataclass(frozen=True, slots=True)
 class Arm:
-    #: ``None`` for the orchestrator.
+    #: The solo agent; ``None`` for the orchestrator.
     role: RoleSpec | None
+    #: Orchestrator only: the worker it must use (``None``: the router chooses).
+    worker: RoleSpec | None = None
+
+    @property
+    def is_orchestra(self) -> bool:
+        return self.role is None
+
+    @property
+    def provider(self) -> str | None:
+        """The provider this arm depends on, if it is pinned to one."""
+        spec = self.role or self.worker
+        return spec.provider if spec is not None else None
 
     @property
     def name(self) -> str:
-        return "orchestra" if self.role is None else f"solo:{self.role}"
+        if self.role is not None:
+            return f"solo:{self.role}"
+        return "orchestra" if self.worker is None else f"orchestra:{self.worker}"
+
+
+def is_orchestra_name(name: str) -> bool:
+    return name == "orchestra" or name.startswith("orchestra:")
 
 
 def parse_arm(text: str) -> Arm:
@@ -28,11 +47,15 @@ def parse_arm(text: str) -> Arm:
     if value == "orchestra":
         return Arm(None)
     prefix, _, spec = value.partition(":")
-    if prefix != "solo" or not spec:
-        raise OrchestraError(f"unknown arm {text!r}; use 'orchestra' or 'solo:<role>'")
+    if prefix not in ("solo", "orchestra") or not spec:
+        raise OrchestraError(
+            f"unknown arm {text!r}; use 'orchestra', 'orchestra:<worker>' or 'solo:<role>'"
+        )
     role = parse_role(spec)
     if role.provider == "manual":
         raise OrchestraError("the manual relay cannot be a benchmark arm")
+    if prefix == "orchestra":
+        return Arm(None, worker=role.with_defaults())
     return Arm(role.with_defaults())
 
 

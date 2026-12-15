@@ -163,7 +163,13 @@ def test_arms() -> None:
     assert parse_arm("solo:codex").name == "solo:codex:gpt-6.2-sol@medium"
     assert parse_arm("solo:claude:sonnet@low").name == "solo:claude-code:sonnet@low"
     assert len(parse_arms(DEFAULT_ARMS)) == 4
-    for bad in ("solo", "team:codex", "solo:manual"):
+    pinned = parse_arm("orchestra:agy")
+    assert pinned.is_orchestra
+    assert pinned.name == "orchestra:antigravity:gemini-4-neon-medium"
+    assert pinned.provider == "antigravity"
+    assert parse_arm("orchestra").provider is None
+    assert parse_arm("solo:codex").provider == "codex"
+    for bad in ("solo", "team:codex", "solo:manual", "orchestra:manual", "orchestra:"):
         with pytest.raises(OrchestraError):
             parse_arm(bad)
     with pytest.raises(OrchestraError, match="duplicate"):
@@ -225,6 +231,16 @@ def test_paired_counts_wins_losses_and_ties_on_shared_tasks() -> None:
     y = by_other["solo:y"]
     assert (y.tasks, y.wins, y.losses) == (1, 1, 0)
     assert paired(rows, baseline="nobody") == []
+
+
+def test_paired_compares_every_orchestra_arm_with_the_solo_arms_only():
+    rows = [
+        result("orchestra", "a", solved=True),
+        result("orchestra:agy", "a", solved=True),
+        result("solo:agy", "a", solved=False),
+    ]
+    pairs = {(c.arm, c.other): c.wins for c in paired(rows)}
+    assert pairs == {("orchestra", "solo:agy"): 1, ("orchestra:agy", "solo:agy"): 1}
 
 
 def test_paired_uses_solve_fractions_over_repeats() -> None:
@@ -359,6 +375,17 @@ def test_quota_errors_pause_and_resume_skips_finished_pairs(tmp_path: Path) -> N
     ]
     again = run_pairs(tmp_path, ["solo:codex", "orchestra"])
     assert len(again) == 3  # nothing ran twice
+
+
+def test_orchestra_arm_with_a_pinned_worker_uses_that_worker(tmp_path: Path) -> None:
+    results = run_pairs(tmp_path, ["orchestra:codex"])
+    assert [(r.arm, r.status) for r in results] == [
+        ("orchestra:codex:gpt-6.2-sol@medium", "solved")
+    ]
+    # bench_settings fixes the critic to Antigravity: with the worker pinned to Antigravity
+    # too, the run refuses a same-vendor critic, which shows the pin reached the engine.
+    with pytest.raises(OrchestraError, match=r"same vendor as the author \(google\)"):
+        run_pairs(tmp_path / "agy", ["orchestra:agy"])
 
 
 def test_repeats_are_stored_and_resumed_by_number(tmp_path: Path) -> None:

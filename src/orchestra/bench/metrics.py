@@ -8,6 +8,7 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
+from orchestra.bench.arms import is_orchestra_name
 from orchestra.bench.runner import PairResult
 
 Z95 = 1.959963984540054
@@ -114,18 +115,26 @@ class PairedComparison:
     p_value: float
 
 
-def paired(results: Iterable[PairResult], baseline: str = "orchestra") -> list[PairedComparison]:
-    """``baseline`` against every other arm, task by task. Each arm's per-task score is its
-    solve fraction over its repeats, so k > 1 reduces noise without inflating the count."""
+def paired(results: Iterable[PairResult], baseline: str | None = None) -> list[PairedComparison]:
+    """``baseline`` (default: every orchestrator arm) against every solo arm, task by task.
+    Each arm's per-task score is its solve fraction over its repeats, so k > 1 reduces
+    noise without inflating the count."""
     runs: dict[str, dict[str, list[bool]]] = {}
     for row in results:
         if row.status != "error":
             runs.setdefault(row.arm, {}).setdefault(row.task, []).append(row.solved)
-    base = runs.get(baseline)
-    if base is None:
-        return []
+    baselines = [baseline] if baseline else sorted(a for a in runs if is_orchestra_name(a))
     comparisons = []
-    for other in sorted(set(runs) - {baseline}):
+    for arm in baselines:
+        if arm in runs:
+            comparisons += _compare(runs, arm)
+    return comparisons
+
+
+def _compare(runs: dict[str, dict[str, list[bool]]], baseline: str) -> list[PairedComparison]:
+    base = runs[baseline]
+    comparisons = []
+    for other in sorted(a for a in runs if a != baseline and not is_orchestra_name(a)):
         wins = losses = ties = 0
         for task in sorted(set(base) & set(runs[other])):
             mine = sum(base[task]) / len(base[task])

@@ -222,8 +222,8 @@ class BenchRunner:
         before = await self._quota()
         started = time.monotonic()
         agent_text = ""
-        if arm.role is None:
-            workdir, error, retry = await self._orchestra(task, repo, root / "state")
+        if arm.is_orchestra:
+            workdir, error, retry = await self._orchestra(task, repo, root / "state", arm)
         else:
             workdir, error, retry, agent_text = await self._solo(task, arm, repo)
         duration = time.monotonic() - started
@@ -246,10 +246,13 @@ class BenchRunner:
         )
 
     async def _orchestra(
-        self, task: BenchTask, repo: Path, state: Path
+        self, task: BenchTask, repo: Path, state: Path, arm: Arm
     ) -> tuple[Path, str | None, bool]:
         # Worktrees go to the pair's own temp folder; history and quota use the real store.
-        settings = self.settings.model_copy(update={"state_dir": state})
+        update: dict[str, object] = {"state_dir": state}
+        if arm.worker is not None:
+            update["roles"] = self.settings.roles.model_copy(update={"worker": str(arm.worker)})
+        settings = self.settings.model_copy(update=update)
         engine = RunEngine(settings, self.providers, self.store, emit=self.emit)
         report = await engine.run(task.mode, task.prompt, repo)
         workdir = Path(report.worktree) if report.worktree else repo

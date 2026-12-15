@@ -54,3 +54,24 @@ runs the same tasks.
   do not remove the bias completely.
 - Repeats with k > 1 are not independent samples of new tasks; they only reduce the noise of
   each per-task fraction.
+
+## Amendment (2026-12-15, after the pilot, before any other arm ran)
+- **Pilot result.** `solo:codex` (`gpt-6.2-sol@medium`, k = 1) solved 10/10 hard tasks
+  (median 168 s, about 0.7% of the Codex 5-hour window per task). Reading the runs found no
+  defect, so no task was changed. Against solo Codex the orchestrator can only tie on this
+  suite, so the original hypothesis cannot be tested here; that is reported as a finding.
+- **New primary hypothesis**, fixed before any Antigravity or orchestrator run on the hard
+  suite: the verify-first workflow lifts a weaker worker. `orchestra:antigravity` (the
+  orchestrator with its worker pinned to Antigravity `gemini-4-neon-medium`; planner and
+  critic chosen by the router, the critic always from another vendor) solves more hard
+  tasks than `solo:antigravity`, exact two-sided sign test, α = 0.05, k = 1.
+- **Why this comparison.** It was chosen because Codex hit the ceiling, not because of any
+  Antigravity result: none existed on the hard suite when this was written. The worker is
+  the same model in both arms, so a difference measures the workflow (plan, tests first,
+  cross-vendor critic, repairs), not a stronger model. The planner and critic may be
+  stronger models; that is part of the workflow being measured and is reported per run.
+- **Arms of the measured run:** `orchestra:antigravity`, `solo:antigravity`. The pilot's
+  `solo:codex` results are not mixed into it.
+- **Bench support:** an arm `orchestra:<role>` pins the orchestrator's worker; its name in
+  the results carries the role, and the paired table compares every orchestrator arm with
+  every solo arm.

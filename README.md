@@ -86,6 +86,12 @@ What this shows, honestly:
 - Caveats: quota shares are noisy (Codex's window is shared with ChatGPT's agent mode,
   which was in use during part of the run). ¹ Solo Claude was stopped after 7 tasks to
   protect the weekly window.
+
+**Hard suite pilot, 2026-12-15** (10 hard tasks, `solo:codex` only, k = 1): **10/10 solved**,
+median 168 s, about 0.7% of the Codex 5-hour window per task. Solo Codex is at the ceiling
+of this suite, so the orchestrator could only tie with it. The measured run therefore tests
+whether the workflow lifts a weaker worker: `orchestra:antigravity` vs `solo:antigravity`,
+fixed in [ADR 0010](docs/adr/0010-hard-suite-and-paired-statistics.md) before either ran.
 <!-- bench-results:end -->
 
 ```powershell

@@ -12,10 +12,10 @@ import pytest
 
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, parse_arm, parse_arms
-from orchestra.bench.metrics import percentile, summarize, wilson
+from orchestra.bench.metrics import paired, percentile, sign_test, summarize, wilson
 from orchestra.bench.runner import BenchRunner, PairResult, judge, quota_delta
 from orchestra.bench.session import load_results, run_session, schedule, self_check
-from orchestra.bench.tasks import BenchTask, load_own, select, write_tree
+from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select, write_tree
 from orchestra.cli import main
 from orchestra.core.config import ProviderSettings, Settings
 from orchestra.core.errors import OrchestraError
@@ -100,7 +100,11 @@ def test_own_suite_is_well_formed() -> None:
     tasks = load_own()
     assert len(tasks) == 10
     assert {t.mode for t in tasks} == {"fix", "auto"}
-    for task in tasks:
+    hard = load_own(HARD_DIR, "hard")
+    assert hard
+    assert all(t.id.startswith("hard/") and t.source == "hard" for t in hard)
+    assert not {t.id.split("/")[1] for t in hard} & {t.id.split("/")[1] for t in tasks}
+    for task in [*tasks, *hard]:
         assert task.solution is not None
         assert "pyproject.toml" in task.files
         assert not set(task.hidden) & set(task.files), task.id
@@ -169,17 +173,75 @@ def test_arms() -> None:
 def test_schedule_rotates_the_first_arm() -> None:
     arms = parse_arms(["orchestra", "solo:codex"])
     pairs = schedule(_fake_tasks("own", 3), arms)
-    assert [arm.name for _task, arm in pairs][::2] == [
+    assert [arm.name for _task, arm, _rep in pairs][::2] == [
         "orchestra",
         "solo:codex:gpt-6.2-sol@medium",
         "orchestra",
     ]
+    assert {rep for _task, _arm, rep in pairs} == {0}
+
+
+def test_schedule_with_repeats_finishes_each_repeat_first() -> None:
+    arms = parse_arms(["orchestra", "solo:codex"])
+    pairs = schedule(_fake_tasks("own", 2), arms, k=2)
+    assert [(task.id, rep) for task, _arm, rep in pairs] == [
+        ("own/t00", 0), ("own/t00", 0), ("own/t01", 0), ("own/t01", 0),
+        ("own/t00", 1), ("own/t00", 1), ("own/t01", 1), ("own/t01", 1),
+    ]  # fmt: skip
+    # Repeat 1 of task 0 does not start with the arm that went first in repeat 0.
+    assert pairs[0][1].name != pairs[4][1].name
+    with pytest.raises(ValueError, match="k"):
+        schedule(_fake_tasks("own", 1), arms, k=0)
+
+
+# --------------------------------------------------------------- paired statistics
+def test_sign_test_matches_exact_mcnemar() -> None:
+    assert sign_test(0, 0) == 1.0
+    assert sign_test(3, 3) == 1.0
+    assert sign_test(6, 0) == pytest.approx(0.03125)
+    assert sign_test(5, 0) == pytest.approx(0.0625)
+    assert sign_test(10, 2) == pytest.approx(0.0386, abs=1e-4)
+    assert sign_test(2, 10) == sign_test(10, 2)
+    with pytest.raises(ValueError, match="non-negative"):
+        sign_test(-1, 2)
+
+
+def test_paired_counts_wins_losses_and_ties_on_shared_tasks() -> None:
+    rows = [
+        result("orchestra", "a", solved=True),
+        result("solo:x", "a", solved=False),  # win
+        result("orchestra", "b", solved=False),
+        result("solo:x", "b", solved=True),  # loss
+        result("orchestra", "c", solved=True),
+        result("solo:x", "c", solved=True),  # tie
+        result("orchestra", "d", solved=True),  # solo:x never ran d: not compared
+        result("orchestra", "e", solved=False, status="error"),
+        result("solo:x", "e", solved=False),  # orchestra's error: not compared
+        result("solo:y", "a", solved=False),
+    ]
+    by_other = {c.other: c for c in paired(rows)}
+    x = by_other["solo:x"]
+    assert (x.tasks, x.wins, x.losses, x.ties, x.p_value) == (3, 1, 1, 1, 1.0)
+    y = by_other["solo:y"]
+    assert (y.tasks, y.wins, y.losses) == (1, 1, 0)
+    assert paired(rows, baseline="nobody") == []
+
+
+def test_paired_uses_solve_fractions_over_repeats() -> None:
+    rows = [
+        result("orchestra", "a", solved=True, rep=0),
+        result("orchestra", "a", solved=True, rep=1),
+        result("solo:x", "a", solved=True, rep=0),
+        result("solo:x", "a", solved=False, rep=1),  # 2/2 vs 1/2: a win, counted once
+    ]
+    [x] = paired(rows)
+    assert (x.tasks, x.wins, x.losses, x.ties) == (1, 1, 0, 0)
 
 
 # -------------------------------------------------------------------------- judging
 def test_own_tasks_fail_as_given_and_pass_with_their_solution(tmp_path: Path) -> None:
     """Every shipped task is neither trivial nor impossible, on every CI platform."""
-    checks = asyncio.run(self_check(load_own(), tmp_path))
+    checks = asyncio.run(self_check([*load_own(), *load_own(HARD_DIR, "hard")], tmp_path))
     failures = [(c.task, c.starts_failing, c.solution_passes) for c in checks if not c.ok]
     assert failures == []
 
@@ -260,12 +322,14 @@ def bench_settings(tmp_path: Path) -> Settings:
     )
 
 
-def run_pairs(tmp_path: Path, arms: list[str], *, codex: str = "solve") -> list[PairResult]:
+def run_pairs(
+    tmp_path: Path, arms: list[str], *, codex: str = "solve", k: int = 1
+) -> list[PairResult]:
     providers = {"codex": fake(Codex, codex), "antigravity": fake(Antigravity, "ok")}
     out = tmp_path / "results.jsonl"
     with StateStore(tmp_path / "s.sqlite3") as store:
         runner = BenchRunner(bench_settings(tmp_path), providers, store, scenario="full")
-        outcome = asyncio.run(run_session(runner, [TOY], parse_arms(arms), out))
+        outcome = asyncio.run(run_session(runner, [TOY], parse_arms(arms), out, k=k))
     assert load_results(out) == outcome.results
     return outcome.results
 
@@ -295,6 +359,15 @@ def test_quota_errors_pause_and_resume_skips_finished_pairs(tmp_path: Path) -> N
     ]
     again = run_pairs(tmp_path, ["solo:codex", "orchestra"])
     assert len(again) == 3  # nothing ran twice
+
+
+def test_repeats_are_stored_and_resumed_by_number(tmp_path: Path) -> None:
+    first = run_pairs(tmp_path, ["solo:codex"])
+    assert [r.rep for r in first] == [0]
+    # k=2 keeps repeat 0 (also how results from before --k existed are read) and adds 1.
+    results = run_pairs(tmp_path, ["solo:codex"], k=2)
+    assert [(r.rep, r.status) for r in results] == [(0, "solved"), (1, "solved")]
+    assert len(run_pairs(tmp_path, ["solo:codex"], k=2)) == 2
 
 
 def test_a_lazy_solo_agent_gets_the_same_single_nudge(tmp_path: Path) -> None:
@@ -365,10 +438,26 @@ def test_cli_dry_run_and_report(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     deficit = json.loads(capsys.readouterr().out)
     assert deficit["scenario"] == "deficit-claude-code"
     assert all("claude" not in arm for arm in deficit["arms"])
+    assert main(["bench", "--suite", "own", "--k", "3", "--dry-run", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pairs"] == 120
+    assert main(["bench", "--suite", "hard", "--dry-run", "--json"]) == 0
+    hard = json.loads(capsys.readouterr().out)
+    assert hard["tasks"]
+    assert all(task.startswith("hard/") for task in hard["tasks"])
+    with pytest.raises(SystemExit):
+        main(["bench", "--k", "0", "--dry-run"])
+    capsys.readouterr()
     out = tmp_path / "r.jsonl"
-    out.write_text(result("orchestra", "own/x", solved=True).model_dump_json() + "\n", "utf-8")
+    rows = [result("orchestra", "own/x", solved=True), result("solo:x", "own/x", solved=False)]
+    out.write_text("".join(r.model_dump_json() + "\n" for r in rows), "utf-8")
     assert main(["bench", "--report", "--results", str(out)]) == 0
-    assert "orchestra" in capsys.readouterr().out
+    text = capsys.readouterr().out
+    assert "orchestra" in text
+    assert "orchestra vs solo:x" in text
+    assert main(["bench", "--report", "--results", str(out), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["paired"][0]["wins"] == 1
+    assert len(report["summary"]) == 2
 
 
 def test_cli_self_check_one_task(capsys: pytest.CaptureFixture[str]) -> None:

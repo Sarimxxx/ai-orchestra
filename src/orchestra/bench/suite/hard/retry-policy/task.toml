@@ -1,0 +1,8 @@
+title = "Retry helper ignores most of its policy"
+mode = "auto"
+prompt = """
+`retrying.call` ignores several options of `RetryPolicy`: it retries every exception,
+never stops at the deadline, does not wait as long as a server asks, its jitter cannot be
+reproduced, and there is no way to retry a coroutine. Make `call` behave as README.md
+documents and add `retrying.acall`, the same for async functions.
+"""

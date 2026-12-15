@@ -1,0 +1,9 @@
+title = "CSV import breaks on real exports"
+mode = "fix"
+prompt = """
+Importing CSV exports from our accounting system fails in several ways: files saved by
+Excel lose their first column, Windows-1251 files make the preview crash, amounts such as
+"1 234,50" copied from Excel are rejected although they look right, and error messages
+point at the wrong line of the file. Fix the importer so that reading and previewing both
+follow README.md.
+"""

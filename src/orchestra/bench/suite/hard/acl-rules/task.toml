@@ -1,0 +1,8 @@
+title = "Access checks allow what the policy denies"
+mode = "fix"
+prompt = """
+Access checks in `acl` are wrong in several ways reported by users: a request can be
+allowed although a rule denies it, two roles that inherit from each other crash the
+check, and `docs/*` grants access to files deep below `docs/`. Make `acl` follow the
+rules in README.md.
+"""

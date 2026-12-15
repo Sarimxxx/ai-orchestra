@@ -180,6 +180,23 @@ def test_agy_denied_actions_are_a_failure_not_an_empty_success() -> None:
     assert "command" in (parsed.error_message or "")
 
 
+def test_agy_denied_writer_is_a_warning_so_tests_decide() -> None:
+    """Live 2026-12-15: agy cannot run shell commands under --sandbox on Windows, and
+    often ends with an empty response; its file edits may still be on disk."""
+    stream = (
+        '{"event":"result","result":{"status":"SUCCESS","response":"",'
+        '"denied_actions":[{"action":"command","display_name":"Bash"}]}}\n'
+    )
+    result = ProcessResult(
+        argv=("x",), returncode=0, stdout=stream.encode(), stderr=b"", duration_s=1.0
+    )
+    request = TaskRequest(prompt="x", cwd=Path(), access="workspace-write")
+    parsed = Antigravity(ProviderSettings()).parse_run(result, request)
+    assert parsed.ok
+    assert parsed.error is None
+    assert parsed.warnings == ("agy was denied: command",)
+
+
 def test_agy_write_mode_runs_commands_in_the_sandbox() -> None:
     from orchestra.providers.antigravity import WRITE_SETTINGS
 

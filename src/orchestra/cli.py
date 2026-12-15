@@ -995,7 +995,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     arms = [
         arm
         for arm in parse_arms([part for part in args.arms.split(",") if part.strip()])
-        if arm.role is None or arm.role.provider not in exhausted
+        if arm.provider is None or arm.provider not in exhausted
     ]
     if not arms:
         raise OrchestraError("no arms left to run")

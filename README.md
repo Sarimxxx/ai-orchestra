@@ -86,6 +86,29 @@ What this shows, honestly:
 - Caveats: quota shares are noisy (Codex's window is shared with ChatGPT's agent mode,
   which was in use during part of the run). ¹ Solo Claude was stopped after 7 tasks to
   protect the weekly window.
+
+**Hard suite pilot, 2026-12-15** (10 hard tasks, `solo:codex` only, k = 1): **10/10 solved**,
+median 168 s, about 0.7% of the Codex 5-hour window per task. Solo Codex is at the ceiling
+of this suite, so the orchestrator could only tie with it. The measured run therefore tests
+whether the workflow lifts a weaker worker: `orchestra:antigravity` vs `solo:antigravity`,
+fixed in [ADR 0010](docs/adr/0010-hard-suite-and-paired-statistics.md) before either ran.
+
+**Weak-worker run, 2026-12-15** (10 hard tasks, k = 1, same Antigravity worker in both arms):
+
+| arm | solved | 95% CI | median | 5h window per solved task |
+|---|---|---|---|---|
+| `orchestra:antigravity` | 9/10 | 60–98% | 550 s | Gemini 3.9%, Codex 1.1% |
+| `solo:antigravity` | 9/10 | 60–98% | 223 s | Gemini 1.7% |
+
+- **Hypothesis not supported:** 0 wins, 0 losses, 10 ties, sign test p = 1.0. On this suite
+  the workflow did not lift Gemini; both arms missed only `event-replay`.
+- The orchestrator took about 2.5× the time and over twice the Gemini quota, plus Codex for
+  planning and review, for the same result.
+- The orchestrator's miss: the worker never wrote the failing repro test, so the run stopped
+  before any fix. Solo's miss was a Gemini `404 NOT_FOUND` on its first call; excluding that
+  pair leaves 9 ties and the same conclusion.
+- The first attempt was restarted after a harness defect (an Antigravity writer's shell
+  denial failed the step); see the ADR 0010 amendment.
 <!-- bench-results:end -->
 
 ```powershell

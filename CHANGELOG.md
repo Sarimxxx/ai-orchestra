@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 9b: pinned-worker arms
+- Bench arm `orchestra:<role>` pins the orchestrator's worker (e.g. `orchestra:agy`); the
+  paired table compares every orchestrator arm with every solo arm.
+- Hard-suite pilot result (solo Codex 10/10) in the README; ADR 0010 amendment fixes the new
+  hypothesis (`orchestra:antigravity` vs `solo:antigravity`) before it ran.
+- Weak-worker result in the README and ADR 0010: 9/10 vs 9/10, 10 ties, p = 1.0, so the
+  hypothesis is not supported; the orchestrator cost about 2.5x the time.
+
+### Fixed — phase 9b
+- An Antigravity writer whose shell command was denied (always, under `--sandbox` on
+  Windows) and that then returned an empty response no longer fails the step; the denial
+  is a warning and tests decide. Read-only requests still fail on a denial.
+
 ### Added — phase 9: hard suite and paired statistics
 - Hard benchmark suite (`--suite hard`, ids `hard/<name>`): ten small projects, five fixes
   and five features, whose README states rules that are easy to miss; reference solutions

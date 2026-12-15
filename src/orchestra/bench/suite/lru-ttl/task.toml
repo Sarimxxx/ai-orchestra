@@ -1,0 +1,12 @@
+title = "Time-to-live for the LRU cache"
+mode = "auto"
+prompt = """
+Add an optional time-to-live to `cachelib.LRUCache`: `LRUCache(maxsize, ttl=None,
+clock=time.monotonic)`. With `ttl` set, an entry is expired when `clock() - t >= ttl`,
+where `t` is the clock value at the entry's last `put` (a `put` refreshes it; a `get`
+does not). An expired entry behaves as absent: `get` returns the default, `key in cache`
+is False, `len(cache)` does not count it, and it is removed. Expired entries must not push
+out live ones: when the cache is full, expired entries are dropped before the least
+recently used live entry is evicted. `ttl` must be > 0 when given (`ValueError`
+otherwise). Without `ttl` the behaviour is unchanged.
+"""

@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 7: benchmark and docs
+- `orchestra bench`: orchestrator vs solo agents on the same tasks, judged by hidden
+  tests; `--smoke`/`--full`/`--tasks`, `--exhausted` (deficit scenario), resumable JSONL
+  results that pause at the first quota error, `--dry-run`, `--report`, `--self-check`.
+  Metrics: solve rate with 95% Wilson CI, median/p90 time, patch size, 5-hour-window share
+  per solved task (ADR 0009).
+- Ten own multi-file tasks with hidden tests and reference solutions; Aider Polyglot
+  Python (34) downloaded on first use, pinned.
+- README rewritten with a workflow diagram; Russian README; COMPLIANCE.md mapping each
+  invariant to the vendors' current terms (read 2026-12-14).
+
+### Security (phase 7)
+- The benchmark judge runs hidden tests from a controller-owned folder under `python -I`
+  with an empty pytest config: an agent's conftest, pytest.ini, planted `pytest.py` or
+  symlinks cannot change the verdict.
+
 ### Added — phase 6: plugins and manual relay
 - `plugin/`: skills `ask`, `council`, `review`, `run`, `status`, `doctor` for Claude
   Code, Codex and Antigravity, with a local marketplace in `.claude-plugin/`. Installs

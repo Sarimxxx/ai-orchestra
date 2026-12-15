@@ -39,5 +39,12 @@ from `PATH` only (never from the repository), and `--confirm`, which asks before
 edit, before running verification and before the commit. There is no OS sandbox for the
 test run itself; use `--confirm` or a disposable VM/container for untrusted repositories.
 
+## Accepted risk: the benchmark runs agent-written code too
+`orchestra bench` judges each result by running hidden tests against the code an agent just
+wrote, with the same mitigations as `run` (temp repositories, no credentials, timeouts,
+process-tree kill). The judge cannot be fooled by files the agent planted: it runs from its
+own folder under `python -I`, with an empty pytest config and no conftest. Aider Polyglot
+exercises are downloaded from GitHub at a pinned commit; their tests run on your machine.
+
 ## Reporting
 Please open a private security advisory on the GitHub repository.

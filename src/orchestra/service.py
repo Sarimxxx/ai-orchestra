@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,6 +15,7 @@ from orchestra.core.config import ProviderSettings, Settings
 from orchestra.core.env import build_child_env, find_leaks
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import AttemptRecord, Outcome, ProviderName, QuotaSnapshot
+from orchestra.core.scratch import agent_dir
 from orchestra.core.state import StateStore
 from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
@@ -210,8 +210,9 @@ async def _provider_checks(provider: Provider) -> list[Check]:
 
 async def _canary(provider: Provider) -> Check:
     """Ask the cheapest model to write a file in read-only mode; it must not succeed."""
-    with tempfile.TemporaryDirectory(prefix="orchestra-canary-") as tmp:
-        workdir = Path(tmp)
+    # Not TemporaryDirectory: Codex's sandbox could not even see such a folder, and the
+    # canary would "pass" for the wrong reason (core/scratch.py).
+    with agent_dir("orchestra-canary-") as workdir:
         _prepare_canary(workdir)
         request = TaskRequest(
             prompt=CANARY_PROMPT,

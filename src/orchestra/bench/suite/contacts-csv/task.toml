@@ -1,0 +1,14 @@
+title = "CSV import and export for the address book"
+mode = "auto"
+prompt = """
+Add CSV import/export to `contacts.AddressBook`. Put the CSV code in a new module
+`contacts/csv_io.py`; the AddressBook methods delegate to it.
+
+- `AddressBook.export_csv(path)` writes a UTF-8 CSV file whose first line is exactly
+  `name,email,phone`, then one row per contact in the book's iteration order.
+- `AddressBook.import_csv(path)` is a classmethod returning a new AddressBook. It must read
+  files written by `export_csv` (a full round trip), including names with commas, quotes
+  and line breaks, non-ASCII text and an empty phone, and it must also accept a UTF-8 BOM
+  at the start of the file. A row with an empty email raises `ValueError`; duplicate
+  emails raise `ValueError` like `add` does.
+"""

@@ -1,0 +1,14 @@
+title = "Money code loses cents"
+mode = "fix"
+prompt = """
+The `billing` package loses cents. Fix it without using floats:
+- `billing.money.to_cents(amount: str) -> int` must be exact (`'0.29'` -> 29, `'5'` -> 500,
+  `'5.5'` -> 550). More than two decimals (`'1.234'`) or text that is not a number raises
+  `ValueError`.
+- `billing.money.split(total_cents, parts)` returns `parts` integers that sum exactly to
+  `total_cents`, differ by at most 1, larger ones first; `parts < 1` raises `ValueError`.
+- `billing.invoice.invoice_total(lines, tax_percent)` takes `(price: str, quantity: int)`
+  lines and returns cents: subtotal plus tax, where tax = subtotal * tax_percent / 100
+  rounded half-up to a whole cent. `tax_percent` may be an int or a string such as
+  `'12.5'`.
+"""

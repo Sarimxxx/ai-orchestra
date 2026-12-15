@@ -1,0 +1,13 @@
+title = "deep_merge mutates its input and loses nested keys"
+mode = "fix"
+prompt = """
+`settingslib.merge.deep_merge(base, override)` is wrong. It must:
+- never modify its arguments, including nested dicts, and never return objects shared
+  with them (the result may be changed freely);
+- merge nested dicts recursively when both sides hold a dict for the same key;
+- otherwise let the override value win (lists are replaced, not concatenated; a dict may
+  replace a scalar and vice versa);
+- delete the key when the override value is `None` (at any depth).
+`settingslib.loader.load_layers(*layers)` merges the layers left to right starting from an
+empty dict and returns a new dict.
+"""

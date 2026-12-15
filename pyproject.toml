@@ -47,13 +47,18 @@ path = "src/orchestra/__init__.py"
 packages = ["src/orchestra"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/orchestra", "tests", "README.md", "LICENSE", "CHANGELOG.md"]
+include = [
+    "src/orchestra", "tests", "plugin", ".claude-plugin", "docs/adr",
+    "README.md", "README.ru.md", "COMPLIANCE.md", "SECURITY.md", "LICENSE", "CHANGELOG.md",
+]
 
 # ---------------------------------------------------------------- ruff
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Benchmark tasks are deliberately imperfect code given to agents, not ai-orchestra code.
+extend-exclude = ["src/orchestra/bench/suite"]
 
 [tool.ruff.lint]
 select = [
@@ -85,6 +90,7 @@ strict = true
 warn_unreachable = true
 plugins = ["pydantic.mypy"]
 files = ["src"]
+exclude = ["src/orchestra/bench/suite/"]
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
@@ -104,6 +110,7 @@ filterwarnings = ["error"]
 [tool.coverage.run]
 source = ["orchestra"]
 branch = true
+omit = ["*/orchestra/bench/suite/*"]
 
 [tool.coverage.report]
 show_missing = true

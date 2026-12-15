@@ -1,44 +1,94 @@
 # ai-orchestra
 
-> **Status: pre-alpha, under active development (phase 6 of 8 — plugins).**
-> The benchmark and full docs come next.
+**English** · [Русский](README.ru.md)
+
+> **Status: pre-alpha (phase 7 of 8: benchmark and docs).** Not published yet.
+
+ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs:
+Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`). It runs
+**only on your own subscriptions**. Each task goes to the agent whose subscription window
+has room. Results are verified by your tests and a blind review from another vendor. The
+benchmark measures what that costs in quota per solved task.
 
 ```powershell
 orchestra init                       # commented config: roles, strategies, profiles
 orchestra doctor --deep              # binaries, subscription logins, quota, read-only canary
 orchestra status                     # live quota + pool state (burn/normal/save/blocked)
-orchestra route --role critic --author codex    # who would be picked, and why
 orchestra ask --tier quick "Explain this repo in one paragraph"   # routed automatically
-orchestra --profile cheap council "Raise or return None?"         # independent answers
+orchestra council "Raise or return None?"       # independent answers + synthesis
 orchestra review --base main --author claude    # blind critic from another vendor
-orchestra run --mode fix --dry-run "average() crashes on [1, 2, 3]"   # plan + cost, no changes
 orchestra run --mode fix "average() crashes on [1, 2, 3]"   # failing test → fix → review → branch
-orchestra config --sources           # effective settings and where each came from
+orchestra bench --smoke              # orchestrator vs single agents, hidden tests
 ```
 
-ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs —
-Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`) — running
-**only on your own subscriptions**. It routes each task to the model whose subscription
-window has room, verifies results with your tests and a blind cross-vendor review, and
-measures quality per 1% of quota spent.
+## How a run works
 
-## Principles
+```mermaid
+flowchart LR
+    T[task] --> R{router<br/>quota + strategy}
+    R --> P[planner]
+    P --> W[worker<br/>in a git worktree]
+    W --> V{your tests}
+    V -- fail --> W
+    V -- pass --> C[blind critic<br/>other vendor]
+    C -- blocking findings --> W
+    C -- approve --> B[commit on a new branch<br/>you merge]
+```
 
-- **Subscriptions only.** Child processes never see API keys; pay-as-you-go overflow
-  (usage credits, workspace credits, AI credits) is never used.
-- **Zero credential custody.** ai-orchestra never reads OAuth tokens or keyrings; the
-  official, unmodified binaries handle all authentication.
-- **Whole tasks, not a proxy.** Each CLI runs its own agent loop on a self-contained task.
-- **Verify-first.** Tests decide, not model votes.
-- **Native Windows.** No tmux, WSL or Electron; process trees are bound to Job Objects.
+- **Router.** It reads each pool's quota without spending any and picks the cheapest capable
+  agent for the role. Claude keeps a reserve for your own work. A spent pool is parked until
+  its reset, never paid past.
+- **Worker.** One agent edits files in an isolated worktree. Your checkout is never touched.
+- **Tests decide.** The agent's claims count for nothing. For a bug fix, a failing test must
+  exist before the fix.
+- **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
+  Blocking findings go back to the worker, up to `max_fixes` times.
 
-See [`docs/adr`](docs/adr) for the decisions behind these rules.
+## Benchmark
+
+`orchestra bench` runs the orchestrator and single agents on the same tasks and judges every
+result with **hidden tests** the agents never see. The suites are 10 own multi-file tasks
+(5 bug fixes, 5 features) and Aider Polyglot's 34 Python exercises, downloaded on first use.
+Method: [ADR 0009](docs/adr/0009-benchmark-method.md).
+
+<!-- bench-results:start -->
+**Smoke run, 2026-12-14/15** (10 tasks: 5 own + 5 Aider; k = 1; `scenario full`):
+
+| Arm | Solved | 95% CI | Median time | Patch lines | 5-hour window per solved task |
+|---|---|---|---|---|---|
+| orchestra | 10/10 | 72–100% | 153 s | 75 | Codex 1.4%, Gemini 0.3%, Claude 0.3% |
+| solo Codex `gpt-6.2-sol@medium` | 10/10 | 72–100% | 72 s | 65 | Codex 0.7% |
+| solo Antigravity `gemini-4-neon-medium` | 9/10 | 60–98% | 148 s | 127 | Gemini 1.0% |
+| solo Claude `sonnet@low` | 7/7 ¹ | 65–100% | 21 s | 57 | Claude 5.7% |
+
+What this shows, honestly:
+- **No ranking yet.** On these tasks almost every arm solves almost everything, and the
+  intervals overlap completely. Smoke checks that the harness works; `--full` (44 tasks)
+  and harder tasks are needed to tell arms apart.
+- **The orchestrator costs about twice as much Codex quota per task** as solo Codex here
+  (planner + worker + critic) and buys nothing on tasks this easy. Its value has to show on
+  harder tasks or in deficit scenarios, which this run did not test.
+- The one miss: solo Antigravity did not export its new functions as the task required.
+- Claude per task is the most expensive pool by far, even on `sonnet@low`.
+- Caveats: quota shares are noisy (Codex's window is shared with ChatGPT's agent mode,
+  which was in use during part of the run). ¹ Solo Claude was stopped after 7 tasks to
+  protect the weekly window.
+<!-- bench-results:end -->
+
+```powershell
+orchestra bench --dry-run            # what would run
+orchestra bench --self-check         # every task fails as given and passes when solved
+orchestra bench --smoke              # 10 tasks x 4 arms; resumable, pauses at a quota limit
+orchestra bench --full               # all 44 tasks, spread over quota windows
+orchestra bench --exhausted claude-code   # deficit scenario: as if Claude's quota were gone
+orchestra bench --report             # summary of saved results
+```
 
 ## Use it from Claude Code, Codex or Antigravity
 
-The [`plugin/`](plugin) folder adds `/orchestra:ask`, `council`, `review`, `run`, `status`
-and `doctor` skills to all three CLIs; they call the local `orchestra` command. Install
-from this checkout (see [`plugin/README.md`](plugin/README.md) for removal):
+The [`plugin/`](plugin) folder adds the skills `ask`, `council`, `review`, `run`, `status`
+and `doctor` to all three CLIs. They call the local `orchestra` command. To install from this
+checkout (removal is described in [`plugin/README.md`](plugin/README.md)):
 
 ```powershell
 claude plugin marketplace add E:\path\to\ai-orchestra; claude plugin install orchestra@ai-orchestra
@@ -46,17 +96,31 @@ codex plugin marketplace add E:\path\to\ai-orchestra; codex plugin add orchestra
 agy plugin install E:\path\to\ai-orchestra\plugin
 ```
 
-An agent that ai-orchestra launched cannot call it again, so installing the plugin
-everywhere is safe. Web chats join through the opt-in manual relay
+An agent that ai-orchestra launched cannot call it again, so the plugin is safe to install
+everywhere. Web chats can join through the opt-in manual relay
 (`[providers.manual] enabled = true`, then e.g. `--members codex,manual`): you paste the
-prompt and save the reply to a file.
+prompt into the chat and save the reply to a file.
+
+## Principles
+
+- **Subscriptions only.** Child processes never see API keys. Pay-as-you-go overflow (usage
+  credits, workspace credits, AI credits) is never used.
+- **Zero credential custody.** ai-orchestra never reads OAuth tokens or keyrings. The
+  official, unmodified binaries handle all authentication.
+- **Whole tasks, not a proxy.** Each CLI runs its own agent loop on a self-contained task.
+- **Verify-first.** Tests decide, not model votes.
+- **Native Windows.** No tmux, WSL or Electron. Process trees are bound to Job Objects.
+
+Decisions: [`docs/adr`](docs/adr). Vendor terms: [COMPLIANCE.md](COMPLIANCE.md). Trust
+boundaries: [SECURITY.md](SECURITY.md). Verified CLI facts: [docs/providers.md](docs/providers.md).
 
 ## Development
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e ".[dev]"
-.venv\Scripts\python -m pytest
+.venv\Scripts\python -m pytest              # unit tests: no network, no real CLIs
+.venv\Scripts\python -m pytest -m live      # installs the plugin into real CLIs (no quota)
 ```
 
 ## License

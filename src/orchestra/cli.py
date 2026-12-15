@@ -8,12 +8,19 @@ import io
 import json
 import shlex
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from orchestra import __version__, autoroute, roles, service
+from orchestra.bench import aider
+from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
+from orchestra.bench.metrics import ArmSummary, summarize
+from orchestra.bench.runner import BenchRunner
+from orchestra.bench.session import load_results, run_session, self_check
+from orchestra.bench.tasks import BenchTask, load_own, select
 from orchestra.core import config, paths
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
@@ -163,6 +170,37 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
 
     commands.add_parser("modes", help="list built-in and custom workflows")
+
+    bench = commands.add_parser(
+        "bench", help="orchestrator vs single agents on tasks judged by hidden tests"
+    )
+    size = bench.add_mutually_exclusive_group()
+    size.add_argument("--smoke", action="store_true", help="10 tasks, k=1 (the default)")
+    size.add_argument("--full", action="store_true", help="every task of the suite")
+    size.add_argument("--tasks", help="comma-separated task ids (own/x, aider/y or bare names)")
+    bench.add_argument("--suite", default="all", choices=["own", "aider", "all"])
+    bench.add_argument(
+        "--arms",
+        default=",".join(DEFAULT_ARMS),
+        help="comma-separated: orchestra, solo:<provider>[:model][@effort]",
+    )
+    bench.add_argument(
+        "--exhausted",
+        action="append",
+        default=[],
+        choices=sorted(set(service.PROVIDER_TYPES) - {"manual"}),
+        help="deficit scenario: pretend this provider's quota is gone (repeatable)",
+    )
+    bench.add_argument("--results", type=Path, help="JSONL file (default: in the state dir)")
+    bench.add_argument("--fresh", action="store_true", help="discard earlier results first")
+    bench.add_argument("--dry-run", action="store_true", help="list the pairs; run nothing")
+    bench.add_argument(
+        "--self-check",
+        action="store_true",
+        help="no agents: each task must fail as given and pass with its reference solution",
+    )
+    bench.add_argument("--report", action="store_true", help="summarize existing results only")
+    bench.add_argument("--json", action="store_true")
 
     init = commands.add_parser("init", help="write a commented user config to start from")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
@@ -780,12 +818,161 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- bench
+def _bench_tasks(args: argparse.Namespace, state_dir: Path, *, download: bool) -> list[BenchTask]:
+    tasks: list[BenchTask] = []
+    if args.suite in ("own", "all"):
+        tasks += load_own()
+    if args.suite in ("aider", "all"):
+        cache = state_dir / "bench" / "polyglot-benchmark"
+        if download or (cache / ".git").is_dir():
+            if not (cache / ".git").is_dir():
+                print(f"downloading Aider Polyglot ({aider.REPO_URL}) …", file=sys.stderr)
+            tasks += aider.load_aider(asyncio.run(aider.ensure_checkout(cache)))
+        else:
+            print(
+                "note: Aider Polyglot is not downloaded yet; it is on the first run",
+                file=sys.stderr,
+            )
+    ids = [part.strip() for part in (args.tasks or "").split(",") if part.strip()]
+    return select(tasks, ids=ids, smoke=not (args.full or ids))
+
+
+def _print_summary(summaries: list[ArmSummary]) -> None:
+    print(f"\n{'arm':<34} {'solved':>9} {'95% CI':>13} {'median':>8} {'p90':>8} {'lines':>6}")
+    for row in summaries:
+        median = f"{row.median_s:.0f}s" if row.median_s is not None else "—"
+        p90 = f"{row.p90_s:.0f}s" if row.p90_s is not None else "—"
+        lines = f"{row.mean_patch_lines:.0f}" if row.mean_patch_lines is not None else "—"
+        print(
+            f"{row.arm:<34} {row.solved:>3}/{row.tasks:<3} {row.rate:>4.0%} "
+            f"[{row.ci_low:>3.0%}-{row.ci_high:>4.0%}] {median:>8} {p90:>8} {lines:>6}"
+        )
+        if row.errors:
+            print(f"{'':<34} {row.errors} pair(s) paused with an error, not counted")
+        for pool, share in row.quota_per_solved.items():
+            print(f"{'':<34} {pool}: {share:.1%} of the 5h window per solved task")
+
+
+def _bench_report(args: argparse.Namespace, results_path: Path, scenario: str) -> int:
+    summaries = summarize(load_results(results_path))
+    if args.json:
+        _print_json([asdict(row) for row in summaries])
+    else:
+        print(f"results: {results_path} (scenario {scenario})")
+        _print_summary(summaries)
+    return 0
+
+
+def _bench_self_check(args: argparse.Namespace, tasks: list[BenchTask]) -> int:
+    with tempfile.TemporaryDirectory(prefix="orchestra-selfcheck-") as tmp:
+        checks = asyncio.run(self_check(tasks, Path(tmp)))
+    if args.json:
+        _print_json([{**asdict(c), "ok": c.ok} for c in checks])
+    else:
+        solution = {None: "no reference", True: "solution passes", False: "SOLUTION FAILS"}
+        for check in checks:
+            start = "fails as given" if check.starts_failing else "PASSES AS GIVEN"
+            mark = "OK  " if check.ok else "FAIL"
+            print(f"[{mark}] {check.task:<34} {start}; {solution[check.solution_passes]}")
+    return 0 if all(check.ok for check in checks) else 1
+
+
+def _bench_dry_run(
+    args: argparse.Namespace, tasks: list[BenchTask], arms: list[Arm], scenario: str, out: Path
+) -> int:
+    task_ids = [task.id for task in tasks]
+    arm_names = [arm.name for arm in arms]
+    pairs = len(tasks) * len(arms)
+    if args.json:
+        payload = {"scenario": scenario, "results": str(out), "tasks": task_ids}
+        _print_json({**payload, "arms": arm_names, "pairs": pairs})
+    else:
+        print(f"scenario {scenario}: {len(tasks)} tasks x {len(arms)} arms = {pairs} runs")
+        print("arms : " + ", ".join(arm_names))
+        print("tasks: " + ", ".join(task_ids))
+        print(f"results -> {out}")
+    return 0
+
+
+def _bench_run(
+    args: argparse.Namespace,
+    settings: config.Settings,
+    plan: tuple[list[BenchTask], list[Arm], list[str]],
+    scenario: str,
+    out: Path,
+) -> int:
+    tasks, arms, exhausted = plan
+    if args.fresh and out.exists():
+        out.unlink()
+    providers = {
+        name: provider
+        for name, provider in service.build_providers(settings).items()
+        if name not in exhausted and not provider.human
+    }
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(line, file=sys.stderr, flush=True)
+
+    with service.open_store(settings) as store:
+        runner = BenchRunner(settings, providers, store, scenario=scenario, emit=emit)
+        outcome = asyncio.run(run_session(runner, tasks, arms, out, emit=emit))
+    names = {task.id for task in tasks}
+    arm_names = {arm.name for arm in arms}
+    summaries = summarize(r for r in outcome.results if r.task in names and r.arm in arm_names)
+    paused = outcome.paused
+    if args.json:
+        _print_json(
+            {
+                "scenario": scenario,
+                "results": str(out),
+                "ran": outcome.ran,
+                "skipped": outcome.skipped,
+                "paused": paused.model_dump(mode="json") if paused else None,
+                "summary": [asdict(row) for row in summaries],
+            }
+        )
+    else:
+        print(f"ran {outcome.ran}, already done {outcome.skipped}; results: {out}")
+        _print_summary(summaries)
+        if paused is not None:
+            print(f"\npaused at {paused.task} x {paused.arm}: {paused.error}")
+            print("Run the same command again after the reset to resume.")
+    return 3 if paused is not None else 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    state_dir = settings.resolved_state_dir()
+    exhausted = sorted(set(args.exhausted))
+    scenario = "deficit-" + "+".join(exhausted) if exhausted else "full"
+    out = args.results or state_dir / "bench" / f"{scenario}.jsonl"
+    if args.report:
+        return _bench_report(args, out, scenario)
+    tasks = _bench_tasks(args, state_dir, download=not args.dry_run)
+    if args.self_check:
+        return _bench_self_check(args, tasks)
+    arms = [
+        arm
+        for arm in parse_arms([part for part in args.arms.split(",") if part.strip()])
+        if arm.role is None or arm.role.provider not in exhausted
+    ]
+    if not arms:
+        raise OrchestraError("no arms left to run")
+    if args.dry_run:
+        return _bench_dry_run(args, tasks, arms, scenario, out)
+    return _bench_run(args, settings, (tasks, arms, exhausted), scenario, out)
+
+
 def _spawns_agents(args: argparse.Namespace) -> bool:
     """Commands that hand work to an agent CLI (and so spend quota)."""
     if args.command in ("ask", "council", "review"):
         return True
     if args.command == "run":
         return not args.dry_run
+    if args.command == "bench":
+        return not (args.dry_run or args.self_check or args.report)
     return args.command == "doctor" and bool(args.deep)
 
 
@@ -817,6 +1004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "init": lambda: _cmd_init(args),
         "run": lambda: _cmd_run(args),
         "modes": lambda: _cmd_modes(args),
+        "bench": lambda: _cmd_bench(args),
     }
     handler = handlers.get(args.command)
     if handler is None:

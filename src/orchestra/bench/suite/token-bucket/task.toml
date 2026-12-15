@@ -1,0 +1,13 @@
+title = "Token-bucket rate limiter"
+mode = "auto"
+prompt = """
+Add a token-bucket limiter `TokenBucket(rate, capacity, clock=time.monotonic)` in
+`throttle/bucket.py`, exported from `throttle` next to `FixedWindow`. It starts full
+(`capacity` tokens) and refills continuously at `rate` tokens per second, never above
+`capacity`. `try_acquire(n=1) -> bool` takes `n` tokens if they are available and returns
+True; otherwise it takes nothing and returns False. `time_until(n=1) -> float` returns the
+seconds until `n` tokens will be available (`0.0` if they are available now). `rate` and
+`capacity` must be > 0, and `n` must be an integer in 1..capacity, otherwise `ValueError`
+(from `try_acquire` and `time_until` alike). Use the same clock convention as
+`FixedWindow`.
+"""

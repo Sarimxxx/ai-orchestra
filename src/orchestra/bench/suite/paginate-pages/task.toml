@@ -1,0 +1,10 @@
+title = "Pagination returns the wrong pages"
+mode = "fix"
+prompt = """
+Pagination in the `pager` package is broken. Pages are numbered from 1.
+`page_count(total, size)` must be the number of non-empty pages (0 when total is 0) and
+raise `ValueError` when size <= 0. `paginate(items, page, size)` returns the items of that
+page as a list, and `[]` for any page outside 1..page_count. `render_page(items, page,
+size)` in `pager/render.py` returns the page's rows (one `str(item)` per line) followed by a
+footer line `page P of N`; when there are no items at all it returns exactly `no items`.
+"""

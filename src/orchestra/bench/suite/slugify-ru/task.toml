@@ -1,0 +1,13 @@
+title = "slugify drops Russian text"
+mode = "fix"
+prompt = """
+`textutil.slug.slugify(text, max_length=50)` drops Russian letters. Required behaviour:
+1. Lower-case the text, then transliterate every character found in
+   `textutil.translit.TABLE`. The table is incomplete: add `ё` -> `e`, `й` -> `i`,
+   `щ` -> `shch`, and make `ъ` and `ь` disappear (empty string).
+2. Turn every run of characters other than `a-z` and `0-9` into a single `-`, with no
+   leading or trailing `-`.
+3. If the result is longer than `max_length`, cut it at the last `-` that keeps it within
+   `max_length` (dropping that `-`); if there is no such `-`, cut at `max_length`. The
+   result never ends with `-`.
+"""

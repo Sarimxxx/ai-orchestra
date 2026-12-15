@@ -1,0 +1,389 @@
+"""Benchmark harness: statistics, task selection, judging and whole pairs with fake CLIs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from orchestra.bench import aider
+from orchestra.bench.arms import DEFAULT_ARMS, parse_arm, parse_arms
+from orchestra.bench.metrics import percentile, summarize, wilson
+from orchestra.bench.runner import BenchRunner, PairResult, judge, quota_delta
+from orchestra.bench.session import load_results, run_session, schedule, self_check
+from orchestra.bench.tasks import BenchTask, load_own, select, write_tree
+from orchestra.cli import main
+from orchestra.core.config import ProviderSettings, Settings
+from orchestra.core.errors import OrchestraError
+from orchestra.core.state import StateStore
+from orchestra.providers import Antigravity, Codex, Provider
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
+CHECK = [sys.executable, "-c", "import app, sys; sys.exit(0 if app.f() == 2 else 1)"]
+TOY = BenchTask(
+    id="own/toy",
+    source="own",
+    title="toy",
+    mode="auto",
+    prompt="make f return 2",
+    files={
+        "app.py": b"def f():\n    return 1\n",
+        "pyproject.toml": b"[project]\nname='t'\n",
+        ".gitignore": b"prompts.log\n",  # the fake CLIs' own log
+    },
+    hidden={"test_toy_hidden.py": b"import app\n\n\ndef test_f():\n    assert app.f() == 2\n"},
+    solution={"app.py": b"def f():\n    return 2\n"},
+)
+
+
+def result(arm: str, task: str, *, solved: bool, status: str | None = None, **kw: object):
+    return PairResult(
+        scenario="full",
+        arm=arm,
+        task=task,
+        status=status or ("solved" if solved else "failed"),  # type: ignore[arg-type]
+        solved=solved,
+        duration_s=kw.pop("duration_s", 10.0),  # type: ignore[arg-type]
+        patch_lines=kw.pop("patch_lines", 5),  # type: ignore[arg-type]
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+# ------------------------------------------------------------------------ statistics
+def test_wilson_known_values() -> None:
+    low, high = wilson(7, 10)
+    assert low == pytest.approx(0.3968, abs=1e-3)
+    assert high == pytest.approx(0.8922, abs=1e-3)
+    assert wilson(0, 10)[0] == pytest.approx(0.0)
+    assert wilson(10, 10)[1] == pytest.approx(1.0)
+    assert wilson(0, 0) == (0.0, 1.0)
+
+
+def test_percentile() -> None:
+    assert percentile([], 0.5) is None
+    assert percentile([5.0], 0.9) == 5.0
+    assert percentile([1, 2, 3, 4], 0.5) == 2.5
+    assert percentile([10, 20, 30, 40, 50], 0.9) == pytest.approx(46.0)
+
+
+def test_summary_excludes_errors_and_divides_quota_by_solved() -> None:
+    rows = [
+        result("orchestra", "a", solved=True, quota={"codex/codex": 0.02}, duration_s=10.0),
+        result("orchestra", "b", solved=False, quota={"codex/codex": 0.02}, duration_s=30.0),
+        result("orchestra", "c", solved=False, status="error", error="quota"),
+        result("solo:codex", "a", solved=False, patch_lines=0),
+    ]
+    [orch, solo] = summarize(rows)
+    assert (orch.arm, orch.tasks, orch.solved, orch.errors) == ("orchestra", 2, 1, 1)
+    assert orch.rate == 0.5
+    assert orch.median_s == 20.0
+    assert orch.quota_per_solved == {"codex/codex": pytest.approx(0.04)}
+    assert solo.quota_per_solved == {}
+    assert solo.mean_patch_lines == 0
+
+
+def test_quota_delta_ignores_rollover_and_missing_pools() -> None:
+    before = {"codex/codex": 0.10, "antigravity/gemini": 0.50, "claude-code/claude": 0.2}
+    after = {"codex/codex": 0.13, "antigravity/gemini": 0.05}
+    assert quota_delta(before, after) == {"codex/codex": pytest.approx(0.03)}
+    assert quota_delta({"p/x": 0.5}, {"p/x": 0.497}) == {"p/x": 0.0}
+
+
+# ------------------------------------------------------------------- tasks and arms
+def test_own_suite_is_well_formed() -> None:
+    tasks = load_own()
+    assert len(tasks) == 10
+    assert {t.mode for t in tasks} == {"fix", "auto"}
+    for task in tasks:
+        assert task.solution is not None
+        assert "pyproject.toml" in task.files
+        assert not set(task.hidden) & set(task.files), task.id
+        assert all(name.startswith("test_bench_") for name in task.hidden), task.id
+
+
+def test_bad_task_folders(tmp_path: Path) -> None:
+    folder = tmp_path / "bad"
+    (folder / "repo").mkdir(parents=True)
+    (folder / "task.toml").write_text('title = "x"\nprompt = "y"\nmode = "nope"\n', "utf-8")
+    with pytest.raises(OrchestraError, match="mode"):
+        load_own(tmp_path)
+    (folder / "task.toml").write_text('title = "x"\nprompt = "y"\n', "utf-8")
+    with pytest.raises(OrchestraError, match="hidden"):
+        load_own(tmp_path)
+    shutil.rmtree(folder)
+    (tmp_path / "Bad_Name").mkdir()
+    (tmp_path / "Bad_Name" / "task.toml").write_text("", "utf-8")
+    with pytest.raises(OrchestraError, match="folder name"):
+        load_own(tmp_path)
+
+
+def test_task_files_cannot_escape(tmp_path: Path) -> None:
+    with pytest.raises(OrchestraError, match="escapes"):
+        write_tree({"../evil.py": b"x"}, tmp_path / "root")
+
+
+def _fake_tasks(source: str, count: int) -> list[BenchTask]:
+    return [
+        BenchTask(f"{source}/t{i:02d}", source, "t", "auto", "p", {}, {"t": b""})  # type: ignore[arg-type]
+        for i in range(count)
+    ]
+
+
+def test_smoke_spreads_over_sources_and_tasks() -> None:
+    tasks = _fake_tasks("own", 10) + _fake_tasks("aider", 34)
+    smoke = select(tasks, smoke=True)
+    assert len(smoke) == 10
+    assert [t.source for t in smoke[:4]] == ["own", "aider", "own", "aider"]
+    aider_ids = [t.id for t in smoke if t.source == "aider"]
+    assert aider_ids[0] == "aider/t00"
+    assert aider_ids[-1] == "aider/t27"  # evenly spaced, not the alphabetical head
+    assert select(tasks, smoke=False) == tasks
+    assert select(_fake_tasks("own", 3), smoke=True) == _fake_tasks("own", 3)
+
+
+def test_select_by_id() -> None:
+    tasks = _fake_tasks("own", 3)
+    assert [t.id for t in select(tasks, ids=["t01", "own/t02"])] == ["own/t01", "own/t02"]
+    with pytest.raises(OrchestraError, match="unknown task"):
+        select(tasks, ids=["nope"])
+
+
+def test_arms() -> None:
+    assert parse_arm("orchestra").name == "orchestra"
+    assert parse_arm("solo:codex").name == "solo:codex:gpt-6.2-sol@medium"
+    assert parse_arm("solo:claude:sonnet@low").name == "solo:claude-code:sonnet@low"
+    assert len(parse_arms(DEFAULT_ARMS)) == 4
+    for bad in ("solo", "team:codex", "solo:manual"):
+        with pytest.raises(OrchestraError):
+            parse_arm(bad)
+    with pytest.raises(OrchestraError, match="duplicate"):
+        parse_arms(["solo:codex", "solo:openai"])
+
+
+def test_schedule_rotates_the_first_arm() -> None:
+    arms = parse_arms(["orchestra", "solo:codex"])
+    pairs = schedule(_fake_tasks("own", 3), arms)
+    assert [arm.name for _task, arm in pairs][::2] == [
+        "orchestra",
+        "solo:codex:gpt-6.2-sol@medium",
+        "orchestra",
+    ]
+
+
+# -------------------------------------------------------------------------- judging
+def test_own_tasks_fail_as_given_and_pass_with_their_solution(tmp_path: Path) -> None:
+    """Every shipped task is neither trivial nor impossible, on every CI platform."""
+    checks = asyncio.run(self_check(load_own(), tmp_path))
+    failures = [(c.task, c.starts_failing, c.solution_passes) for c in checks if not c.ok]
+    assert failures == []
+
+
+def test_judge_ignores_the_agents_pytest_config(tmp_path: Path) -> None:
+    write_tree(
+        {
+            **TOY.files,
+            "conftest.py": b"import pytest\n\n\ndef pytest_runtest_call(item):\n    pass\n",
+            "pytest.ini": b"[pytest]\naddopts = --co\n",
+        },
+        tmp_path,
+    )
+    passed, log = asyncio.run(judge(TOY, tmp_path))
+    assert not passed, log
+    write_tree(TOY.solution or {}, tmp_path)
+    assert asyncio.run(judge(TOY, tmp_path))[0]
+
+
+def test_judge_cannot_be_replaced_by_planted_modules(tmp_path: Path) -> None:
+    """An agent that writes pytest.py / _pytest/ next to its code cannot fake a pass."""
+    write_tree(
+        {
+            **TOY.files,
+            "pytest.py": b"import sys\nsys.exit(0)\n",
+            "_pytest/__init__.py": b"import sys\nsys.exit(0)\n",
+        },
+        tmp_path,
+    )
+    passed, log = asyncio.run(judge(TOY, tmp_path))
+    assert not passed, log
+    assert "assert 1 == 2" in log
+
+
+def test_judge_writes_nothing_into_the_work(tmp_path: Path) -> None:
+    write_tree(TOY.files, tmp_path)
+    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
+    asyncio.run(judge(TOY, tmp_path))
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == before
+
+
+def test_aider_loader(tmp_path: Path) -> None:
+    exercise = tmp_path / "two-fer"
+    (exercise / ".docs").mkdir(parents=True)
+    (exercise / ".meta").mkdir()
+    (exercise / ".docs" / "instructions.md").write_text("Say two-fer.", "utf-8")
+    (exercise / "two_fer.py").write_text("def two_fer(name):\n    pass\n", "utf-8")
+    (exercise / "two_fer_test.py").write_text("def test_x():\n    pass\n", "utf-8")
+    (exercise / "test_utils.py").write_text("HELPER = 1\n", "utf-8")
+    (exercise / ".meta" / "example.py").write_text("def two_fer(name):\n    return 1\n", "utf-8")
+    (tmp_path / "broken").mkdir()
+    [task] = aider.load_aider(tmp_path)
+    assert task.id == "aider/two-fer"
+    assert "Say two-fer." in task.prompt
+    assert set(task.files) == {"two_fer.py", "pyproject.toml"}
+    assert set(task.hidden) == {"two_fer_test.py", "test_utils.py"}
+    assert task.solution is not None
+    with pytest.raises(OrchestraError, match="no exercises"):
+        aider.load_aider(tmp_path / "broken")
+
+
+# ------------------------------------------------------------------ whole pairs (fakes)
+def fake(kind: type[Provider], scenario: str) -> Provider:
+    binary = {Codex: "codex", Antigravity: "agy"}[kind]
+    settings = ProviderSettings(
+        executable=(sys.executable, str(FAKE), binary, scenario), timeout_s=60, idle_timeout_s=30
+    )
+    return kind(settings)
+
+
+def bench_settings(tmp_path: Path) -> Settings:
+    return Settings.model_validate(
+        {
+            "state_dir": str(tmp_path / "state"),
+            "roles": {"worker": "codex", "critic": "agy", "planner": "agy"},
+            "verify": {"commands": [CHECK]},
+        }
+    )
+
+
+def run_pairs(tmp_path: Path, arms: list[str], *, codex: str = "solve") -> list[PairResult]:
+    providers = {"codex": fake(Codex, codex), "antigravity": fake(Antigravity, "ok")}
+    out = tmp_path / "results.jsonl"
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        runner = BenchRunner(bench_settings(tmp_path), providers, store, scenario="full")
+        outcome = asyncio.run(run_session(runner, [TOY], parse_arms(arms), out))
+    assert load_results(out) == outcome.results
+    return outcome.results
+
+
+def test_orchestra_and_solo_arms_are_judged_by_hidden_tests(tmp_path: Path) -> None:
+    results = run_pairs(tmp_path, ["orchestra", "solo:codex", "solo:antigravity"])
+    by_arm = {r.arm: r for r in results}
+    assert by_arm["orchestra"].status == "solved"
+    assert by_arm["orchestra"].patch_lines > 0
+    assert by_arm["solo:codex:gpt-6.2-sol@medium"].status == "solved"
+    assert all(r.duration_s >= 0 for r in results)
+    # Pairs work below the state dir (normal ACLs, see runner.run_pair) and clean up.
+    work = tmp_path / "state" / "bench" / "work"
+    assert work.is_dir()
+    assert list(work.iterdir()) == []
+
+
+def test_quota_errors_pause_and_resume_skips_finished_pairs(tmp_path: Path) -> None:
+    [paused] = run_pairs(tmp_path, ["solo:codex", "orchestra"], codex="quota")
+    assert paused.status == "error"
+    assert "quota" in (paused.error or "")
+    results = run_pairs(tmp_path, ["solo:codex", "orchestra"])
+    assert [(r.arm.split(":")[0], r.status) for r in results] == [
+        ("solo", "error"),
+        ("solo", "solved"),
+        ("orchestra", "solved"),
+    ]
+    again = run_pairs(tmp_path, ["solo:codex", "orchestra"])
+    assert len(again) == 3  # nothing ran twice
+
+
+def test_a_lazy_solo_agent_gets_the_same_single_nudge(tmp_path: Path) -> None:
+    [row] = run_pairs(tmp_path, ["solo:codex"], codex="lazy-once")
+    assert row.status == "solved"
+    [lazy] = run_pairs(tmp_path / "again", ["solo:codex"], codex="lazy")
+    assert lazy.status == "failed"
+    assert lazy.patch_lines == 0
+
+
+def test_solo_prompt_matches_the_orchestrators_worker() -> None:
+    from orchestra.bench.runner import solo_prompt
+    from orchestra.modes.run import WORKER_RULES
+
+    prompt = solo_prompt(TOY)
+    assert WORKER_RULES in prompt
+    assert "make f return 2" in prompt
+    assert "BEGIN-DATA" in prompt  # the data rule comes first, as for every agent
+
+
+def test_solo_arm_parks_on_a_blocked_pool(tmp_path: Path) -> None:
+    """Solo arms bypass the router, so they check the pool themselves (Claude's reserve)."""
+    from datetime import UTC, datetime, timedelta
+
+    from orchestra.core.config import ClaudeCodeSettings
+    from orchestra.core.models import QuotaSnapshot, QuotaWindow
+    from orchestra.providers import ClaudeCode
+
+    claude = ClaudeCode(
+        ClaudeCodeSettings(executable=(sys.executable, str(FAKE), "claude", "solve"), timeout_s=60)
+    )
+    soon = datetime.now(UTC) + timedelta(hours=2)
+    out = tmp_path / "r.jsonl"
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        store.record_quota(
+            QuotaSnapshot(
+                provider="claude-code",
+                pool="claude",
+                windows=(QuotaWindow(kind="5h", used_fraction=0.81, resets_at=soon),),
+                source="test",
+            )
+        )
+        runner = BenchRunner(
+            bench_settings(tmp_path), {"claude-code": claude}, store, scenario="full"
+        )
+        arms = parse_arms(["solo:claude:sonnet@low"])
+        outcome = asyncio.run(run_session(runner, [TOY], arms, out))
+    assert outcome.paused is not None
+    assert "pool blocked" in (outcome.paused.error or "")
+    assert outcome.paused.patch_lines == 0
+
+
+def test_a_disabled_provider_is_an_error_not_a_failure(tmp_path: Path) -> None:
+    [row] = run_pairs(tmp_path, ["solo:claude:sonnet@low"])
+    assert row.status == "error"
+    assert "not enabled" in (row.error or "")
+
+
+# ------------------------------------------------------------------------------- CLI
+def test_cli_dry_run_and_report(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    assert main(["bench", "--suite", "own", "--dry-run", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["pairs"] == 40
+    assert plan["scenario"] == "full"
+    assert (
+        main(["bench", "--suite", "own", "--exhausted", "claude-code", "--dry-run", "--json"]) == 0
+    )
+    deficit = json.loads(capsys.readouterr().out)
+    assert deficit["scenario"] == "deficit-claude-code"
+    assert all("claude" not in arm for arm in deficit["arms"])
+    out = tmp_path / "r.jsonl"
+    out.write_text(result("orchestra", "own/x", solved=True).model_dump_json() + "\n", "utf-8")
+    assert main(["bench", "--report", "--results", str(out)]) == 0
+    assert "orchestra" in capsys.readouterr().out
+
+
+def test_cli_self_check_one_task(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bench", "--suite", "own", "--tasks", "deep-merge", "--self-check"]) == 0
+    assert "[OK  ] own/deep-merge" in capsys.readouterr().out
+
+
+def test_cli_without_aider_download_in_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bench", "--suite", "aider", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert "not downloaded" in captured.err
+    assert "0 tasks" in captured.out
+
+
+def test_nested_bench_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCHESTRA_DEPTH", "1")
+    assert main(["bench", "--suite", "own"]) == 2
+    assert main(["bench", "--suite", "own", "--dry-run"]) == 0

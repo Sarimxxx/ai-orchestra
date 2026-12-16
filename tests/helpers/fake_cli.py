@@ -174,6 +174,10 @@ def claude(scenario: str, args: list[str]) -> int:
             }
         )
         return 1
+    # A tool step, as live runs report it (for the progress display).
+    emit({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": str(Path.cwd() / "app.py")}}
+    ]}})  # fmt: skip
     schema = schema_arg(args, "--json-schema")
     structured = fake_structured(schema, "claude", scenario, prompt) if schema else None
     emit(

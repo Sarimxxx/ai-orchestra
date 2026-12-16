@@ -178,3 +178,45 @@ class TestValidateArgv:
 
 def test_pid_alive_reports_current_process() -> None:
     assert pid_alive(os.getpid())
+
+
+def test_stdout_lines_reach_the_callback_while_running(
+    child_argv: Argv, child_env: dict[str, str]
+) -> None:
+    lines: list[bytes] = []
+    spec = ProcessSpec(
+        argv=child_argv("echo", "0"),
+        env=child_env,
+        stdin="один\r\ntwo\n\nlast without newline".encode(),
+        on_stdout_line=lines.append,
+    )
+    result = run_process_sync(spec)
+    assert result.ok
+    assert lines == ["один".encode(), b"two", b"", b"last without newline"]
+
+
+def test_failing_callback_never_breaks_the_run(child_argv: Argv, child_env: dict[str, str]) -> None:
+    calls: list[bytes] = []
+
+    def explode(line: bytes) -> None:
+        calls.append(line)
+        raise RuntimeError("display bug")
+
+    spec = ProcessSpec(
+        argv=child_argv("echo", "0"), env=child_env, stdin=b"a\nb\nc\n", on_stdout_line=explode
+    )
+    result = run_process_sync(spec)
+    assert result.ok
+    assert result.stdout == b"a\nb\nc\n"
+    assert calls == [b"a"]  # switched off after the first failure
+
+
+def test_line_splitter_skips_lines_over_the_limit() -> None:
+    from orchestra.core.process import _LineSplitter
+
+    lines: list[bytes] = []
+    splitter = _LineSplitter(lines.append, limit=5)
+    for chunk in (b"ok\nthis-is-too", b"-long\nfine\r\n", b"also-too-long-tail"):
+        splitter.feed(chunk)
+    splitter.finish()
+    assert lines == [b"ok", b"fine"]

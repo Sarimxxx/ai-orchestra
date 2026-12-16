@@ -6,7 +6,7 @@ import json
 import re
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +14,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from orchestra.core import progress
 from orchestra.core.config import PlanKind, ProviderSettings
 from orchestra.core.env import build_child_env
 from orchestra.core.errors import OrchestraError
@@ -229,6 +230,7 @@ class Provider(ABC):
         timeout_s: float = 60.0,
         idle_timeout_s: float | None = None,
         env: dict[str, str] | None = None,
+        on_stdout_line: Callable[[bytes], None] | None = None,
     ) -> ProcessResult:
         spec = ProcessSpec(
             argv=self.executable().argv(*args),
@@ -237,6 +239,7 @@ class Provider(ABC):
             cwd=cwd,
             timeout_s=timeout_s,
             idle_timeout_s=idle_timeout_s,
+            on_stdout_line=on_stdout_line,
         )
         return await run_process(spec)
 
@@ -262,6 +265,30 @@ class Provider(ABC):
         """Accounts whose billing the user must keep off; ``doctor`` shows each one."""
         return []
 
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """A short step (``Read app.py``) for one JSONL event of a run, else ``None``."""
+        return None
+
+    def _progress_listener(
+        self, request: TaskRequest
+    ) -> tuple[progress.ProgressFn | None, Callable[[bytes], None] | None]:
+        report = progress.current()
+        if report is None:
+            return None, None
+
+        def on_line(line: bytes) -> None:
+            stripped = line.strip()
+            if not stripped.startswith(b"{"):
+                return
+            try:
+                event = json.loads(stripped)
+            except ValueError:
+                return
+            if isinstance(event, dict) and (text := self.progress_text(event, request.cwd)):
+                report(self.name, text)
+
+        return report, on_line
+
     async def health(self) -> list[tuple[str, HealthStatus, str]]:
         """Extra ``doctor`` rows (name, status, detail) beyond the common checks."""
         return []
@@ -285,6 +312,10 @@ class Provider(ABC):
                 error=exc.kind,
                 error_message=str(exc),
             )
+        report, on_line = self._progress_listener(request)
+        if report is not None:
+            model = request.model or self.default_model
+            report(self.name, f"started{f' ({model})' if model else ''}")
         with tempfile.TemporaryDirectory(prefix="orchestra-run-") as scratch:
             args, stdin = self.build_run(request, Path(scratch))
             result = await self.call(
@@ -294,15 +325,19 @@ class Provider(ABC):
                 timeout_s=request.timeout_s or self.settings.timeout_s,
                 idle_timeout_s=request.idle_timeout_s or self.settings.idle_timeout_s,
                 env=self.run_env(request),
+                on_stdout_line=on_line,
             )
         parsed = self.parse_run(result, request)
         if parsed.ok and request.json_schema is not None and parsed.structured is None:
-            return replace(
+            parsed = replace(
                 parsed,
                 ok=False,
                 error="invalid-output",
                 error_message=f"{self.label} returned no structured answer for the schema",
             )
+        if report is not None:
+            outcome = "done" if parsed.ok else f"failed ({parsed.error or 'error'})"
+            report(self.name, f"{outcome} in {result.duration_s:.0f}s")
         return parsed
 
     def timeout_result(self, result: ProcessResult, request: TaskRequest) -> TaskResult:

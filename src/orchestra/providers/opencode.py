@@ -37,11 +37,13 @@ Part 2 (step B.4), verified 2026-12-16:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot
 from orchestra.core.process import ProcessResult
+from orchestra.core.progress import describe_tool
 from orchestra.providers import ollama
 from orchestra.providers.base import (
     AuthStatus,
@@ -205,6 +207,13 @@ class OpenCode(Provider):
         if request.effort:
             args += ["--variant", request.effort]
         return args, request.prompt.encode("utf-8")
+
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """``tool_use`` parts (``read``, ``glob``, ``bash``…) with their input."""
+        if event.get("type") != "tool_use":
+            return None
+        part = as_dict(event.get("part"))
+        return describe_tool(part.get("tool"), as_dict(part.get("state")).get("input"), cwd)
 
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         if result.killed:

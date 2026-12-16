@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
 from orchestra.core.process import ProcessResult
+from orchestra.core.progress import describe_tool
 from orchestra.providers.base import (
     AuthStatus,
     ModelInfo,
@@ -160,6 +162,22 @@ class Antigravity(Provider):
             args += ["--mode", "accept-edits", "--sandbox", "--settings", WRITE_SETTINGS]
         message = {"event": "user", "message": {"content": request.prompt}}
         return args, (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """``step_update`` of ``step_type: tool``: shown when it starts and if it fails."""
+        if event.get("event") != "step_update":
+            return None
+        step = as_dict(event.get("step_update"))
+        if step.get("step_type") != "tool":
+            return None
+        info = as_dict(step.get("tool_info"))
+        text = describe_tool(info.get("name") or step.get("tool_name"), info.get("parameters"), cwd)
+        state = step.get("state")
+        if state == "ACTIVE":
+            return text
+        if state == "ERROR" and text:
+            return f"{text} (failed)"
+        return None
 
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         if result.killed:

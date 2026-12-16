@@ -507,7 +507,8 @@ def test_cli_route_models_config_profiles(
 def test_cli_ask_auto_and_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["ask", "--cwd", str(tmp_path), "--tier", "quick", "hello"]) == 0
     captured = capsys.readouterr()
-    assert captured.err.startswith("routed: ")
+    assert captured.err.splitlines()[-1].startswith("routed: ")  # after the live steps
+    assert captured.err.startswith("checking quotas")  # no silent wait while routing
     assert json.loads(captured.out)["prompt"] == "hello"
     assert main(["ask", "--model", "x", "hi"]) == 2
     assert "explicit --provider" in capsys.readouterr().err

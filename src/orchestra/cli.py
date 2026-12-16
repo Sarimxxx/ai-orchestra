@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import json
 import shlex
@@ -21,7 +22,7 @@ from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summar
 from orchestra.bench.runner import BenchRunner
 from orchestra.bench.session import load_results, run_session, self_check
 from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select
-from orchestra.core import config, paths
+from orchestra.core import config, paths, progress
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
@@ -254,6 +255,12 @@ def _cmd_paths(args: argparse.Namespace) -> int:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     providers = service.build_providers(_loaded(args).settings, only=args.provider)
+    if not args.json:
+        # The checks print only at the end; --deep runs a small task on every CLI and can
+        # take minutes, so say that something is happening (stderr keeps stdout clean).
+        names = ", ".join(providers) or "no providers"
+        extra = " and a short read-only task on each (1-3 minutes)" if args.deep else ""
+        print(f"checking {names}: binaries, versions, logins{extra}...", file=sys.stderr)
     checks = asyncio.run(service.doctor(providers, deep=args.deep))
     if args.json:
         _print_json([asdict(check) for check in checks])
@@ -313,6 +320,17 @@ def _read_prompt(words: Sequence[str]) -> str:
     return sys.stdin.read()
 
 
+def _live_progress(args: argparse.Namespace) -> contextlib.AbstractContextManager[None]:
+    """Agent steps on stderr while the CLIs work; ``--json`` runs stay quiet."""
+    return progress.reporting(None if args.json else progress.StderrReporter())
+
+
+def _say_routing(args: argparse.Namespace) -> None:
+    """Quota checks before routing take seconds; say so instead of sitting silent."""
+    if not args.json:
+        print("checking quotas and picking agents...", file=sys.stderr)
+
+
 def _cmd_ask(args: argparse.Namespace) -> int:
     prompt = _read_prompt(args.prompt).strip()
     if not prompt:
@@ -325,7 +343,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         if args.model or args.effort:
             raise OrchestraError("--model/--effort need an explicit --provider")
         providers = service.build_providers(settings)
-        with service.open_store(settings) as store:
+        _say_routing(args)
+        with service.open_store(settings) as store, _live_progress(args):
             run = asyncio.run(
                 autoroute.run_routed(
                     settings,
@@ -362,7 +381,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             access=access,
             timeout_s=args.timeout,
         )
-        with service.open_store(settings) as store:
+        with service.open_store(settings) as store, _live_progress(args):
             result = asyncio.run(service.ask(provider, request, store))
     if args.json:
         payload = asdict(result)
@@ -407,7 +426,8 @@ def _cmd_council(args: argparse.Namespace) -> int:
             providers, store, question, cwd, members=members, synthesizer=synthesizer
         )
 
-    with service.open_store(settings) as store:
+    _say_routing(args)
+    with service.open_store(settings) as store, _live_progress(args):
         result = asyncio.run(go(store))
     if args.json:
         _print_json(
@@ -746,7 +766,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if not args.json:
             print(line, file=sys.stderr)
 
-    with service.open_store(settings) as store:
+    with service.open_store(settings) as store, _live_progress(args):
         engine = RunEngine(
             settings,
             providers,

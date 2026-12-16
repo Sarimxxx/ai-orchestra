@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format follows
   agent CLI is ready. `install.ps1` runs it when the installed version has it.
 - README (EN/RU): "Quick start" replaces "Install", with the PATH fix and `python -m
   orchestra` as a fallback; says plainly that ai-orchestra is a command-line tool.
+- Live progress in `ask`, `council` and `run`: each agent's steps (`Read app.py`,
+  `run pytest -q`, `edit src/x.py`) are printed to stderr as the CLI reports them, with
+  start and finish lines; `--json` stays quiet. Text from the CLIs is stripped of
+  terminal escapes and control characters before it is shown.
+- `orchestra doctor` says what it is checking before it starts (on stderr, not with
+  `--json`): `--deep` runs a short task on every CLI and used to sit silent for minutes.
 
 ### Changed — phase 10: flexible foundation
 - Providers live in a registry (`providers/registry.py`): a new agent CLI is one

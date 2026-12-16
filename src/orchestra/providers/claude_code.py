@@ -15,11 +15,13 @@ Verified on claude 2.1.346 (2026-12-13):
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
 from orchestra.core.process import ProcessResult
+from orchestra.core.progress import describe_tool
 from orchestra.providers.base import (
     AuthStatus,
     ModelInfo,
@@ -126,6 +128,22 @@ class ClaudeCode(Provider):
         else:
             args += ["--permission-mode", "acceptEdits", "--tools", _WRITE_TOOLS]
         return args, request.prompt.encode("utf-8")
+
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """``assistant`` messages carry ``tool_use`` items (``Read``, ``Bash``, ``Grep``…)."""
+        if event.get("type") != "assistant":
+            return None
+        content = as_dict(event.get("message")).get("content")
+        if not isinstance(content, list):
+            return None
+        steps = [
+            describe_tool(item.get("name"), item.get("input"), cwd)
+            for item in content
+            if isinstance(item, dict)
+            and item.get("type") == "tool_use"
+            and item.get("name") != "StructuredOutput"  # how --json-schema answers, not a step
+        ]
+        return "; ".join(step for step in steps if step) or None
 
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         if result.killed:

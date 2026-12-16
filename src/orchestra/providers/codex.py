@@ -19,6 +19,7 @@ Verified on codex-cli 0.177.4 (2026-12-13):
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -26,6 +27,7 @@ from orchestra import __version__
 from orchestra.core.config import PlanKind
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
 from orchestra.core.process import ProcessResult, ProcessSession, ProcessSpec
+from orchestra.core.progress import describe_tool, short_path
 from orchestra.providers.base import (
     AuthStatus,
     ModelInfo,
@@ -136,6 +138,31 @@ class Codex(Provider):
             args += ["--output-schema", str(schema_file)]
         args.append("-")
         return args, request.prompt.encode("utf-8")
+
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """Commands, MCP calls and searches when they start; file edits when applied."""
+        item = as_dict(event.get("item"))
+        item_type = item.get("type")
+        if event.get("type") == "item.completed" and item_type == "file_change":
+            changes = item.get("changes")
+            paths = [
+                short_path(as_str(change.get("path")), cwd)
+                for change in (changes if isinstance(changes, list) else [])
+                if isinstance(change, dict) and as_str(change.get("path"))
+            ]
+            return f"edit {', '.join(paths)}" if paths else None
+        if event.get("type") != "item.started":
+            return None
+        if item_type == "command_execution":
+            # codex doubles the backslashes in the command it reports: ``.\\x`` for ``.\x``
+            command = as_str(item.get("command")).replace("\\\\", "\\")
+            return describe_tool("run", {"command": command}, cwd)
+        if item_type == "mcp_tool_call":
+            parts = (as_str(item.get("server")), as_str(item.get("tool")))
+            return describe_tool(".".join(p for p in parts if p), item.get("arguments"), cwd)
+        if item_type == "web_search":
+            return describe_tool("search", {"query": item.get("query")}, cwd)
+        return None
 
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         if result.killed:

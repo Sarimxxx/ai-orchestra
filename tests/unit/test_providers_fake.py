@@ -452,19 +452,29 @@ def test_cli_doctor_status_ask(
     fake_config: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["doctor", "--deep"]) == 0
-    out = capsys.readouterr().out
-    assert "read-only" in out and "FAIL" not in out
+    captured = capsys.readouterr()
+    assert "read-only" in captured.out and "FAIL" not in captured.out
+    assert "short read-only task on each" in captured.err  # says it may take a while
 
     assert main(["doctor", "--json", "--provider", "codex"]) == 0
-    checks = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    assert captured.err == ""  # --json stays machine-readable, no progress line
+    checks = json.loads(captured.out)
     assert {c["provider"] for c in checks} == {"*", "codex"}
 
     assert main(["ask", "--provider", "codex", "--cwd", str(tmp_path), "--json", "hello"]) == 0
-    result = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
     assert result["ok"] and json.loads(result["text"])["prompt"] == "hello"
+    assert captured.err == ""  # no live progress with --json
 
     assert main(["ask", "--provider", "claude-code", "--cwd", str(tmp_path), "hi"]) == 0
-    assert json.loads(capsys.readouterr().out)["prompt"] == "hi"
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["prompt"] == "hi"
+    progress_lines = captured.err.splitlines()  # live steps go to stderr, never stdout
+    assert any("claude-code" in line and "started" in line for line in progress_lines)
+    assert any(line.endswith("Read app.py") for line in progress_lines)
+    assert any("done in" in line for line in progress_lines)
 
     assert main(["status"]) == 0
     status = capsys.readouterr().out

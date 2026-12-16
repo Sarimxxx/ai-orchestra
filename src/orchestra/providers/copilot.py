@@ -29,11 +29,13 @@ Verified on copilot 1.0.127 with Copilot Free (2026-12-16):
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra.core.models import QuotaSnapshot
 from orchestra.core.process import ProcessResult
+from orchestra.core.progress import describe_tool
 from orchestra.providers.base import (
     AuthStatus,
     ErrorKind,
@@ -136,6 +138,13 @@ class Copilot(Provider):
         for kind in READ_ONLY_DENY:
             args += ["--deny-tool", kind]
         return args, request.prompt.encode("utf-8")
+
+    def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
+        """``tool.execution_start`` names the tool and its arguments."""
+        if event.get("type") != "tool.execution_start":
+            return None
+        data = as_dict(event.get("data"))
+        return describe_tool(data.get("toolName"), data.get("arguments"), cwd)
 
     def parse_run(self, result: ProcessResult, request: TaskRequest) -> TaskResult:
         if result.killed:

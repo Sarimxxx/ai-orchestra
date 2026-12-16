@@ -177,10 +177,15 @@ def strip_proxy_credentials(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+#: RFC 3986 scheme: anything else before "://" is part of the userinfo, not a scheme.
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+
 def _without_userinfo(value: str) -> str:
     scheme, separator, rest = value.partition("://")
-    if not separator:
-        scheme, rest = "", value
+    if not separator or not _URL_SCHEME.fullmatch(scheme):
+        # "user:pa://ss@host" has no scheme: "user:pa" is the start of the login.
+        scheme, separator, rest = "", "", value
     if "@" not in rest:
         return value
     return f"{scheme}{separator}{rest.rpartition('@')[2]}"

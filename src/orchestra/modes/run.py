@@ -584,7 +584,8 @@ class RunEngine:
 
         The new worker should differ from the critic too, so the review stays
         independent; failing that, the critic is re-picked from a vendor other than the
-        new worker's. Candidates come from the tier lists only (no paid overflow)."""
+        new worker's. With no such critic there is no handoff: the review gate is never
+        dropped to make room for a new worker. Tier lists only (no paid overflow)."""
         stuck = ctx.roles.get("worker")
         if not ctx.handoff or ctx.handoff_at is not None or stuck is None:
             return False
@@ -608,15 +609,15 @@ class RunEngine:
         if critic is not None and critic.vendor == fresh.vendor:
             again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
             if again.chosen is None:
-                del ctx.roles["critic"]
-                ctx.review = None
-                self.store.set_meta(ctx.run_id, "role.critic", "")
-                report.roles.pop("critic", None)
-                report.notes.append("no critic of another vendor left; the tests decide")
-            else:
-                ctx.roles["critic"] = again.chosen.role
-                self.store.set_meta(ctx.run_id, "role.critic", str(again.chosen.role))
-                report.roles["critic"] = str(again.chosen.role)
+                report.notes.append(
+                    f"no handoff to {fresh}: no critic of another vendor could review it ("
+                    + autoroute.explain_empty(again)
+                    + ")"
+                )
+                return False
+            ctx.roles["critic"] = again.chosen.role
+            self.store.set_meta(ctx.run_id, "role.critic", str(again.chosen.role))
+            report.roles["critic"] = str(again.chosen.role)
         ctx.handoff_at = ctx.fixes
         ctx.handoff_note = self._stuck_summary(ctx, report, stuck)
         ctx.roles["worker"] = fresh

@@ -186,6 +186,30 @@ def test_no_handoff_without_another_vendor(tmp_path: Path, repo: Path) -> None:
     store.close()
 
 
+def test_no_handoff_that_would_drop_the_critic(tmp_path: Path, repo: Path) -> None:
+    # the only other worker is agy, the critic's vendor; no critic other than agy exists
+    base = settings(tmp_path, max_fixes=1)
+    tiers = {
+        "standard": ("codex:gpt-x", "antigravity:gemini-x"),
+        "deep": ("antigravity:gemini-x",),
+    }
+    routing = base.routing.model_copy(
+        update={
+            "tiers": base.routing.tiers.model_copy(update=tiers),
+            "role_tiers": base.routing.role_tiers.model_copy(update={"critic": "deep"}),
+        }
+    )
+    providers = {"codex": make(Codex, "stubborn"), "antigravity": make(Antigravity)}
+    store = StateStore(tmp_path / "s.sqlite3")
+    engine = RunEngine(base.model_copy(update={"routing": routing}), providers, store)
+    report = asyncio.run(engine.run("auto", "make f return 2", repo))
+    assert report.status == "failed"
+    assert report.roles["critic"].startswith("antigravity"), "the critic stays"
+    assert "stuck-worker" not in report.roles
+    assert any("no critic of another vendor" in note for note in report.notes)
+    store.close()
+
+
 def test_no_handoff_flag() -> None:
     from orchestra.cli import _run_overrides
 

@@ -32,7 +32,7 @@ from orchestra.core.errors import ConfigError
 USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
 #: Keys a repository must not control: which programs run and which paid models unlock.
-_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models", "plan", "budget")
+_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models", "allowed_models", "plan", "budget")
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
@@ -56,6 +56,9 @@ class ProviderSettings(_Section):
     #: Model ids (case-insensitive substrings) that are never run — e.g. models billed
     #: outside the subscription (ADR 0002).
     blocked_models: tuple[str, ...] = ()
+    #: Exact model ids a multi-provider CLI (OpenCode) may run beyond its free default set;
+    #: user file only, so a repository cannot point a role at a paid key.
+    allowed_models: tuple[str, ...] = ()
     #: The account's plan when the CLI cannot report it (Antigravity); wins over detection.
     plan: PlanKind | None = None
     #: Share of every quota window the orchestrator may use (a small free pool can be

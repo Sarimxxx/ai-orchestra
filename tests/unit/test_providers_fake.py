@@ -494,9 +494,14 @@ def test_opencode_refuses_writes_and_lists_zen_models(tmp_path: Path) -> None:
     assert write.error == "policy"
     assert not (tmp_path / "canary.txt").exists()
     models = asyncio.run(make(OpenCode).catalog())
-    assert [m.pool for m in models] == ["opencode-zen"] * 3
-    blocked = asyncio.run(make(OpenCode, blocked_models=("big-pickle",)).catalog())
-    assert "opencode/big-pickle" not in [m.id for m in blocked]
+    assert [m.id for m in models] == [
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/iceman-free",
+    ]  # big-pickle is not a "-free" id: hidden until the user allows it
+    allowed = asyncio.run(make(OpenCode, allowed_models=("opencode/big-pickle",)).catalog())
+    assert len(allowed) == 3
+    blocked = asyncio.run(make(OpenCode, blocked_models=("iceman",)).catalog())
+    assert "opencode/iceman-free" not in [m.id for m in blocked]
 
 
 def test_opencode_effort_is_a_variant_and_auth_errors(tmp_path: Path) -> None:
@@ -512,10 +517,29 @@ def test_doctor_catches_a_leaky_opencode() -> None:
 
 
 def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:
-    settings = Settings.model_validate({"roles": {"critic": "opencode:opencode/big-pickle"}})
-    assert settings.roles.critic == "opencode:opencode/big-pickle"
-    request = TaskRequest("x", tmp_path, model="opencode/big-pickle")
-    assert run(make(OpenCode), request).ok
+    spec = "opencode:opencode/iceman-free"
+    assert Settings.model_validate({"roles": {"critic": spec}}).roles.critic == spec
+    assert run(make(OpenCode), TaskRequest("x", tmp_path, model="opencode/iceman-free")).ok
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5", "opencode/big-pickle", "ollama/x"])
+def test_opencode_runs_only_free_zen_models_unless_the_user_allows(
+    model: str, tmp_path: Path
+) -> None:
+    refused = run(make(OpenCode, "leaky"), TaskRequest("x", tmp_path, model=model))
+    assert refused.error == "policy" and "allowed_models" in (refused.error_message or "")
+    assert not (tmp_path / "canary.txt").exists(), "a refused model must not start the CLI"
+    allowed = make(OpenCode, allowed_models=(model,))
+    assert run(allowed, TaskRequest("x", tmp_path, model=model)).ok
+    assert asyncio.run(allowed.auth_status()).plan is None, "a paid key is not a free plan"
+    assert asyncio.run(make(OpenCode).auth_status()).plan == "free"
+
+
+def test_a_project_file_cannot_allow_opencode_models(tmp_path: Path) -> None:
+    from orchestra.core.config import user_only_keys
+
+    layer = {"providers": {"opencode": {"allowed_models": ["anthropic/claude-opus-5"]}}}
+    assert user_only_keys(layer) == ["providers.opencode.allowed_models"]
 
 
 def test_canary_refused_by_policy_is_inconclusive_not_ok() -> None:

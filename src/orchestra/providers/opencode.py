@@ -16,6 +16,9 @@ Verified on opencode 1.19.6 — OpenCode **V1**; the V2 docs (``permissions`` li
 * ``opencode models`` lists OpenCode Zen models (``opencode/*``) with no login at all.
 * Credentials live in ``~/.local/share/opencode/auth.json``, a plain file: never read.
 * Writing is not wired yet, so workspace-write requests are refused.
+* Only ``opencode/*-free`` models run unless the user file lists more in
+  ``[providers.opencode] allowed_models``: a repository's role spec must never reach a
+  paid key kept in OpenCode's store.
 """
 
 from __future__ import annotations
@@ -86,15 +89,20 @@ class OpenCode(Provider):
             "OPENCODE_CONFIG_CONTENT": READ_ONLY_CONFIG,
         }
 
+    def is_allowed(self, model_id: str) -> bool:
+        wanted = model_id.lower()
+        return is_zen_free(wanted) or wanted in (m.lower() for m in self.settings.allowed_models)
+
     async def auth_status(self) -> AuthStatus:
         # OpenCode Zen's free models need no login; keys for other providers (step B.4)
         # stay in OpenCode's own store, which is never read.
+        only_free = all(is_zen_free(m.lower()) for m in self.settings.allowed_models)
         return AuthStatus(
             signed_in=True,
             subscription=True,
             method="none needed (OpenCode Zen free models)",
-            plan="free",
-            plan_name="zen-free",
+            plan="free" if only_free else None,
+            plan_name="zen-free" if only_free else "",
         )
 
     async def catalog(self) -> list[ModelInfo]:
@@ -102,7 +110,9 @@ class OpenCode(Provider):
         if not result.ok:
             raise ProviderError(classify_failure(result.stderr_text), result.stderr_text[:500])
         return [
-            model for model in parse_models(result.stdout_text) if not self.is_blocked(model.id)
+            model
+            for model in parse_models(result.stdout_text)
+            if self.is_allowed(model.id) and not self.is_blocked(model.id)
         ]
 
     async def quota(self) -> list[QuotaSnapshot]:
@@ -110,6 +120,13 @@ class OpenCode(Provider):
 
     def check_policy(self, request: TaskRequest) -> None:
         super().check_policy(request)
+        model = request.model or self.default_model or FREE_MODEL
+        if not self.is_allowed(model):
+            raise ProviderError(
+                "policy",
+                f"OpenCode: model {model!r} is not a free Zen model; list it in "
+                "[providers.opencode] allowed_models of your user config to allow it",
+            )
         if request.access != "read-only":
             raise ProviderError("policy", "OpenCode: write access is not wired yet")
         if request.json_schema is not None:
@@ -169,6 +186,12 @@ class OpenCode(Provider):
             duration_s=result.duration_s,
             usage=tokens,
         )
+
+
+def is_zen_free(model_id: str) -> bool:
+    """An OpenCode Zen model offered at no cost (``opencode/<name>-free``)."""
+    provider, _, name = model_id.partition("/")
+    return provider == "opencode" and name.endswith("-free")
 
 
 def _int(value: object) -> int:

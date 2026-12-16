@@ -19,8 +19,17 @@ orchestra ask --tier quick "Explain this repo in one paragraph"   # routed autom
 orchestra council "Raise or return None?"       # independent answers + synthesis
 orchestra review --base main --author claude    # blind critic from another vendor
 orchestra run --mode fix "average() crashes on [1, 2, 3]"   # failing test → fix → review → branch
+orchestra run --approve-plan "add retries to fetch()"      # you approve the plan before any edit
+orchestra run --race codex,claude "make parse() handle BOM" # vendors race; tests pick the winner
+orchestra run --escalate "fix the flaky timeout"            # cheap tier first, climb only on failure
+orchestra batch tasks.toml --parallel 3                     # many tasks, one worktree each
+orchestra logs 12 --follow           # watch a run; orchestra cancel 12 stops it
+orchestra history                    # past runs: status, agents, cost, branches
 orchestra bench --smoke              # orchestrator vs single agents, hidden tests
 ```
+
+`--estimate` on `ask`, `council` and `run` shows the agents it would call and their likely
+quota cost without calling any. `--lang ru` switches the CLI's own messages to Russian.
 
 ## Quick start (Windows)
 
@@ -89,6 +98,16 @@ flowchart LR
 - **Handoff.** A worker still stuck after its rounds hands the task, once, to an agent of
   another vendor that sees what went wrong and gets its own rounds (`--no-handoff` to keep
   one worker).
+- **Plan gate.** With `--approve-plan` you see the whole plan first and answer yes, edit
+  (the planner revises with your note) or no; nothing is edited before that.
+- **Race and escalation.** `--race` runs several vendors on one task and keeps the branch
+  the tests prefer (a blind judge breaks ties). `--escalate` starts on a cheap model and
+  moves to a stronger one only while the tests fail.
+- **Control.** `orchestra logs RUN_ID --follow` shows a run live, also from another
+  terminal; `orchestra cancel RUN_ID` stops it and its agents and keeps the worktree, so
+  `orchestra run --resume RUN_ID` can continue. Ctrl+C does the same for your own run.
+- **Safe output.** Agents write much of what you read: every line the CLI prints is
+  stripped of escape sequences and invisible characters that could hide or fake text.
 
 ## Benchmark
 

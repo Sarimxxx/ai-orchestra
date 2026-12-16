@@ -1,0 +1,72 @@
+# Architecture
+
+ai-orchestra is a local command-line controller. It never talks to a model API: it starts
+the vendors' own CLIs (`claude`, `codex`, `agy`, `copilot`, `opencode`) as child
+processes, each running its own agent loop on the user's own login (ADR 0001, 0011). The
+controller decides **who** works, **where** and **when it is done**; the agents decide how.
+
+```mermaid
+flowchart TB
+    CLI[cli.py<br/>argparse, terminal I/O, exit codes] --> SVC[service.py / autoroute.py<br/>ask, council, review]
+    CLI --> ENG[modes/run.py RunEngine<br/>verify-first runs]
+    CLI --> CTL[runctl.py<br/>logs, cancel]
+    ENG --> RACE[race.py / escalate.py / batch.py]
+    SVC --> RT[routing/<br/>pools, router, weights, load, costmodel]
+    ENG --> RT
+    RT --> PR[providers/<br/>one class per CLI, registry]
+    ENG --> WS[workspace.py<br/>git worktrees, verification]
+    PR --> PROC[core/process.py<br/>native exe, stdin prompt, Job Objects]
+    WS --> PROC
+    ENG --> ST[(core/state.py<br/>SQLite: runs, meta, steps, events, quota)]
+    CTL --> ST
+```
+
+## Layers
+
+| Layer | Modules | Responsibility |
+|---|---|---|
+| Entry | `cli.py`, `__main__.py` | Parse flags, read stdin, print, exit codes. All output goes through `core/terminal.guarded()`, which strips escape, control, bidi and invisible characters. |
+| Operations | `service.py`, `autoroute.py`, `modes/council.py`, `modes/review.py` | One-shot operations: `ask`, `council` (independent answers + synthesis), `review` (blind critic of another vendor). |
+| Run engine | `modes/run.py`, `modes/pipelines.py` | `RunEngine` executes a mode (data: ordered step kinds) in an isolated worktree: plan, implement, verify, review, repair rounds, handoff, commit. Checkpoints every step for `--resume`. |
+| Run strategies | `race.py`, `escalate.py`, `batch.py` | Several engine runs around one task (race, escalation ladder) or many tasks (batch), linked to a parent run. |
+| Control | `runctl.py`, `core/owner.py`, `history.py` | `logs` (run events), `cancel` (cooperative flag, then a forced stop only of the verified owner process), `history`. |
+| Routing | `routing/*`, `roles.py`, `estimate.py` | Quota pools per vendor plan, tier lists, strategies, scoring with explanations, load of parallel runs, cost estimates. Never routes outside the user's plan (ADR 0002). |
+| Providers | `providers/*` | One `Provider` subclass per CLI: argv, access levels (read-only / workspace-write), output parsing, quota and auth status. Registered in `providers/registry.py`. |
+| Core | `core/process.py`, `core/winjob.py`, `core/env.py`, `core/config.py`, `core/state.py`, `core/progress.py`, `core/terminal.py` | Safe process launch, child environment allowlist, layered config, SQLite state, progress reporting, terminal safety. |
+| Text to agents | `prompts.py`, `schemas.py` | Untrusted text goes into `BEGIN-DATA` blocks with invisible characters removed; structured answers are validated against JSON schemas (ADR 0005). |
+
+## A verify-first run
+
+1. `RunEngine.run` picks roles (planner, worker, critic of another vendor) through the router.
+2. `_start` records the run (owner PID + start time, parent for race/escalate) and creates a
+   git worktree on a new `orchestra/<id>-<slug>` branch. The worktree's git admin directory
+   is found from the repository side and pinned: the agent may rewrite the `.git` file in
+   its tree, the controller never follows it.
+3. `_execute` runs the steps under `_cancellable`: a watcher polls the cancel flag (own or
+   parent's) every second; a cancel stops the task, which closes the agent's Job Object.
+4. Steps are checkpointed in `run_steps`; progress lines go to `run_events` (`orchestra logs`).
+5. Verification commands come only from the user's config or autodetection of root markers;
+   tools shipped in the repository are never run. Tests decide; claims count for nothing.
+6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
+7. Only the controller commits, on the run's branch. The user merges.
+
+## Interaction points
+
+`RunEngine` takes callbacks for a person: `confirm` (before edits, verification, commit),
+`approve_plan` (`--approve-plan`) and `repair_note`. The CLI implements them with `input()`.
+They are synchronous today; the window (phase E) and MCP server (phase F) need an async
+decision interface and an explicit no-operator policy — see audit findings K6–K8 and R8 in
+`docs/audit/2026-12-phase-a-d.md`.
+
+## State
+
+One SQLite database (WAL) per user: `runs`, `run_meta` (key/value per run), `run_steps`,
+`run_events`, `attempts`, `quota_windows`, `cost_samples`. Migrations are ordered scripts
+applied under the write lock (`PRAGMA user_version`).
+
+## Extension points
+
+- **A new agent CLI:** one `Provider` subclass registered in `providers/registry.py`.
+- **A new workflow:** a mode in `[modes]` of the user config (data, no code).
+- **A new strategy or tier:** `[routing]` in the config.
+- **Decisions in the ADRs:** `docs/adr/` — read them before changing invariants.

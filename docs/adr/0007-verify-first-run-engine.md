@@ -37,3 +37,11 @@ feedback beats uncoordinated agents.
   parallel. Sequential single-writer runs are the safe default.
 - Live testing drove three guards: lazy-worker detection, the no-tests check, and
   sandboxed commands for Antigravity writers (see docs/providers.md).
+
+## Addendum (phase 13, 2026-12-17)
+- Parallel work arrived as separate runs, not parallel writers in one worktree: batch, race
+  and escalation each give every agent its own worktree; see [ADR 0012](0012-parallel-runs-and-run-control.md).
+- A stuck worker hands the task, once, to a worker of another vendor (`verify.handoff`); the
+  critic is never dropped for it.
+- `--resume` claims the run and verifies again before it commits; a cancelled run keeps its
+  worktree and can be resumed.

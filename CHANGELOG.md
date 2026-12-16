@@ -6,6 +6,69 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 13: parallel runs, quality and control
+- `orchestra batch FILE` and `run --task A --task B --parallel N`: many tasks, each in its
+  own worktree and branch, up to N at a time; busy providers rank lower while others run.
+- `run --race codex,claude[,agy]`: agents of different vendors solve one task at once from
+  a shared plan; the tests pick the winner, a blind judge breaks ties. You merge the branch.
+- `run --escalate [--escalate-from quick|standard]`: start on a cheap tier and climb to
+  standard, then deep, only while the tests fail; the next agent sees the failure log.
+- Handoff: a worker still failing after its repair rounds hands the task, once, to an
+  agent of another vendor (`--no-handoff` keeps one worker). The critic is never dropped
+  to make room for the new worker.
+- `run --approve-plan`: the plan is shown in full and nothing is edited until you answer
+  yes, edit (the planner revises with your note) or no. Before each repair round you may
+  add a note for the worker. `--resume` asks again for a plan nobody approved.
+- `orchestra logs RUN_ID [--follow] [--json]`: a run's steps and progress, agents' actions
+  included; runs started for it (racers, rungs) are tagged.
+- `orchestra cancel RUN_ID [--wait S] [--force]`: the run stops its agent itself and
+  becomes `cancelled` (the worktree stays for `--resume`). If it does not stop in time,
+  its process is killed, but only when its PID and start time still match, and not when
+  that process also runs other tasks unless `--force`. Exit 0 when it stopped, 1 when the
+  run had already finished or is still running.
+
+### Added — phase 12: convenience
+- Live progress in `ask`, `council` and `run` (see below).
+- `--lang ru|en` (or `ORCHESTRA_LANG`) and a "what to do" hint after errors.
+- `orchestra history [RUN_ID]`: past runs with status, agents, time, estimated cost of the
+  5-hour window and branch.
+- `orchestra rules sync`: one rules file for every agent (AGENTS.md is the source, CLAUDE.md
+  imports it).
+- `--estimate` on `ask`, `council` and `run`: the agents it would call and their likely
+  quota cost, calling none.
+
+### Added — phase 11: free and local AI
+- Free-plan pools, a per-pool `budget` share of each window, and parking until a reset
+  instead of any paid overflow.
+- GitHub Copilot CLI provider (read-only roles).
+- OpenCode provider: free Zen models by default, OpenRouter `:free` models, local Ollama
+  models (cloud and not-downloaded models refused); its own `local` pool.
+- `orchestra setup`, the first-run wizard (see below).
+
+### Security — audit of phases 10-13 (`docs/audit/2026-12-phase-a-d.md`)
+- Everything the CLI prints passes through one filter: escape sequences, control and bidi
+  characters, Unicode tag characters and zero-width characters in agent-written text can
+  no longer rewrite, hide or fake what you read. Invisible "ASCII smuggling" characters are
+  also stripped from text sent to other agents.
+- The controller's own git commands in a worktree no longer follow the `.git` file the
+  agent could rewrite (a fake git dir with `core.fsmonitor` ran a command on the host).
+- `--resume` verifies (and reviews) again before it commits: it could commit failing code
+  as `done` after a stop inside the repair loop.
+- A forced cancel on Linux/macOS stops the agents too (SIGTERM is handled like Ctrl+C).
+
+### Fixed — audit of phases 10-13
+- Ctrl+C marks this process's runs `cancelled` and exits 130 without a traceback.
+- `--resume` claims the run (running again, new owner) and refuses race/escalate parents,
+  finished runs and runs another live process still works on.
+- An error outside the steps (worktree, a declined `--confirm`, commit) closes the run as
+  `failed` instead of leaving it `running`.
+- `.orchestra.toml` is read from `--cwd`, the project the agents work in.
+- The state database migrates safely when two processes open it at once; `git worktree
+  add` retries while another process holds a git lock.
+- Antigravity's idle limit defaults to 1200 s: it prints its answer only at the end.
+- On Windows, Maven and Gradle are autodetected only when a native `mvn.exe`/`gradle.exe`
+  exists (their `.cmd`/`.bat` launchers failed every run).
+
 ### Added
 - `install.ps1`: one-line Windows installer (`irm .../install.ps1 | iex`) that checks Python
   and git, installs for the current user, puts `orchestra` on the user PATH and lists the

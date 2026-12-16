@@ -129,6 +129,15 @@ _CreateToolhelp32Snapshot = _bind("CreateToolhelp32Snapshot", _H, wintypes.DWORD
 _Thread32First = _bind("Thread32First", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
 _Thread32Next = _bind("Thread32Next", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
 _CloseHandle = _bind("CloseHandle", wintypes.BOOL, _H)
+_GetProcessTimes = _bind(
+    "GetProcessTimes",
+    wintypes.BOOL,
+    _H,
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+    ctypes.POINTER(wintypes.FILETIME),
+)
 
 
 def _last_error() -> OSError:
@@ -258,5 +267,52 @@ def pid_alive(pid: int) -> bool:
         if not _GetExitCodeProcess(process, ctypes.byref(code)):
             return False
         return code.value == _STILL_ACTIVE
+    finally:
+        _CloseHandle(process)
+
+
+def _creation_time(process: int) -> int | None:
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not _GetProcessTimes(
+        process,
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        return None
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
+def process_started(pid: int) -> int | None:
+    """When the process with this PID started (FILETIME ticks); ``None`` if it is gone.
+
+    A PID is reused after its process exits; the pair (PID, start time) is not."""
+    process: int | None = _OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not process:
+        return None
+    try:
+        # an exited process lingers while anyone holds a handle to it: not alive
+        code = wintypes.DWORD()
+        if not _GetExitCodeProcess(process, ctypes.byref(code)) or code.value != _STILL_ACTIVE:
+            return None
+        return _creation_time(process)
+    finally:
+        _CloseHandle(process)
+
+
+def terminate_if_started(pid: int, started: int, exit_code: int = 1) -> bool:
+    """Kill ``pid`` only if it is still the process that started at ``started``.
+
+    Check and kill use one handle, so a PID reused in between cannot be hit."""
+    process: int | None = _OpenProcess(
+        _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+    )
+    if not process:
+        return False
+    try:
+        if _creation_time(process) != started:
+            return False
+        return bool(_TerminateProcess(process, exit_code))
     finally:
         _CloseHandle(process)

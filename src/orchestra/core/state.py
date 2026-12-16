@@ -7,12 +7,14 @@ transaction when the store is opened.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Final
 
+from orchestra.core import owner
 from orchestra.core.models import AttemptRecord, ProviderName, QuotaSnapshot, QuotaWindow
 
 _MIGRATIONS: Final[tuple[str, ...]] = (
@@ -78,7 +80,24 @@ _MIGRATIONS: Final[tuple[str, ...]] = (
         PRIMARY KEY (run_id, idx)
     );
     """,
+    """
+    CREATE TABLE run_events (
+        id      INTEGER PRIMARY KEY,
+        run_id  INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        at      REAL    NOT NULL,
+        line    TEXT    NOT NULL
+    );
+    CREATE INDEX run_events_run ON run_events(run_id, id);
+    """,
 )
+
+#: Longest progress line kept in ``run_events``.
+EVENT_MAX_CHARS: Final = 500
+#: ``run_meta`` keys of run control (``orchestra logs`` / ``orchestra cancel``).
+OWNER_PID: Final = "owner.pid"
+OWNER_STARTED: Final = "owner.started"
+CANCEL_KEY: Final = "cancel.requested"
+PARENT_KEY: Final = "parent"
 
 SCHEMA_VERSION: Final = len(_MIGRATIONS)
 
@@ -120,6 +139,16 @@ _RUN_SUMMARY_SQL = """
            (SELECT value FROM run_meta m WHERE m.run_id = r.id AND m.key = 'branch') AS branch
     FROM runs r LEFT JOIN attempts a ON a.run_id = r.id
 """
+
+
+@dataclass(frozen=True, slots=True)
+class RunEvent:
+    """One progress line of a run (``orchestra logs``)."""
+
+    id: int
+    run_id: int
+    at: datetime
+    line: str
 
 
 def _summary(row: sqlite3.Row) -> RunSummary:
@@ -193,13 +222,20 @@ class StateStore:
 
     # ----------------------------------------------------------------- runs
     def start_run(self, mode: str) -> int:
-        cursor = self._db.execute(
-            "INSERT INTO runs (mode, created_at) VALUES (?, ?)",
-            (mode, datetime.now(UTC).timestamp()),
-        )
-        if cursor.lastrowid is None:  # pragma: no cover - sqlite always sets it on INSERT
-            raise RuntimeError("sqlite did not return a row id")
-        return cursor.lastrowid
+        """A new run, owned by this process (``orchestra cancel`` needs to know which)."""
+        pid, token = owner.me()
+        with self._transaction():
+            cursor = self._db.execute(
+                "INSERT INTO runs (mode, created_at) VALUES (?, ?)",
+                (mode, datetime.now(UTC).timestamp()),
+            )
+            if cursor.lastrowid is None:  # pragma: no cover - sqlite always sets it
+                raise RuntimeError("sqlite did not return a row id")
+            run_id = cursor.lastrowid
+            self.set_meta(run_id, OWNER_PID, str(pid))
+            if token is not None:
+                self.set_meta(run_id, OWNER_STARTED, token)
+        return run_id
 
     def finish_run(self, run_id: int, status: str) -> None:
         cursor = self._db.execute(
@@ -369,6 +405,78 @@ class StateStore:
 
     def set_run_status(self, run_id: int, status: str) -> None:
         self._db.execute("UPDATE runs SET status = ? WHERE id = ?", (status, run_id))
+
+    # ------------------------------------------------------- run control
+    def add_event(self, run_id: int, line: str) -> None:
+        """One progress line for ``orchestra logs`` (cut at ``EVENT_MAX_CHARS``)."""
+        self._db.execute(
+            "INSERT INTO run_events (run_id, at, line) VALUES (?, ?, ?)",
+            (run_id, datetime.now(UTC).timestamp(), line[:EVENT_MAX_CHARS]),
+        )
+
+    def events(self, run_ids: Sequence[int], *, after: int = 0) -> list[RunEvent]:
+        """Progress lines of these runs with an id above ``after``, oldest first."""
+        if not run_ids:
+            return []
+        marks = ", ".join("?" * len(run_ids))
+        rows = self._db.execute(
+            f"SELECT id, run_id, at, line FROM run_events "  # noqa: S608 - only "?" marks
+            f"WHERE run_id IN ({marks}) AND id > ? ORDER BY id",
+            (*run_ids, after),
+        ).fetchall()
+        return [
+            RunEvent(
+                int(r["id"]),
+                int(r["run_id"]),
+                datetime.fromtimestamp(r["at"], UTC),
+                str(r["line"]),
+            )
+            for r in rows
+        ]
+
+    def running_owned_by(self, pid: int, token: str) -> list[int]:
+        """Runs still marked running whose owner is this exact process."""
+        rows = self._db.execute(
+            "SELECT r.id FROM runs r "
+            "JOIN run_meta p ON p.run_id = r.id AND p.key = ? AND p.value = ? "
+            "JOIN run_meta t ON t.run_id = r.id AND t.key = ? AND t.value = ? "
+            "WHERE r.status = 'running' ORDER BY r.id",
+            (OWNER_PID, str(pid), OWNER_STARTED, token),
+        ).fetchall()
+        return [int(r["id"]) for r in rows]
+
+    def children(self, run_id: int) -> list[int]:
+        """Runs started for this one (the racers of a race, the rungs of a ladder)."""
+        rows = self._db.execute(
+            "SELECT run_id FROM run_meta WHERE key = ? AND value = ? ORDER BY run_id",
+            (PARENT_KEY, str(run_id)),
+        ).fetchall()
+        return [int(r["run_id"]) for r in rows]
+
+    def request_cancel(self, run_id: int) -> None:
+        self.set_meta(run_id, CANCEL_KEY, str(datetime.now(UTC).timestamp()))
+
+    def clear_cancel(self, run_id: int) -> None:
+        self._db.execute("DELETE FROM run_meta WHERE run_id = ? AND key = ?", (run_id, CANCEL_KEY))
+
+    def cancel_requested(self, run_id: int) -> bool:
+        """Whether ``orchestra cancel`` asked to stop this run or the run it belongs to."""
+        row = self._db.execute(
+            "SELECT 1 FROM run_meta WHERE key = ? AND (run_id = ? OR run_id = ("
+            "SELECT CAST(value AS INTEGER) FROM run_meta WHERE run_id = ? AND key = ?))",
+            (CANCEL_KEY, run_id, run_id, PARENT_KEY),
+        ).fetchone()
+        return row is not None
+
+    def mark_cancelled(self, run_id: int) -> None:
+        """Finish a stopped run: its unfinished steps and the run become ``cancelled``."""
+        with self._transaction():
+            self._db.execute(
+                "UPDATE run_steps SET status = 'cancelled', updated_at = ? "
+                "WHERE run_id = ? AND status = 'running'",
+                (datetime.now(UTC).timestamp(), run_id),
+            )
+            self.finish_run(run_id, "cancelled")
 
     # ----------------------------------------------------------------- costs
     def record_cost_sample(

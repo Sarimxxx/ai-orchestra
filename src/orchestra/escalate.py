@@ -65,6 +65,8 @@ class EscalationReport:
     rungs: list[Rung] = field(default_factory=list)
     plan: Plan | None = None
     notes: list[str] = field(default_factory=list)
+    #: ``orchestra cancel`` stopped the ladder.
+    cancelled: bool = False
 
     @property
     def winner(self) -> Rung | None:
@@ -74,7 +76,9 @@ class EscalationReport:
     def status(self) -> str:
         if self.escalation_id is None:
             return "dry-run"
-        return "done" if self.winner is not None else "failed"
+        if self.winner is not None:
+            return "done"
+        return "cancelled" if self.cancelled else "failed"
 
 
 def ladder(start: Tier = "quick") -> tuple[Tier, ...]:
@@ -222,12 +226,18 @@ async def run_escalation(
                 plan=report.plan,
                 hint=hint,
                 handoff=False,
+                parent=ladder_id,
             )
         except OrchestraError as exc:
             rung.error = str(exc)
         _record(engine, ladder_id, rung)
         if rung.passed:
             emit(f"escalate: {tier} passed")
+            break
+        if store.cancel_requested(ladder_id):
+            report.cancelled = True
+            report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
+            emit("escalate: cancelled")
             break
         emit(f"escalate: {tier} failed — {headline(rung)}")
         hint = failure_log(rung)

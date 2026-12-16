@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orchestra import autoroute, service
+from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
-from orchestra.core.state import StateStore
+from orchestra.core.state import PARENT_KEY, StateStore
 from orchestra.modes.common import checked
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.review import ReviewReport, run_review
@@ -103,7 +104,7 @@ class RunReport:
     run_id: int | None
     mode: str
     task: str
-    status: str  # done | failed | dry-run
+    status: str  # done | failed | cancelled | dry-run
     roles: dict[str, str] = field(default_factory=dict)
     steps: list[StepLog] = field(default_factory=list)
     branch: str | None = None
@@ -164,6 +165,8 @@ class RunEngine:
         self.strategy = strategy
         #: Shared by parallel runs: busy providers rank lower, see ``routing.load``.
         self.load = load
+        #: How often a running run checks for ``orchestra cancel`` (seconds).
+        self.cancel_poll_s = 1.0
         #: ``git worktree add`` takes repository-wide locks; parallel runs take turns.
         self._worktree_lock = asyncio.Lock()
 
@@ -180,12 +183,14 @@ class RunEngine:
         review: bool = True,
         hint: str = "",
         handoff: bool | None = None,
+        parent: int | None = None,
     ) -> RunReport:
         """One run. A race passes its racer as ``worker``, the shared ``plan`` and
         ``review=False`` (the race's tests and blind judge replace the critic); the
         escalation ladder passes its rung's worker, the shared plan and, as ``hint``,
         what went wrong on the rung below. Both pass ``handoff=False``: they change the
-        agent themselves; ``None`` follows ``verify.handoff``."""
+        agent themselves; ``None`` follows ``verify.handoff``. Both also pass their own
+        run id as ``parent``: ``orchestra cancel`` on it stops this run too."""
         mode = get_mode(self.settings, mode_name)
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
@@ -204,6 +209,7 @@ class RunEngine:
                 plan=plan,
                 hint=hint,
                 handoff=self.settings.verify.handoff if handoff is None else handoff,
+                parent=parent,
             )
 
     async def plan_only(
@@ -229,6 +235,7 @@ class RunEngine:
         plan: Plan | None = None,
         hint: str = "",
         handoff: bool = True,
+        parent: int | None = None,
     ) -> RunReport:
         report = RunReport(
             None,
@@ -248,6 +255,8 @@ class RunEngine:
                     report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
             return report
         run_id = self.store.start_run(f"run:{mode_name}")
+        if parent is not None:
+            self.store.set_meta(run_id, PARENT_KEY, str(parent))
         meta = {
             "mode": mode_name,
             "task": task,
@@ -353,8 +362,56 @@ class RunEngine:
         configured = [list(command) for command in self.settings.verify.commands]
         return configured or await detect_commands(workspace_path, repo)
 
+    def _say(self, ctx: _Context, line: str) -> None:
+        """A progress line: on the terminal and in the run's log (``orchestra logs``)."""
+        self.emit(line)
+        self.store.add_event(ctx.run_id, line)
+
+    def _tee_progress(self, run_id: int) -> progress.ProgressFn:
+        """Agent activity goes on to the terminal as before and into the run's log."""
+        outer = progress.current()
+
+        def report(who: str, text: str) -> None:
+            if outer is not None:
+                outer(who, text)
+            self.store.add_event(run_id, f"    {who}: {progress.clean(text, 200)}")
+
+        return report
+
+    async def _watch_cancel(self, run_id: int) -> None:
+        """Return once ``orchestra cancel`` asked to stop this run or its parent."""
+        while not self.store.cancel_requested(run_id):
+            await asyncio.sleep(self.cancel_poll_s)
+
     async def _execute(self, ctx: _Context, report: RunReport) -> RunReport:
+        """Run the steps while watching for ``orchestra cancel``.
+
+        A cancel stops the steps at once: the running agent's process tree is killed
+        (its Job Object closes), the run becomes ``cancelled`` and the worktree stays,
+        so ``--resume`` can continue it."""
         report.run_id = ctx.run_id
+        self.store.clear_cancel(ctx.run_id)  # a resume after a cancel starts afresh
+        with progress.reporting(self._tee_progress(ctx.run_id)):
+            work = asyncio.create_task(self._run_steps(ctx, report))
+        watcher = asyncio.create_task(self._watch_cancel(ctx.run_id))
+        try:
+            await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (watcher, work):
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        if not work.cancelled():
+            return work.result()
+        report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
+        report.status = "cancelled"
+        report.notes.append("cancelled by 'orchestra cancel'; the worktree is kept for --resume")
+        self.store.mark_cancelled(ctx.run_id)
+        self._say(ctx, "cancelled")
+        return report
+
+    async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:
         if ctx.workspace:
             report.branch, report.worktree = ctx.workspace.branch, str(ctx.workspace.path)
         done = {idx for idx, _kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
@@ -364,7 +421,7 @@ class RunEngine:
             if idx in done:
                 report.steps.append(StepLog(kind, "done", "(checkpoint)"))
                 continue
-            self.emit(f"[{idx + 1}/{total}] {kind} …")
+            self._say(ctx, f"[{idx + 1}/{total}] {kind} …")
             self.store.set_step(ctx.run_id, idx, kind, "running")
             try:
                 ok, detail = await self._step(kind, ctx, report)
@@ -372,7 +429,9 @@ class RunEngine:
                 ok, detail = False, str(exc)
             self.store.set_step(ctx.run_id, idx, kind, "done" if ok else "failed", detail[:2000])
             report.steps.append(StepLog(kind, "done" if ok else "failed", detail))
-            self.emit(f"[{idx + 1}/{total}] {kind}: {'ok' if ok else 'FAILED'} — {detail[:200]}")
+            self._say(
+                ctx, f"[{idx + 1}/{total}] {kind}: {'ok' if ok else 'FAILED'} — {detail[:200]}"
+            )
             if not ok:
                 break
         if ok and ctx.workspace is not None:
@@ -454,7 +513,7 @@ class RunEngine:
             if revisions > MAX_PLAN_REVISIONS:
                 return False, f"plan not approved after {MAX_PLAN_REVISIONS} revisions"
             self.store.set_meta(ctx.run_id, f"plan.revision.{revisions}", note)
-            self.emit(f"    re-planning ({revisions}/{MAX_PLAN_REVISIONS}) …")
+            self._say(ctx, f"    re-planning ({revisions}/{MAX_PLAN_REVISIONS}) …")
             # the person's own words, not untrusted data: plain text, not a DATA block
             parts = [
                 *parts[:2],
@@ -512,7 +571,7 @@ class RunEngine:
             return False, f"{result.error}: {result.error_message}"
         if ctx.workspace is not None and await workspace_diff(ctx.workspace) == before:
             # The agent *said* it worked; the tree says otherwise. Claims have zero weight.
-            self.emit("    worker changed nothing — asking once more")
+            self._say(ctx, "    worker changed nothing — asking once more")
             parts.append(NUDGE)
             result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
             if not result.ok:
@@ -616,7 +675,7 @@ class RunEngine:
                     continue
                 ctx.fixes += 1
                 self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
-                self.emit(f"[repair {ctx.fixes}/{limit}] …")
+                self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
                 note = self.repair_note(ctx.fixes, limit).strip() if self.repair_note else ""
                 if note:
                     self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
@@ -689,7 +748,7 @@ class RunEngine:
         report.roles["worker"] = str(fresh)
         report.roles["stuck-worker"] = str(stuck)
         report.notes.append(f"worker {stuck} was stuck; {fresh} took over")
-        self.emit(f"[handoff] {stuck} is stuck → {fresh} takes over")
+        self._say(ctx, f"[handoff] {stuck} is stuck → {fresh} takes over")
         return True
 
     @staticmethod

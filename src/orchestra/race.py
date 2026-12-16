@@ -77,11 +77,15 @@ class RaceReport:
     judge: str | None = None
     plan: Plan | None = None
     notes: list[str] = field(default_factory=list)
+    #: ``orchestra cancel`` stopped the race.
+    cancelled: bool = False
 
     @property
     def status(self) -> str:
         if self.race_id is None:
             return "dry-run"
+        if self.cancelled:
+            return "cancelled"
         return "done" if self.winner is not None else "failed"
 
 
@@ -179,7 +183,14 @@ async def run_race(
         try:
             # A racer stays its own vendor: no handoff, or racers would collide.
             entry.report = await engine.run(
-                mode_name, task, cwd, worker=racer, plan=report.plan, review=False, handoff=False
+                mode_name,
+                task,
+                cwd,
+                worker=racer,
+                plan=report.plan,
+                review=False,
+                handoff=False,
+                parent=race_id,
             )
         except OrchestraError as exc:
             entry.error = str(exc)
@@ -189,6 +200,11 @@ async def run_race(
         return entry
 
     report.entries = list(await asyncio.gather(*(race_one(racer) for racer in ready)))
+    if store.cancel_requested(race_id):
+        report.cancelled = True
+        report.notes.append("cancelled by 'orchestra cancel'; no winner was picked")
+        store.finish_run(race_id, report.status)
+        return report
     for entry in report.entries:
         await _measure(entry, repo, store.meta(entry.report.run_id or 0) if entry.report else {})
 

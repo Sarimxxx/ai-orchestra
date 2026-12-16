@@ -28,6 +28,7 @@ from orchestra import (
     race,
     roles,
     rules,
+    runctl,
     service,
 )
 from orchestra.bench import aider
@@ -275,6 +276,27 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     past.add_argument("--limit", type=_positive_int, default=20, help="runs to list")
     past.add_argument("--mode", help="only modes starting with this, e.g. run, ask, bench")
     past.add_argument("--json", action="store_true")
+
+    logs = commands.add_parser("logs", help="a run's progress log (agents' steps included)")
+    logs.add_argument("run_id", type=_positive_int)
+    logs.add_argument(
+        "-f", "--follow", action="store_true", help="keep printing new lines until the run ends"
+    )
+    logs.add_argument("--json", action="store_true", help="the log as JSON (not with --follow)")
+
+    stop = commands.add_parser(
+        "cancel", help="stop a running run and its agents; the worktree stays for --resume"
+    )
+    stop.add_argument("run_id", type=_positive_int)
+    stop.add_argument(
+        "--wait",
+        type=float,
+        default=runctl.DEFAULT_WAIT_S,
+        metavar="S",
+        help="seconds it may take to stop by itself before its process is killed "
+        f"(default {runctl.DEFAULT_WAIT_S:g})",
+    )
+    stop.add_argument("--json", action="store_true")
 
     bench = commands.add_parser(
         "bench", help="orchestrator vs single agents on tasks judged by hidden tests"
@@ -1546,6 +1568,75 @@ def _cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_logs(args: argparse.Namespace) -> int:
+    if args.json and args.follow:
+        raise OrchestraError("--json cannot be combined with --follow")
+    settings = _loaded(args).settings
+    with service.open_store(settings) as store:
+        try:
+            run = store.get_run(args.run_id)
+        except KeyError:
+            raise OrchestraError(f"no run with id {args.run_id}") from None
+        steps = store.steps(run.id)
+        children = store.children(run.id)
+        if args.json:
+            _print_json(
+                {
+                    "run_id": run.id,
+                    "mode": run.mode,
+                    "status": run.status,
+                    "children": children,
+                    "steps": [
+                        {"index": idx, "kind": kind, "status": status, "detail": detail}
+                        for idx, kind, status, detail in steps
+                    ],
+                    "events": [
+                        {"id": e.id, "run_id": e.run_id, "at": e.at.isoformat(), "line": e.line}
+                        for e in store.events(runctl.family(store, run.id))
+                    ],
+                }
+            )
+            return 0
+        print(f"run {run.id} · {run.mode} · {run.status}")
+        for _idx, kind, status, detail in steps:
+            print(f"  [{status:<9}] {kind:<11} {progress.clean(detail, 160)}".rstrip())
+        if children:
+            print("  runs started for it: " + ", ".join(map(str, children)))
+        try:
+            status = runctl.follow(store, run.id, print, keep_going=args.follow)
+        except KeyboardInterrupt:
+            return 130
+    if args.follow:
+        print(f"run {run.id}: {status}")
+    return 0
+
+
+def _cmd_cancel(args: argparse.Namespace) -> int:
+    if args.wait < 0:
+        raise OrchestraError("--wait must be 0 or more seconds")
+    settings = _loaded(args).settings
+    with service.open_store(settings) as store:
+        try:
+            found = runctl.cancel(store, args.run_id, wait_s=args.wait)
+        except KeyError:
+            raise OrchestraError(f"no run with id {args.run_id}") from None
+        resumable = "worktree" in store.meta(args.run_id)
+    if args.json:
+        _print_json(asdict(found))
+    else:
+        headline = {
+            "finished": found.detail,
+            "stopped": f"run {found.run_id} stopped ({found.status})",
+            "stale": f"run {found.run_id} marked cancelled: {found.detail}",
+            "forced": f"run {found.run_id} cancelled: {found.detail}",
+            "timeout": f"run {found.run_id} is still running: {found.detail}",
+        }[found.how]
+        print(headline)
+        if found.status == "cancelled" and resumable:
+            _hint(f"'orchestra run --resume {found.run_id}' continues it from its last step")
+    return 0 if found.how in ("stopped", "stale", "forced") else 1
+
+
 def _print_run_detail(found: history.RunDetail, *, as_json: bool) -> None:
     run = found.summary
     if as_json:
@@ -1865,6 +1956,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "batch": lambda: _cmd_batch(args),
         "modes": lambda: _cmd_modes(args),
         "history": lambda: _cmd_history(args),
+        "logs": lambda: _cmd_logs(args),
+        "cancel": lambda: _cmd_cancel(args),
         "rules": lambda: _cmd_rules(args),
         "bench": lambda: _cmd_bench(args),
     }

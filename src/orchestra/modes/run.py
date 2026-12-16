@@ -109,6 +109,8 @@ class _Context:
     verification: VerifyResult | None = None
     review: ReviewReport | None = None
     fixes: int = 0
+    #: Failure log of a cheaper attempt (the escalation ladder), shown to the worker.
+    hint: str = ""
 
 
 class RunEngine:
@@ -145,9 +147,12 @@ class RunEngine:
         worker: RoleSpec | None = None,
         plan: Plan | None = None,
         review: bool = True,
+        hint: str = "",
     ) -> RunReport:
         """One run. A race passes its racer as ``worker``, the shared ``plan`` and
-        ``review=False`` (the race's tests and blind judge replace the critic)."""
+        ``review=False`` (the race's tests and blind judge replace the critic); the
+        escalation ladder passes its rung's worker, the shared plan and, as ``hint``,
+        what went wrong on the rung below."""
         mode = get_mode(self.settings, mode_name)
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
@@ -156,7 +161,9 @@ class RunEngine:
             router, mode, worker=worker, planned=plan is not None, review=review
         )
         with self._busy(roles):
-            return await self._start(mode, mode_name, task, cwd, roles, dry_run=dry_run, plan=plan)
+            return await self._start(
+                mode, mode_name, task, cwd, roles, dry_run=dry_run, plan=plan, hint=hint
+            )
 
     async def plan_only(
         self, run_id: int, mode: ModeSpec, task: str, cwd: Path, planner: RoleSpec
@@ -179,6 +186,7 @@ class RunEngine:
         *,
         dry_run: bool,
         plan: Plan | None = None,
+        hint: str = "",
     ) -> RunReport:
         report = RunReport(
             None,
@@ -207,7 +215,9 @@ class RunEngine:
         }
         for key, value in meta.items():
             self.store.set_meta(run_id, key, value)
-        ctx = _Context(run_id, mode, task, cwd, roles, plan=plan)
+        ctx = _Context(run_id, mode, task, cwd, roles, plan=plan, hint=hint)
+        if hint:
+            self.store.set_meta(run_id, "hint", hint)
         if plan is not None and "plan" in mode.steps:
             self.store.set_meta(run_id, "plan", plan.model_dump_json())
             self.store.set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
@@ -236,7 +246,13 @@ class RunEngine:
             if key.startswith("role.")
         }
         ctx = _Context(
-            run_id, mode, meta["task"], Path(meta["cwd"]), roles, fixes=int(meta.get("fixes", "0"))
+            run_id,
+            mode,
+            meta["task"],
+            Path(meta["cwd"]),
+            roles,
+            fixes=int(meta.get("fixes", "0")),
+            hint=meta.get("hint", ""),
         )
         if "worktree" in meta:
             ctx.workspace = Workspace(
@@ -400,6 +416,12 @@ class RunEngine:
         ]
         if ctx.plan is not None:
             parts.append(data_block("PLAN", ctx.plan.model_dump_json(indent=2)))
+        if ctx.hint:
+            parts.append(
+                "A cheaper agent already tried this task and failed. Its log follows; "
+                "do not repeat its mistakes."
+            )
+            parts.append(data_block("PREVIOUS-ATTEMPT", ctx.hint))
         if findings:
             parts.append("The previous attempt was rejected. Fix every problem below.")
             parts.append(findings)

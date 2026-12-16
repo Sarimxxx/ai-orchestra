@@ -102,12 +102,21 @@ class Router:
         tier: Tier = getattr(self.settings.routing.role_tiers, role_name, "standard")
         return tier
 
-    def candidates(self, role_name: str, tier: Tier) -> tuple[list[RoleSpec], bool]:
+    def candidates(
+        self, role_name: str, tier: Tier, *, climb: bool = False
+    ) -> tuple[list[RoleSpec], bool]:
+        """Candidates for ``role_name``. A role fixed in ``[roles]`` ignores the tier, unless
+        ``climb`` (the escalation ladder): then the tier's models of that provider."""
+        tiered = [
+            parse_role(spec).with_defaults() for spec in getattr(self.settings.routing.tiers, tier)
+        ]
         configured = getattr(self.settings.roles, role_name, "auto")
-        if configured != "auto":
-            return [parse_role(configured).with_defaults()], True
-        specs = getattr(self.settings.routing.tiers, tier)
-        return [parse_role(spec).with_defaults() for spec in specs], False
+        if configured == "auto":
+            return tiered, False
+        pinned = parse_role(configured).with_defaults()
+        if climb:
+            return [role for role in tiered if role.provider == pinned.provider] or [pinned], True
+        return [pinned], True
 
     def decide(
         self,
@@ -116,9 +125,10 @@ class Router:
         *,
         exclude_vendors: Collection[str] = (),
         exclude: Collection[RoleSpec] = (),
+        climb: bool = False,
     ) -> RouteDecision:
         tier = tier or self.tier_for(role_name)
-        candidates, explicit = self.candidates(role_name, tier)
+        candidates, explicit = self.candidates(role_name, tier, climb=climb)
         ranked: list[Ranked] = []
         excluded: list[tuple[RoleSpec, str]] = []
         for index, role in enumerate(candidates):

@@ -20,6 +20,7 @@ from orchestra import (
     __version__,
     autoroute,
     batch,
+    escalate,
     estimate,
     hints,
     history,
@@ -212,6 +213,18 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         metavar="AGENTS",
         help="agents of different vendors solve the task at once, e.g. codex,claude-code; "
         "tests pick the winner, a blind judge breaks ties",
+    )
+    run.add_argument(
+        "--escalate",
+        action="store_true",
+        help="start on a cheap tier and climb to standard, then deep, only when the tests "
+        "fail; the next agent sees the failure log",
+    )
+    run.add_argument(
+        "--escalate-from",
+        choices=["quick", "standard"],
+        default="quick",
+        help="the tier --escalate starts on (default quick)",
     )
     run.add_argument(
         "--estimate",
@@ -961,8 +974,12 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
     settings = loaded.settings
+    if args.race and args.escalate:
+        raise OrchestraError("--race cannot be combined with --escalate")
     if args.race:
         return _run_race(args, settings)
+    if args.escalate:
+        return _run_escalate(args, settings)
     if args.tasks or args.parallel is not None:
         return _run_many(args, settings, _run_tasks(args))
     if args.estimate:
@@ -1072,6 +1089,97 @@ def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
     else:
         _print_race(found)
     return 0 if found.status in ("done", "dry-run") else 1
+
+
+def _run_escalate(args: argparse.Namespace, settings: config.Settings) -> int:
+    for flag, used in (
+        ("--resume", args.resume is not None),
+        ("--estimate", args.estimate),
+        ("--confirm", args.confirm),
+        ("--task/--parallel", bool(args.tasks) or args.parallel is not None),
+    ):
+        if used:
+            raise OrchestraError(f"--escalate cannot be combined with {flag}")
+    task = _read_prompt(args.task).strip()
+    if not task:
+        raise OrchestraError("empty task")
+    providers = service.build_providers(settings)
+    cwd = (args.cwd or Path.cwd()).resolve()
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(line, file=sys.stderr)
+
+    with service.open_store(settings) as store, _live_progress(args):
+        engine = RunEngine(settings, providers, store, emit=emit, strategy=args.strategy)
+        found = asyncio.run(
+            escalate.run_escalation(
+                engine,
+                args.mode,
+                task,
+                cwd,
+                start=args.escalate_from,
+                dry_run=args.dry_run,
+                emit=emit,
+            )
+        )
+    if args.json:
+        _print_json(_escalation_json(found))
+    else:
+        _print_escalation(found)
+    return 0 if found.status in ("done", "dry-run") else 1
+
+
+def _escalation_json(found: escalate.EscalationReport) -> dict[str, Any]:
+    winner = found.winner
+    return {
+        "escalation_id": found.escalation_id,
+        "mode": found.mode,
+        "start": found.start,
+        "status": found.status,
+        "winner": winner.report.run_id if winner and winner.report else None,
+        "tier": winner.tier if winner else None,
+        "notes": found.notes,
+        "rungs": [
+            {
+                "tier": rung.tier,
+                "worker": str(rung.worker) if rung.worker else None,
+                "status": rung.status,
+                "run_id": rung.report.run_id if rung.report else None,
+                "branch": rung.report.branch if rung.report else None,
+                "commit": rung.report.commit if rung.report else None,
+                "skipped": rung.skipped or None,
+                "error": rung.error or None,
+            }
+            for rung in found.rungs
+        ],
+    }
+
+
+def _print_escalation(found: escalate.EscalationReport) -> None:
+    title = (
+        f"escalation {found.escalation_id}" if found.escalation_id is not None else "dry escalation"
+    )
+    print(f"\n=== {title} · mode {found.mode} · from {found.start} · {found.status.upper()}")
+    for rung in found.rungs:
+        mark = "OK  " if rung.passed else "    "
+        worker = str(rung.worker) if rung.worker else "—"
+        print(f"  {mark}{rung.tier:<9} {worker:<32} {rung.status}")
+        if rung.report and rung.report.branch:
+            print(f"       branch {rung.report.branch}")
+        if rung.status in ("failed", "error"):
+            print(f"       {escalate.headline(rung)}")
+    for note in found.notes:
+        print(f"  note: {note}")
+    winner = found.winner
+    if found.escalation_id is None:
+        return
+    if winner is None or winner.report is None:
+        print("\nEvery tier failed; the failed branches are kept for a look.")
+        return
+    print(f"\nSolved on tier {winner.tier} by {winner.worker}.")
+    if winner.report.branch:
+        print(f"Review and merge it yourself:  git diff HEAD...{winner.report.branch}")
 
 
 def _race_json(found: race.RaceReport) -> dict[str, Any]:

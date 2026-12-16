@@ -62,10 +62,16 @@ class CostModel:
         return delta
 
     def estimate(
-        self, provider: ProviderName, model: str | None, effort: str | None
+        self,
+        provider: ProviderName,
+        model: str | None,
+        effort: str | None,
+        *,
+        min_samples: int = MIN_SAMPLES,
     ) -> CostEstimate | None:
+        """EWMA of the recorded shares; routing waits for :data:`MIN_SAMPLES` of them."""
         samples = self._store.cost_samples(provider, model or "", effort or "")
-        if len(samples) < MIN_SAMPLES:
+        if not samples or len(samples) < min_samples:
             return None
         mean = samples[0]
         for value in samples[1:]:

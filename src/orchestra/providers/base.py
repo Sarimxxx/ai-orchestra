@@ -194,6 +194,11 @@ class Provider(ABC):
     login_hint: ClassVar[str | None] = None
 
     @classmethod
+    def is_free_model(cls, model: str | None) -> bool:  # noqa: ARG003 - overrides use it
+        """A model that costs nothing whatever the plan (free tier, local); for history."""
+        return False
+
+    @classmethod
     def pool_of_model(cls, model: str | None) -> str:  # noqa: ARG003 - overrides use it
         """The quota pool a model draws from; one pool per provider unless overridden."""
         return cls.name

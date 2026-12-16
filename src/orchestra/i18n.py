@@ -45,6 +45,10 @@ MESSAGES: dict[str, dict[Lang, str]] = {
     "member_failed": {"en": "  failed: {kind}: {message}", "ru": "  сбой: {kind}: {message}"},
     "yes_no": {"en": "{question} [y/N] ", "ru": "{question} [д/Н] "},
     "no_terminal": {"en": "(no terminal: treating as 'no')", "ru": "(нет терминала: считаю 'нет')"},
+    "history_empty": {
+        "en": "no runs yet; 'orchestra ask' or 'orchestra run' records them here",
+        "ru": "запусков пока нет; их запишут 'orchestra ask' и 'orchestra run'",
+    },
     # ---------------------------------------------------------------- hints
     "hint_auth": {
         "en": "sign in to {label} with your own plan: {login}",

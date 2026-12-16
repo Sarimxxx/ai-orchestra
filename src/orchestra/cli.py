@@ -15,7 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, autoroute, hints, i18n, roles, service
+from orchestra import __version__, autoroute, hints, history, i18n, roles, service
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -25,6 +25,7 @@ from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select
 from orchestra.core import config, paths, progress
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
+from orchestra.core.state import RunSummary as StateRunSummary
 from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
 from orchestra.modes.pipelines import all_modes
@@ -186,6 +187,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
 
     commands.add_parser("modes", help="list built-in and custom workflows")
+
+    past = commands.add_parser("history", help="past runs: status, agents, cost and branches")
+    past.add_argument("run_id", nargs="?", type=_positive_int, help="show one run in detail")
+    past.add_argument("--limit", type=_positive_int, default=20, help="runs to list")
+    past.add_argument("--mode", help="only modes starting with this, e.g. run, ask, bench")
+    past.add_argument("--json", action="store_true")
 
     bench = commands.add_parser(
         "bench", help="orchestrator vs single agents on tasks judged by hidden tests"
@@ -872,6 +879,93 @@ def _print_run(report: RunReport) -> None:
         print(f"Review and merge it yourself:  git diff HEAD...{report.branch}")
 
 
+def _run_json(run: StateRunSummary, cost: history.RunCost) -> dict[str, Any]:
+    return {
+        "id": run.id,
+        "mode": run.mode,
+        "status": run.status,
+        "created_at": run.created_at.isoformat(),
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "calls": run.calls,
+        "agent_seconds": round(run.agent_seconds, 1),
+        "providers": list(run.providers),
+        "branch": run.branch,
+        "cost": cost.as_json(),
+    }
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    with service.open_store(settings) as store:
+        if args.run_id is not None:
+            try:
+                found = history.detail(store, args.run_id)
+            except KeyError:
+                raise OrchestraError(f"no run with id {args.run_id}") from None
+            _print_run_detail(found, as_json=args.json)
+            return 0
+        runs = history.recent(store, limit=args.limit, mode=args.mode)
+    if args.json:
+        _print_json([_run_json(run, cost) for run, cost in runs])
+        return 0
+    if not runs:
+        print(i18n.t("history_empty"))
+        return 0
+    print(
+        f"{'id':>5}  {'started':<16}  {'mode':<14} {'status':<9} {'time':>7} {'calls':>5}  "
+        f"{'cost (5h window)':<26} branch"
+    )
+    for run, cost in runs:
+        print(
+            f"{run.id:>5}  {history.local_time(run.created_at):<16}  {run.mode[:14]:<14} "
+            f"{run.status[:9]:<9} {history.format_seconds(history.wall_seconds(run)):>7} "
+            f"{run.calls:>5}  {cost.describe()[:26]:<26} {run.branch or ''}".rstrip()
+        )
+    return 0
+
+
+def _print_run_detail(found: history.RunDetail, *, as_json: bool) -> None:
+    run = found.summary
+    if as_json:
+        payload = _run_json(run, found.cost)
+        payload["meta"] = {k: v for k, v in sorted(found.meta.items()) if k != "plan"}
+        payload["steps"] = [
+            {"index": idx, "kind": kind, "status": status, "detail": detail}
+            for idx, kind, status, detail in found.steps
+        ]
+        payload["attempts"] = [a.model_dump(mode="json") for a in found.attempts]
+        _print_json(payload)
+        return
+    print(f"=== run {run.id} · {run.mode} · {run.status.upper()}")
+    print(f"  started   {history.local_time(run.created_at)}")
+    print(f"  finished  {history.local_time(run.finished_at)}")
+    print(f"  time      {history.format_seconds(history.wall_seconds(run))}")
+    print(f"  cost      {found.cost.describe()} of the 5-hour window (estimate)")
+    for key in ("task", "branch", "worktree", "commit", "base", "fixes"):
+        if key in found.meta:
+            print(f"  {key:<9} {history.one_line(found.meta[key], 200)}")
+    for key, value in sorted(found.meta.items()):
+        if key.startswith("role."):
+            print(f"  {key.removeprefix('role.'):<9} {value}")
+    if found.steps:
+        print("\nSteps:")
+        for _idx, kind, status, detail in found.steps:
+            print(f"  [{status:<7}] {kind:<11} {history.one_line(detail, 160)}")
+    if found.attempts:
+        print("\nAgent calls:")
+        for attempt in found.attempts:
+            model = f" {attempt.model}" if attempt.model else ""
+            line = (
+                f"  {attempt.role:<10} {attempt.provider}{model}  {attempt.outcome}  "
+                f"{history.format_seconds(attempt.duration_s)}"
+            )
+            if attempt.error:
+                line += f"  {history.one_line(attempt.error, 120)}"
+            print(line)
+    if run.branch and run.status == "done":
+        print(f"\nReview and merge it yourself:  git diff HEAD...{run.branch}")
+
+
 def _cmd_modes(args: argparse.Namespace) -> int:
     settings = _loaded(args).settings
     for name, mode in all_modes(settings).items():
@@ -1145,6 +1239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "setup": lambda: _cmd_setup(args),
         "run": lambda: _cmd_run(args),
         "modes": lambda: _cmd_modes(args),
+        "history": lambda: _cmd_history(args),
         "bench": lambda: _cmd_bench(args),
     }
     handler = handlers.get(args.command)

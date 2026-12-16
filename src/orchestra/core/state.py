@@ -7,6 +7,7 @@ transaction when the store is opened.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -90,6 +91,52 @@ def _dt(value: float | None) -> datetime | None:
     return None if value is None else datetime.fromtimestamp(value, UTC)
 
 
+def _like_prefix(prefix: str) -> str:
+    """A LIKE pattern matching ``prefix`` literally (``_`` and ``%`` escaped)."""
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escaped + "%"
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    """One row of ``orchestra history``: a run with its attempts rolled up."""
+
+    id: int
+    mode: str
+    status: str
+    created_at: datetime
+    finished_at: datetime | None
+    calls: int
+    agent_seconds: float
+    providers: tuple[str, ...]
+    branch: str | None
+
+
+_RUN_SUMMARY_SQL = """
+    SELECT r.id, r.mode, r.status, r.created_at, r.finished_at,
+           COUNT(a.id) AS calls,
+           COALESCE(SUM(a.duration_s), 0.0) AS agent_seconds,
+           GROUP_CONCAT(DISTINCT a.provider) AS providers,
+           (SELECT value FROM run_meta m WHERE m.run_id = r.id AND m.key = 'branch') AS branch
+    FROM runs r LEFT JOIN attempts a ON a.run_id = r.id
+"""
+
+
+def _summary(row: sqlite3.Row) -> RunSummary:
+    providers = str(row["providers"]).split(",") if row["providers"] else []
+    return RunSummary(
+        id=int(row["id"]),
+        mode=str(row["mode"]),
+        status=str(row["status"]),
+        created_at=datetime.fromtimestamp(row["created_at"], UTC),
+        finished_at=_dt(row["finished_at"]),
+        calls=int(row["calls"]),
+        agent_seconds=float(row["agent_seconds"]),
+        providers=tuple(sorted(providers)),
+        branch=None if row["branch"] is None else str(row["branch"]),
+    )
+
+
 class StateStore:
     """Thin, explicit wrapper around one SQLite connection."""
 
@@ -167,6 +214,33 @@ class StateStore:
         if row is None:
             raise KeyError(f"no run with id {run_id}")
         return str(row["status"])
+
+    def list_runs(
+        self, *, limit: int = 20, mode_prefix: str | None = None, exclude_prefix: str | None = None
+    ) -> list[RunSummary]:
+        """The newest ``limit`` runs, newest first, optionally filtered by mode prefix."""
+        where: list[str] = []
+        params: list[object] = []
+        if mode_prefix:
+            where.append("r.mode LIKE ? ESCAPE '\\'")
+            params.append(_like_prefix(mode_prefix))
+        if exclude_prefix:
+            where.append("r.mode NOT LIKE ? ESCAPE '\\'")
+            params.append(_like_prefix(exclude_prefix))
+        sql = _RUN_SUMMARY_SQL
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " GROUP BY r.id ORDER BY r.id DESC LIMIT ?"
+        params.append(limit)
+        return [_summary(row) for row in self._db.execute(sql, params).fetchall()]
+
+    def get_run(self, run_id: int) -> RunSummary:
+        row = self._db.execute(
+            _RUN_SUMMARY_SQL + " WHERE r.id = ? GROUP BY r.id", (run_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"no run with id {run_id}")
+        return _summary(row)
 
     # ------------------------------------------------------------- attempts
     def record_attempt(self, attempt: AttemptRecord) -> int:

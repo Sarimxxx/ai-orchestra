@@ -110,6 +110,10 @@ class OpenCode(Provider):
     # No login_hint: the free Zen models need none (OpenRouter keys: docs/providers.md).
 
     @classmethod
+    def is_free_model(cls, model: str | None) -> bool:
+        return is_free(model or FREE_MODEL)
+
+    @classmethod
     def pool_of_model(cls, model: str | None) -> str:
         provider = (model or FREE_MODEL).partition("/")[0]
         if provider == "ollama":

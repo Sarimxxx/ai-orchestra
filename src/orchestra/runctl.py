@@ -51,8 +51,12 @@ def cancel(
     poll_s: float = POLL_S,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    force: bool = False,
 ) -> CancelOutcome:
-    """Stop ``run_id`` (and the runs started for it). Raises ``KeyError`` if unknown."""
+    """Stop ``run_id`` (and the runs started for it). Raises ``KeyError`` if unknown.
+
+    The forced stop kills the owner process; while that process also works on other
+    runs (a batch), it happens only with ``force`` (audit R9)."""
     status = store.run_status(run_id)
     if status != "running":
         return CancelOutcome(run_id, status, "finished", f"run {run_id} is already {status}")
@@ -66,7 +70,7 @@ def cancel(
             if status != "running":
                 return CancelOutcome(run_id, status, "stopped")
             sleep(poll_s)
-    return _force(store, run_id, runs, pid=pid, token=token, wait_s=wait_s)
+    return _force(store, run_id, runs, pid=pid, token=token, wait_s=wait_s, force=force)
 
 
 def _force(
@@ -77,6 +81,7 @@ def _force(
     pid: int | None,
     token: str | None,
     wait_s: float,
+    force: bool,
 ) -> CancelOutcome:
     """The run did not stop itself: its process is gone, or it is killed now."""
     if pid is None:  # a run from before owners were recorded: nobody watches its flag
@@ -85,6 +90,16 @@ def _force(
     if token is None:
         return CancelOutcome(
             run_id, "running", "timeout", f"process {pid} cannot be verified; stop it yourself"
+        )
+    others = [r for r in store.running_owned_by(pid, token) if r not in runs]
+    if others and not force and owner.alive(pid, token):
+        listed = ", ".join(map(str, others))
+        return CancelOutcome(
+            run_id,
+            "running",
+            "timeout",
+            f"process {pid} also runs {listed}; it was asked to stop this run only "
+            "(--force kills the whole process)",
         )
     if owner.kill(pid, token):
         # every run of that process died with it (a batch shares one process)

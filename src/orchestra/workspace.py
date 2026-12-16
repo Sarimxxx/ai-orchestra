@@ -90,15 +90,24 @@ async def worktree_gitdir(repo: Path, path: Path) -> Path:
     """The admin directory ``<common>/worktrees/<name>`` whose own ``gitdir`` file (in
     the repository, out of the agent's reach) points back to ``path``."""
     common = Path(await _git_ok(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-    target = os.path.normcase(str((path / ".git").resolve()))
+    # Resolve only what the controller made (the worktree folder), never the final
+    # `.git` component: the agent could turn that into a link to another worktree.
+    target = _same_path(path.resolve() / ".git")
+    found = []
     for admin in sorted((common / "worktrees").glob("*")):
         try:
-            pointer = (admin / "gitdir").read_text(encoding="utf-8").strip()
+            pointer = Path((admin / "gitdir").read_text(encoding="utf-8").strip())
         except OSError:
             continue
-        if os.path.normcase(str(Path(pointer).resolve())) == target:
-            return admin
-    raise OrchestraError(f"no git admin directory for worktree {path}")
+        if _same_path(pointer.parent.resolve() / pointer.name) == target:
+            found.append(admin)
+    if len(found) != 1:  # none, or ambiguous: fail closed
+        raise OrchestraError(f"no single git admin directory for worktree {path}")
+    return found[0]
+
+
+def _same_path(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
 
 
 async def _wt_git(workspace: Workspace, *args: str) -> str:

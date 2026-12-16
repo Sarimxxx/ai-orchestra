@@ -165,6 +165,9 @@ def test_a_stuck_owner_is_killed_with_all_its_runs(tmp_path: Path) -> None:
             for run_id in (first, second):
                 _set_owner(store, run_id, sleeper.pid, token)
             found = runctl.cancel(store, first, wait_s=0)
+            assert (found.how, found.status) == ("timeout", "running"), "R9: a batch is spared"
+            assert f"also runs {second}" in found.detail and sleeper.poll() is None
+            found = runctl.cancel(store, first, wait_s=0, force=True)
             assert (found.how, found.status) == ("forced", "cancelled")
             assert sleeper.wait(timeout=10) is not None
             assert store.run_status(second) == "cancelled", "the batch died with its process"
@@ -408,3 +411,89 @@ def test_the_controller_ignores_a_rewritten_dot_git(tmp_path: Path, repo: Path) 
     diff = asyncio.run(scenario())
     # git read the real admin dir: the fake one is only new files of the agent's
     assert "+    return 2" in diff and "+++ b/fakegit/config" in diff
+
+
+# ------------------------------------------------------------------- audit P1
+def test_an_error_after_the_steps_closes_the_run(tmp_path: Path, repo: Path) -> None:
+    from tests.unit.test_run import run
+
+    edits = 0
+
+    def first_edit_only(question: str) -> bool:  # R4: "n" in the repair round
+        nonlocal edits
+        if "edit files" in question:
+            edits += 1
+            return edits == 1
+        return True
+
+    with pytest.raises(Exception, match="edit not confirmed"):
+        run(tmp_path, repo, "auto", worker="buggy", confirm=first_edit_only)
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        [only] = store.list_runs()
+        assert only.status == "failed", "the run must not stay running forever"
+
+
+def test_resume_takes_only_unfinished_runs(tmp_path: Path, repo: Path) -> None:
+    from orchestra.core.errors import OrchestraError
+    from tests.unit.test_run import run
+
+    report, store = run(tmp_path, repo, "auto")
+    engine = RunEngine(settings(tmp_path), {}, store)
+    with pytest.raises(OrchestraError, match="already done"):
+        asyncio.run(engine.resume(report.run_id or 0))
+    race_id = store.start_run("race:auto")
+    store.set_meta(race_id, "mode", "auto")
+    with pytest.raises(OrchestraError, match="is a race"):
+        asyncio.run(engine.resume(race_id))
+    assert store.run_status(race_id) == "running", "refused before anything changed"
+    store.close()
+
+
+def test_resume_with_approve_plan_gates_an_unapproved_plan(tmp_path: Path, repo: Path) -> None:
+    from orchestra.modes.run import PlanDecision
+    from tests.unit.test_run import run
+
+    report, store = run(tmp_path, repo, "auto", worker="quota")  # planned, then stopped
+    assert store.meta(report.run_id or 0).get("plan.approved") is None
+    providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    shown: list[str] = []
+
+    def reject(plan: object) -> PlanDecision:
+        shown.append("asked")
+        return PlanDecision("cancel")
+
+    engine = RunEngine(settings(tmp_path), providers, store, approve_plan=reject)  # type: ignore[arg-type]
+    resumed = asyncio.run(engine.resume(report.run_id or 0))
+    assert shown == ["asked"], "R7: the gate the user asked for is not skipped"
+    assert resumed.status == "failed" and resumed.commit is None
+    assert {a.role for a in store.attempts(report.run_id or 0)} == {"planner", "worker"}
+
+    def approve(plan: object) -> PlanDecision:
+        return PlanDecision("approve")
+
+    engine = RunEngine(settings(tmp_path), providers, store, approve_plan=approve)  # type: ignore[arg-type]
+    assert asyncio.run(engine.resume(report.run_id or 0)).status == "done"
+    store.close()
+
+
+def test_a_cancel_between_rungs_stops_the_ladder(tmp_path: Path, repo: Path) -> None:
+    from orchestra import escalate
+    from orchestra.providers import ClaudeCode, Provider
+    from tests.unit.test_escalate import _settings
+
+    providers: dict[str, Provider] = {
+        "codex": make(Codex, "stubborn"),
+        "claude-code": make(ClaudeCode),
+        "antigravity": make(Antigravity),
+    }
+    store = _store(tmp_path)
+    engine = RunEngine(_settings(tmp_path), providers, store)  # type: ignore[arg-type]
+
+    def emit(line: str) -> None:
+        if line.startswith("escalate: quick failed"):  # R10: cancelled before standard
+            store.request_cancel(store.list_runs(mode_prefix="escalate:")[0].id)
+
+    found = asyncio.run(escalate.run_escalation(engine, "auto", "make f return 2", repo, emit=emit))
+    assert found.status == "cancelled"
+    assert [rung.tier for rung in found.rungs] == ["quick"]
+    store.close()

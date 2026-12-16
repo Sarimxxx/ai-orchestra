@@ -210,6 +210,9 @@ async def run_race(
         await _measure(entry, repo, store.meta(entry.report.run_id or 0) if entry.report else {})
 
     await _decide(engine, report, repo, emit, shuffle or random.SystemRandom())
+    if store.cancel_requested(race_id):  # audit R10: a cancel while the judge worked
+        report.cancelled, report.winner = True, None
+        report.notes.append("cancelled by 'orchestra cancel' while the winner was picked")
     if report.winner is not None:
         won = report.entries[report.winner]
         assert won.report is not None  # noqa: S101 - only finished entries can win

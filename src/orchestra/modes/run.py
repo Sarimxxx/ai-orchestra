@@ -278,24 +278,48 @@ class RunEngine:
         if plan is not None and "plan" in mode.steps:
             self.store.set_meta(run_id, "plan", plan.model_dump_json())
             self.store.set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
-        if mode.writes:
-            if await has_uncommitted_changes(repo):
-                report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
-            root = self.settings.resolved_state_dir() / "worktrees"
-            async with self._worktree_lock:
-                ctx.workspace = await create_workspace(repo, root, run_id, task)
-            for key, value in (
-                ("worktree", str(ctx.workspace.path)),
-                ("branch", ctx.workspace.branch),
-                ("base", ctx.workspace.base),
-            ):
-                self.store.set_meta(run_id, key, value)
-        return await self._execute(ctx, report)
+        if plan is not None and self.approve_plan is not None:
+            # a shared plan passed the gate once, under the race or ladder (plan_only)
+            self.store.set_meta(run_id, "plan.approved", "1")
+        try:
+            if mode.writes:
+                if await has_uncommitted_changes(repo):
+                    report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
+                root = self.settings.resolved_state_dir() / "worktrees"
+                async with self._worktree_lock:
+                    ctx.workspace = await create_workspace(repo, root, run_id, task)
+                for key, value in (
+                    ("worktree", str(ctx.workspace.path)),
+                    ("branch", ctx.workspace.branch),
+                    ("base", ctx.workspace.base),
+                    ("gitdir", str(ctx.workspace.gitdir or "")),
+                ):
+                    self.store.set_meta(run_id, key, value)
+            return await self._execute(ctx, report)
+        except Exception:
+            self._close_if_open(run_id)
+            raise
+
+    def _close_if_open(self, run_id: int) -> None:
+        """An error escaped the steps (worktree, a declined --confirm, commit): the run
+        must not stay ``running`` forever (audit R4)."""
+        with contextlib.suppress(Exception):
+            if self.store.run_status(run_id) == "running":
+                self.store.close_run(run_id, "failed")
 
     async def resume(self, run_id: int) -> RunReport:
         meta = self.store.meta(run_id)
         if not meta.get("mode"):
             raise OrchestraError(f"run {run_id} has no checkpoint to resume")
+        found = self.store.get_run(run_id)
+        if not found.mode.startswith("run:"):
+            kind = found.mode.split(":", 1)[0]
+            raise OrchestraError(
+                f"run {run_id} is a {kind}; resume its own runs instead "
+                f"(orchestra logs {run_id} lists them)"
+            )
+        if found.status == "done":
+            raise OrchestraError(f"run {run_id} is already done; nothing to resume")
         if busy := self.store.claim(run_id):
             raise OrchestraError(
                 f"run {run_id} is still running in process {busy[0]}; "
@@ -322,7 +346,12 @@ class RunEngine:
             ctx.handoff_at = int(meta["handoff.at"])
         if "worktree" in meta:
             ctx.workspace = Workspace(
-                Path(meta["repo"]), Path(meta["worktree"]), meta["branch"], meta["base"]
+                Path(meta["repo"]),
+                Path(meta["worktree"]),
+                meta["branch"],
+                meta["base"],
+                # found from the repository side when the worktree was created
+                Path(meta["gitdir"]) if meta.get("gitdir") else None,
             )
         if "plan" in meta:
             ctx.plan = Plan.model_validate_json(meta["plan"])
@@ -335,7 +364,11 @@ class RunEngine:
         )
         report.notes.append(f"resumed run {run_id}")
         with self._busy(roles):
-            return await self._execute(ctx, report)
+            try:
+                return await self._execute(ctx, report)
+            except Exception:
+                self._close_if_open(run_id)
+                raise
 
     def _busy(self, roles: Mapping[str, RoleSpec]) -> contextlib.AbstractContextManager[None]:
         """Count the run's providers as busy; entered right after routing, before any await."""
@@ -436,6 +469,21 @@ class RunEngine:
     async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:
         if ctx.workspace:
             report.branch, report.worktree = ctx.workspace.branch, str(ctx.workspace.path)
+        if (
+            self.approve_plan is not None
+            and ctx.plan is not None
+            and "plan" in ctx.mode.steps
+            and self.store.meta(ctx.run_id).get("plan.approved") != "1"
+        ):
+            # resumed with --approve-plan past a plan nobody approved (audit R7)
+            index = ctx.mode.steps.index("plan")
+            ok, detail = await self._plan(ctx, start=ctx.plan)
+            self.store.set_step(ctx.run_id, index, "plan", "done" if ok else "failed", detail)
+            if not ok:
+                report.steps.append(StepLog("plan", "failed", detail))
+                report.plan, report.status = ctx.plan, "failed"
+                self.store.finish_run(ctx.run_id, "failed")
+                return report
         done = {idx for idx, _kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
         total = len(ctx.mode.steps)
         ok = True
@@ -509,7 +557,9 @@ class RunEngine:
         service.make_recorder(self.store, ctx.run_id)(role_name, provider, request, result)
         return result
 
-    async def _plan(self, ctx: _Context) -> tuple[bool, str]:
+    async def _plan(self, ctx: _Context, *, start: Plan | None = None) -> tuple[bool, str]:
+        """Plan, then pass the gate; ``start`` gates a stored plan before any new one."""
+        pending = start
         parts = [
             "You are the planner. Read the repository and plan the change; modify nothing. "
             f"{ctx.mode.instructions}",
@@ -517,12 +567,15 @@ class RunEngine:
         ]
         revisions = 0
         while True:
-            result = await self._agent(
-                "planner", ctx, compose(*parts), schema=strict_json_schema(Plan)
-            )
-            plan, result = checked(Plan, result)
+            plan: Plan | None = pending
+            pending = None
             if plan is None:
-                return False, result.error_message or "no plan"
+                result = await self._agent(
+                    "planner", ctx, compose(*parts), schema=strict_json_schema(Plan)
+                )
+                plan, result = checked(Plan, result)
+                if plan is None:
+                    return False, result.error_message or "no plan"
             ctx.plan = plan
             self.store.set_meta(ctx.run_id, "plan", plan.model_dump_json())
             summary = f"{len(plan.steps)} steps: {plan.summary}"

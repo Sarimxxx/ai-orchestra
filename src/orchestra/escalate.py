@@ -211,6 +211,10 @@ async def run_escalation(
 
     hint = ""
     for tier in tiers:
+        if store.cancel_requested(ladder_id):  # audit R10: no new rung after a cancel
+            report.cancelled = True
+            report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
+            break
         rung = Rung(tier)
         report.rungs.append(rung)
         if not await next_worker(rung):

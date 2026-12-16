@@ -511,13 +511,17 @@ class StateStore:
 
     def mark_cancelled(self, run_id: int) -> None:
         """Finish a stopped run: its unfinished steps and the run become ``cancelled``."""
+        self.close_run(run_id, "cancelled")
+
+    def close_run(self, run_id: int, status: str) -> None:
+        """Finish a run and its unfinished steps with ``status`` in one transaction."""
         with self._transaction():
             self._db.execute(
-                "UPDATE run_steps SET status = 'cancelled', updated_at = ? "
+                "UPDATE run_steps SET status = ?, updated_at = ? "
                 "WHERE run_id = ? AND status = 'running'",
-                (datetime.now(UTC).timestamp(), run_id),
+                (status, datetime.now(UTC).timestamp(), run_id),
             )
-            self.finish_run(run_id, "cancelled")
+            self.finish_run(run_id, status)
 
     # ----------------------------------------------------------------- costs
     def record_cost_sample(

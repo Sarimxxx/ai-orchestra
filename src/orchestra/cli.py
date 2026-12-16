@@ -297,6 +297,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         help="seconds it may take to stop by itself before its process is killed "
         f"(default {runctl.DEFAULT_WAIT_S:g})",
     )
+    stop.add_argument(
+        "--force",
+        action="store_true",
+        help="kill the owner process even when it also runs other tasks (a batch)",
+    )
     stop.add_argument("--json", action="store_true")
 
     bench = commands.add_parser(
@@ -1652,7 +1657,7 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
     settings = _loaded(args).settings
     with service.open_store(settings) as store:
         try:
-            found = runctl.cancel(store, args.run_id, wait_s=args.wait)
+            found = runctl.cancel(store, args.run_id, wait_s=args.wait, force=args.force)
         except KeyError:
             raise OrchestraError(f"no run with id {args.run_id}") from None
         resumable = "worktree" in store.meta(args.run_id)

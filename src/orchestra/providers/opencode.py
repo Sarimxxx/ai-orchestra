@@ -188,6 +188,10 @@ class OpenCode(Provider):
                 f"OpenCode: model {model!r} is not free by its id; list it in "
                 "[providers.opencode] allowed_models of your user config to allow it",
             )
+        if model.startswith("ollama/"):
+            problem = ollama.local_model_problem(model.removeprefix("ollama/"))
+            if problem:
+                raise ProviderError("policy", f"OpenCode: {model!r} {problem}")
         if request.access != "read-only":
             raise ProviderError("policy", "OpenCode: write access is not wired yet")
         if request.json_schema is not None:
@@ -256,11 +260,12 @@ def is_zen_free(model_id: str) -> bool:
 
 
 def is_free(model_id: str) -> bool:
-    """Free by its id alone: Zen ``*-free``, an OpenRouter ``:free`` variant or a local
-    Ollama model."""
+    """Free by its id alone: Zen ``*-free``, an OpenRouter ``:free`` variant or an Ollama
+    model that is not a cloud one (``check_policy`` then asks Ollama it is local)."""
+    if model_id.startswith("ollama/"):  # exact case: OpenCode's provider id is "ollama"
+        name = model_id.removeprefix("ollama/")
+        return bool(name) and not ollama.is_cloud_name(name)
     provider, _, name = model_id.lower().partition("/")
-    if provider == "ollama":
-        return bool(name)
     if provider == "openrouter":
         return len(name) > len(":free") and name.endswith(":free")
     return is_zen_free(model_id)

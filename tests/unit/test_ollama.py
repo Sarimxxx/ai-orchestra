@@ -100,7 +100,10 @@ def test_gpu_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     assert asyncio.run(REAL_GPU()) == "NVIDIA GeForce RTX 4050 Laptop GPU, 6141 MiB"
 
 
-def test_local_models_are_free_pinned_and_in_their_own_pool(tmp_path: Path) -> None:
+def test_local_models_are_free_pinned_and_in_their_own_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_server(monkeypatch, ["qwen3:4b"])
     assert is_free("ollama/qwen3:4b") and not is_free("ollama/")
     assert OpenCode.pool_of_model("ollama/qwen3:4b") == "local"
     config = json.loads(run_config("ollama/qwen3:4b"))
@@ -150,3 +153,44 @@ def test_local_models_never_review() -> None:
     with pytest.raises(OrchestraError, match="local model"):
         ensure_independent_critic(RoleSpec("opencode", "Ollama/qwen3:4b"), "openai")
     ensure_independent_critic(RoleSpec("opencode", "opencode/iceman-free"), "openai")
+
+
+@pytest.mark.parametrize(
+    ("name", "cloud"),
+    [
+        ("gpt-oss:120b-cloud", True),
+        ("x:cloud", True),
+        ("deepseek-cloud", True),
+        ("Qwen3:4B-CLOUD", True),
+        ("qwen3:4b", False),
+        ("cloudy:7b", False),
+    ],
+)
+def test_cloud_names(name: str, cloud: bool) -> None:
+    assert ollama.is_cloud_name(name) is cloud
+    assert is_free(f"ollama/{name}") is not cloud
+
+
+def test_only_downloaded_local_tool_models_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    show = {
+        **SHOW,
+        "remote:1b": {"capabilities": ["tools"], "remote_host": "https://ollama.com:443"},
+    }
+    fake_server(monkeypatch, ["qwen3:4b", "bge-m3:latest", "remote:1b"], show)
+    refused = {
+        "ollama/gpt-oss:120b-cloud": "cloud",
+        "ollama/remote:1b": "cloud",
+        "ollama/missing:7b": "not downloaded",
+        "ollama/bge-m3:latest": "cannot call tools",
+    }
+    for model, reason in refused.items():
+        allowed = make(OpenCode, "leaky", allowed_models=(model,))  # even when the user allows
+        result = run(allowed, TaskRequest("x", tmp_path, model=model))
+        assert result.error == "policy" and reason in (result.error_message or ""), model
+    assert not (tmp_path / "canary.txt").exists(), "a refused model must not start the CLI"
+    assert not is_free("OLLAMA/qwen3:4b"), "OpenCode's provider id is lowercase"
+    state = asyncio.run(ollama.local_state())
+    assert state.tool_models == ("qwen3:4b",)
+    assert "remote:1b" in state.other_models

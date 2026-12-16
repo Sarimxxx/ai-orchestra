@@ -9,6 +9,10 @@ Verified 2026-12-16 (Ollama 0.40.22, opencode 1.19.6):
   ``/api/version``, ``/api/tags`` and ``/api/show`` (``capabilities`` holds ``tools``; an
   OpenCode agent needs tool calls).
 * The address is fixed: a repository or role spec can never point a run elsewhere.
+* Ollama **cloud** models (``…-cloud`` tags) run on ollama.com under the user's Ollama
+  account: neither local nor surely free, so they are refused. Only a downloaded model
+  that ``/api/show`` describes, with tool calls and no ``remote_host``/``remote_model``
+  (field names from the Ollama docs, not seen live: no cloud model here), may run.
 """
 
 from __future__ import annotations
@@ -53,12 +57,38 @@ def fetch_json(path: str, body: dict[str, Any] | None = None) -> dict[str, Any] 
     return parsed if isinstance(parsed, dict) else None
 
 
+_REMOTE_KEYS = ("remote_host", "remote_model")
+
+
+def is_cloud_name(name: str) -> bool:
+    """``gpt-oss:120b-cloud``, ``x:cloud``, ``x-cloud``: an Ollama cloud model."""
+    base, _, tag = name.lower().partition(":")
+    return tag == "cloud" or tag.endswith("-cloud") or base.endswith("-cloud")
+
+
+def _unfit(name: str, show: dict[str, Any] | None) -> str | None:
+    if is_cloud_name(name) or (show is not None and any(show.get(k) for k in _REMOTE_KEYS)):
+        return "an Ollama cloud model runs on ollama.com, not on this machine"
+    if show is None:
+        return f"not downloaded, or Ollama is not running at {OLLAMA_URL}"
+    if "tools" not in (show.get("capabilities") or []):
+        return "cannot call tools, which an OpenCode agent needs"
+    return None
+
+
+def local_model_problem(name: str) -> str | None:
+    """Why ``name`` may not run as a local model, or ``None`` when it may."""
+    if is_cloud_name(name):
+        return _unfit(name, None)
+    return _unfit(name, fetch_json("/api/show", {"model": name}))
+
+
 @dataclass(frozen=True, slots=True)
 class LocalState:
     version: str | None
-    #: Downloaded models that can call tools (usable as an OpenCode agent).
+    #: Downloaded local models that can call tools (usable as an OpenCode agent).
     tool_models: tuple[str, ...] = ()
-    #: Downloaded models without tool calls (embeddings, plain chat).
+    #: Everything else: no tool calls (embeddings, plain chat) or cloud models.
     other_models: tuple[str, ...] = ()
 
 
@@ -78,8 +108,7 @@ async def local_state() -> LocalState:
     tools: list[str] = []
     other: list[str] = []
     for name, show in zip(names, shows, strict=True):
-        capabilities = (show or {}).get("capabilities") or []
-        (tools if "tools" in capabilities else other).append(name)
+        (other if _unfit(name, show) else tools).append(name)
     return LocalState(str(version.get("version", "?")), tuple(tools), tuple(other))
 
 

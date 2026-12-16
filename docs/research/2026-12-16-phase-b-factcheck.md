@@ -12,7 +12,7 @@ this Windows 11 machine. **Docs** = official vendor page read on 2026-12-16 (may
 | codex | 0.177.4 → **0.178.0** | 0.178.0 | updated 2026-12-16 |
 | agy | 1.5.32 | — | self-updated from 1.5.30 |
 | ollama | 0.40.22 | — | RTX 4050 Laptop, 6 GB VRAM, driver 621.47 |
-| copilot | not installed | `@github/copilot` 1.0.127 | |
+| copilot | 1.0.127 (installed in B.2) | `@github/copilot` 1.0.127 | |
 | opencode | not installed | `opencode-ai` 1.19.6 | |
 
 After the update, `orchestra doctor --deep` passed on claude 2.1.348, codex 0.178.0 and
@@ -73,6 +73,36 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
   `GITHUB_TOKEN` are already stripped by `core/env.py` (`TOKEN` pattern) — keep it so.
 - **Not found:** auth-status command, quota readout in the CLI. `doctor` may have to
   report quota as unknown.
+
+### Verified live (2026-12-16, `copilot` 1.0.127, Copilot Free)
+- **Install:** `npm i -g @github/copilot` (no install scripts) puts the native exe at
+  `node_modules/@github/copilot/node_modules/@github/copilot-win32-x64/copilot.exe`;
+  `copilot` on PATH is only an npm `.ps1`/`.cmd` shim. At run time the exe also unpacks
+  into `%LOCALAPPDATA%\copilot\pkg\win32-x64\<version>\`.
+- **Plan gate:** before Copilot Free was activated on github.com/settings/copilot, a
+  logged-in run printed `Error: Access denied by policy settings` to stderr, exit 1,
+  `premiumRequests: 0` (fixture `copilot_policy_denied.*`).
+- **Stdin without `-p` works:** the prompt piped on stdin runs one non-interactive turn
+  and exits (exit 0, ~9 s). `--output-format json` writes JSONL: `session.start`, …,
+  `assistant.message_delta`, `assistant.message` (`content`, `toolRequests`),
+  `tool.execution_start` / `tool.execution_complete`, `session.usage_checkpoint`,
+  final `{"type":"result","exitCode":…,"usage":{"premiumRequests":…}}` (fixture
+  `copilot_run_ok.jsonl`). Default model `auto` resolved to `mai-code-2-flash`
+  (`session.auto_mode_resolved`); one trivial prompt = 1 premium request,
+  `totalNanoAiu` 131 426 000.
+- **Read-only holds:** with `--deny-tool shell write url memory` the model tried
+  `powershell` and `apply_patch`; both failed with "Permission to run this tool was denied
+  due to the following rules: `shell`/`write`", no file was created, exit 0 (fixture
+  `copilot_readonly_denied.jsonl`).
+- **Useful flags:** `--no-auto-update` (else the CLI may run a newer downloaded build),
+  `--max-ai-credits N` (per-session cap), `--usage-output-file F` (final usage JSON,
+  fixture `copilot_usage_ok.json`), `--no-ask-user`, `--no-custom-instructions`.
+  Never pass: `--trust-folder`, `--share`, `--share-gist`, `--yolo`, `--allow-all*`.
+- **Login:** `copilot login` (browser OAuth) stored the token in the credential store; the
+  OAuth app asks for scopes `repo gist codespace …` — one more reason never to pass
+  `--share-gist`.
+- **Free-plan warning:** every session emits `session.warning` "Third-party MCP servers
+  are disabled by your organization's Copilot policy" — harmless, ignore.
 
 ## OpenCode (steps B.3–B.5)
 - **Docs** describe the **V2** config: `permissions` is an ordered rule list

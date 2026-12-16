@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
-ProviderName = Literal["claude-code", "codex", "antigravity", "manual"]
+_PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def _provider_name(value: str) -> str:
+    """Provider names come from the registry (``providers/registry.py``); stored rows
+    may name a provider that is no longer installed, so only the form is checked."""
+    if not _PROVIDER_NAME.fullmatch(value):
+        raise ValueError(f"invalid provider name {value!r}")
+    return value
+
+
+ProviderName = Annotated[str, AfterValidator(_provider_name)]
 WindowKind = Literal["5h", "weekly", "other"]
 Outcome = Literal[
     "success", "failed", "quota", "auth", "timeout", "invalid-output", "denied", "policy"

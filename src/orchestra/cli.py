@@ -31,6 +31,7 @@ from orchestra.modes.review import ReviewReport, git_diff
 from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
+from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.routing.pools import PoolView, assess
 from orchestra.routing.weights import model_weight
 
@@ -78,16 +79,14 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     doctor.add_argument(
         "--deep", action="store_true", help="also run the read-only canary (spends a little quota)"
     )
-    doctor.add_argument("--provider", action="append", choices=sorted(service.PROVIDER_TYPES))
+    doctor.add_argument("--provider", action="append", choices=sorted(PROVIDER_TYPES))
     doctor.add_argument("--json", action="store_true")
 
     status = commands.add_parser("status", help="show subscription quota of every pool")
     status.add_argument("--json", action="store_true")
 
     ask = commands.add_parser("ask", help="run one task (routed automatically by default)")
-    ask.add_argument(
-        "--provider", default="auto", choices=["auto", *sorted(service.PROVIDER_TYPES)]
-    )
+    ask.add_argument("--provider", default="auto", choices=["auto", *sorted(PROVIDER_TYPES)])
     ask.add_argument("--tier", choices=["quick", "standard", "deep"], help="task difficulty")
     ask.add_argument("--model")
     ask.add_argument("--effort")
@@ -201,7 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         "--exhausted",
         action="append",
         default=[],
-        choices=sorted(set(service.PROVIDER_TYPES) - {"manual"}),
+        choices=sorted(set(PROVIDER_TYPES) - {"manual"}),
         help="deficit scenario: pretend this provider's quota is gone (repeatable)",
     )
     bench.add_argument("--results", type=Path, help="JSONL file (default: in the state dir)")

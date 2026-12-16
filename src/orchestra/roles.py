@@ -12,31 +12,7 @@ from dataclasses import dataclass
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
 from orchestra.providers.base import ProviderError, safe_token
-
-ALIASES: dict[str, ProviderName] = {
-    "claude-code": "claude-code",
-    "claude": "claude-code",
-    "codex": "codex",
-    "openai": "codex",
-    "antigravity": "antigravity",
-    "agy": "antigravity",
-    "gemini": "antigravity",
-}
-
-#: Vendor behind each provider — the critic must come from a different one than the author.
-VENDOR: dict[ProviderName, str] = {
-    "claude-code": "anthropic",
-    "codex": "openai",
-    "antigravity": "google",
-    "manual": "human",
-}
-
-#: Reasonable defaults per provider for answering and reviewing (phase 4 makes this live).
-DEFAULT_MODEL: dict[ProviderName, tuple[str, str | None]] = {
-    "codex": ("gpt-6.2-sol", "medium"),
-    "antigravity": ("gemini-4-neon-medium", None),
-    "claude-code": ("sonnet", "medium"),
-}
+from orchestra.providers.registry import alias_names, provider_type, resolve_alias
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,11 +23,14 @@ class RoleSpec:
 
     @property
     def vendor(self) -> str:
-        return VENDOR[self.provider]
+        """Company behind the provider: a critic must come from a different one."""
+        return provider_type(self.provider).vendor
 
     def with_defaults(self) -> RoleSpec:
-        model, effort = DEFAULT_MODEL.get(self.provider, (None, None))
-        return RoleSpec(self.provider, self.model or model, self.effort or effort)
+        kind = provider_type(self.provider)
+        return RoleSpec(
+            self.provider, self.model or kind.default_model, self.effort or kind.default_effort
+        )
 
     def __str__(self) -> str:
         text: str = self.provider
@@ -66,9 +45,9 @@ def parse_role(spec: str) -> RoleSpec:
     text = spec.strip()
     rest, _, effort = text.partition("@")
     name, _, model = rest.partition(":")
-    provider = ALIASES.get(name.strip().lower())
+    provider = resolve_alias(name)
     if provider is None:
-        raise OrchestraError(f"unknown provider in role {spec!r}; use one of {sorted(ALIASES)}")
+        raise OrchestraError(f"unknown provider in role {spec!r}; use one of {alias_names()}")
     try:
         return RoleSpec(
             provider,

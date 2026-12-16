@@ -84,6 +84,7 @@ class ManualRelay(Provider):
     direct_quota = False
     probe_model = RELAY_MODEL
     human = True
+    vendor = "human"
 
     def __init__(
         self,

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.models import ProviderName
-from orchestra.providers.antigravity import pool_for
+from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.roles import RoleSpec, parse_role
 from orchestra.routing.costmodel import CostEstimate
 from orchestra.routing.pools import PoolState, PoolView
@@ -36,9 +36,8 @@ CostLookup = Callable[[ProviderName, str | None, str | None], CostEstimate | Non
 
 
 def pool_of(role: RoleSpec) -> str:
-    if role.provider == "antigravity":
-        return pool_for(role.model or "")
-    return {"claude-code": "claude", "codex": "codex"}.get(role.provider, role.provider)
+    kind = PROVIDER_TYPES.get(role.provider)
+    return kind.pool_of_model(role.model) if kind is not None else role.provider
 
 
 @dataclass(frozen=True, slots=True)

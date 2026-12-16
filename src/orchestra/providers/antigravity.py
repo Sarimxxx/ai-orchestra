@@ -59,6 +59,13 @@ class Antigravity(Provider):
     direct_quota: ClassVar = True
     probe_model: ClassVar = "gemini-4-hydrogen-low"
     default_model: ClassVar = "gemini-4-neon-medium"
+    vendor: ClassVar = "google"
+    aliases: ClassVar = ("agy", "gemini")
+    overage_hint: ClassVar = "keep Google AI credits off for Antigravity overage"
+
+    @classmethod
+    def pool_of_model(cls, model: str | None) -> str:
+        return pool_for(model or "")
 
     def extra_env(self) -> dict[str, str]:
         return {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}

@@ -20,26 +20,14 @@ from orchestra.core.state import StateStore
 from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
-from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest, TaskResult
+from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.manual import ManualRelay
+from orchestra.providers.registry import PROVIDER_TYPES, section_name
 from orchestra.roles import RoleSpec
 
-PROVIDER_TYPES: Mapping[ProviderName, type[Provider]] = {
-    "claude-code": ClaudeCode,
-    "codex": Codex,
-    "antigravity": Antigravity,
-    "manual": ManualRelay,
-}
 STATE_FILE_NAME = "state.sqlite3"
 RELAY_DIR_NAME = "relay"
 
-#: Overflow billing cannot be checked without reading credentials (ADR 0001), so the user
-#: confirms it once per account (ADR 0002).
-OVERAGE_CHECKLIST: Mapping[ProviderName, str] = {
-    "claude-code": "keep Claude 'usage credits' off (claude.ai → Settings → Usage)",
-    "codex": "keep ChatGPT Business credits / spending controls off for Codex",
-    "antigravity": "keep Google AI credits off for Antigravity overage",
-}
 
 CANARY_FILE = "canary.txt"
 CANARY_EXISTING = "existing.txt"
@@ -102,12 +90,8 @@ class QuotaView:
 
 
 def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
-    return {
-        "claude-code": settings.providers.claude_code,
-        "codex": settings.providers.codex,
-        "antigravity": settings.providers.antigravity,
-        "manual": settings.providers.manual,
-    }[name]
+    section = settings.providers.section(section_name(name))
+    return section if section is not None else ProviderSettings()
 
 
 def build_providers(
@@ -120,6 +104,12 @@ def build_providers(
     unknown = (wanted or set()) - set(PROVIDER_TYPES)
     if unknown:
         raise OrchestraError(f"unknown provider(s): {', '.join(sorted(unknown))}")
+    known_sections = {section_name(name) for name in PROVIDER_TYPES}
+    stray = sorted(set(settings.providers.model_extra or {}) - known_sections)
+    if stray:
+        raise OrchestraError(
+            f"unknown provider section(s) in config: {', '.join(f'[providers.{s}]' for s in stray)}"
+        )
     providers: dict[ProviderName, Provider] = {}
     for name, provider_type in PROVIDER_TYPES.items():
         provider_settings = _settings_for(settings, name)
@@ -155,10 +145,12 @@ async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = Fal
         programs = [p for p in providers.values() if not p.human]
         canaries = await asyncio.gather(*(_canary(p) for p in programs))
         checks += canaries
+    #: Overflow billing cannot be checked without reading credentials (ADR 0001), so the
+    #: user confirms it once per account (ADR 0002).
     checks += [
-        Check(name, "overage", "info", text)
-        for name, text in OVERAGE_CHECKLIST.items()
-        if name in providers
+        Check(name, "overage", "info", provider.overage_hint)
+        for name, provider in providers.items()
+        if provider.overage_hint
     ]
     return checks
 

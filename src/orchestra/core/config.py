@@ -70,10 +70,32 @@ class ManualSettings(ProviderSettings):
 
 
 class Providers(_Section):
+    """One table per provider. Providers registered later (``providers/registry.py``) need
+    no field here: any other ``[providers.<name>]`` table is validated as
+    :class:`ProviderSettings`, and a name no provider claims is an error when providers
+    are built."""
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+    __pydantic_extra__: dict[str, ProviderSettings] = Field(init=False)
+
     claude_code: ClaudeCodeSettings = ClaudeCodeSettings()
     codex: ProviderSettings = ProviderSettings()
     antigravity: ProviderSettings = ProviderSettings()
     manual: ManualSettings = ManualSettings()
+
+    @model_validator(mode="after")
+    def _extra_names(self) -> Providers:
+        for name in self.model_extra or {}:
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name):
+                raise ValueError(f"invalid provider section name {name!r}")
+        return self
+
+    def section(self, name: str) -> ProviderSettings | None:
+        """The settings table ``[providers.<name>]`` (``name`` uses ``_``), if any."""
+        if name in type(self).model_fields:
+            value = getattr(self, name)
+            return value if isinstance(value, ProviderSettings) else None
+        return (self.model_extra or {}).get(name)
 
 
 def _check_role_specs(values: tuple[str, ...]) -> tuple[str, ...]:

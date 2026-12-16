@@ -13,6 +13,18 @@ All notable changes to this project are documented here. The format follows
 - README (EN/RU): "Quick start" replaces "Install", with the PATH fix and `python -m
   orchestra` as a fallback; says plainly that ai-orchestra is a command-line tool.
 
+### Changed — phase 10: flexible foundation
+- Providers live in a registry (`providers/registry.py`): a new agent CLI is one
+  `Provider` subclass that declares its vendor, aliases, default model and effort,
+  overage hint and quota pool. Role parsing, vendor checks, pools, `doctor` and config
+  read those attributes instead of hand-written tables.
+- `[providers.<name>]` accepts a table for any registered provider; a table no provider
+  claims (e.g. a typo such as `[providers.codx]`) is an error instead of being ignored.
+
+### Fixed
+- `--members codex,manual` (documented for the web-chat relay) no longer fails with
+  "unknown provider in role 'manual'".
+
 ## [0.2.0] - 2026-12-16
 
 ### Added — phase 9b: pinned-worker arms

@@ -54,6 +54,10 @@ class ClaudeCode(Provider):
     direct_quota: ClassVar = False
     probe_model: ClassVar = "haiku"
     default_model: ClassVar = "sonnet"
+    default_effort: ClassVar = "medium"
+    vendor: ClassVar = "anthropic"
+    aliases: ClassVar = ("claude",)
+    overage_hint: ClassVar = "keep Claude 'usage credits' off (claude.ai → Settings → Usage)"
 
     async def auth_status(self) -> AuthStatus:
         result = await self.call(["auth", "status"], timeout_s=60)
@@ -83,6 +87,10 @@ class ClaudeCode(Provider):
 
     async def quota(self) -> list[QuotaSnapshot]:
         return []  # only observable as a side effect of a run (rate_limit_event)
+
+    @classmethod
+    def pool_of_model(cls, model: str | None) -> str:  # noqa: ARG003 - one pool for all
+        return POOL
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         args = [

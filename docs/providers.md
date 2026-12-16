@@ -62,3 +62,13 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
 | Check | `claude plugin validate --strict` | `codex debug prompt-input` lists `orchestra:*` skills | `agy plugin validate --strict` |
 | Isolated config | `CLAUDE_CONFIG_DIR` | `CODEX_HOME` (warns under the system temp dir; harmless) | none found |
 | `disable-model-invocation` | honoured | ignored (skill still listed) | — |
+
+## Adding a provider
+1. Write a `Provider` subclass in `src/orchestra/providers/<name>.py`: `name` (lower case,
+   `-` allowed), `binary`, `label`, `vendor`, optional `aliases`, `default_model` /
+   `default_effort`, `overage_hint` and, if its models draw from several quota pools,
+   `pool_of_model`. Implement `auth_status`, `catalog`, `quota`, `build_run`, `parse_run`.
+2. Add it to `_BUILTIN` in `src/orchestra/providers/registry.py`.
+3. Its settings table is `[providers.<name with _>]`; no change to `core/config.py`.
+4. Add fixtures of its real output under `tests/fixtures/cli/` and contract tests, and
+   make `orchestra doctor --deep` pass its read-only canary before it may review code.

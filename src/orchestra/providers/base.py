@@ -160,6 +160,20 @@ class Provider(ABC):
     probe_effort: ClassVar[str | None] = None
     #: A person answering by hand: no binary, no quota, never routed automatically.
     human: ClassVar[bool] = False
+    #: Company behind the models: a critic must come from a different one than the author.
+    vendor: ClassVar[str]
+    #: Other names accepted in role specs (``claude`` → ``claude-code``).
+    aliases: ClassVar[tuple[str, ...]] = ()
+    #: Model and effort used when a request or a role names only the provider.
+    default_model: ClassVar[str | None] = None
+    default_effort: ClassVar[str | None] = None
+    #: What the user must keep switched off so the account cannot bill overflow (ADR 0002).
+    overage_hint: ClassVar[str | None] = None
+
+    @classmethod
+    def pool_of_model(cls, model: str | None) -> str:  # noqa: ARG003 - overrides use it
+        """The quota pool a model draws from; one pool per provider unless overridden."""
+        return cls.name
 
     def __init__(self, settings: ProviderSettings, *, environ: Mapping[str, str] | None = None):
         self.settings = settings

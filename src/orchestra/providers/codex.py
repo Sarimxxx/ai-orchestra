@@ -46,6 +46,10 @@ class Codex(Provider):
     probe_model: ClassVar = "gpt-6-luna"
     probe_effort: ClassVar = "low"
     default_model: ClassVar = "gpt-6.2-sol"
+    default_effort: ClassVar = "medium"
+    vendor: ClassVar = "openai"
+    aliases: ClassVar = ("openai",)
+    overage_hint: ClassVar = "keep ChatGPT Business credits / spending controls off for Codex"
 
     def extra_env(self) -> dict[str, str]:
         extra = {"CODEX_MANAGED_BY_NPM": "1"}

@@ -211,6 +211,10 @@ class Provider(ABC):
     def child_env(self) -> dict[str, str]:
         return build_child_env(self._environ, extra=self.extra_env())
 
+    def run_env(self, request: TaskRequest) -> dict[str, str]:
+        """Environment of one task run; providers override it to tie config to the model."""
+        return self.child_env()
+
     async def call(
         self,
         args: Sequence[str],
@@ -219,10 +223,11 @@ class Provider(ABC):
         cwd: Path | None = None,
         timeout_s: float = 60.0,
         idle_timeout_s: float | None = None,
+        env: dict[str, str] | None = None,
     ) -> ProcessResult:
         spec = ProcessSpec(
             argv=self.executable().argv(*args),
-            env=self.child_env(),
+            env=self.child_env() if env is None else env,
             stdin=stdin,
             cwd=cwd,
             timeout_s=timeout_s,
@@ -247,6 +252,10 @@ class Provider(ABC):
     def is_blocked(self, model_id: str) -> bool:
         lowered = model_id.lower()
         return any(blocked.lower() in lowered for blocked in self.settings.blocked_models)
+
+    def billing_warnings(self) -> list[str]:
+        """Accounts whose billing the user must keep off; ``doctor`` shows each one."""
+        return []
 
     # ----------------------------------------------------------- operations
     async def version(self) -> str:
@@ -275,6 +284,7 @@ class Provider(ABC):
                 cwd=request.cwd,
                 timeout_s=request.timeout_s or self.settings.timeout_s,
                 idle_timeout_s=request.idle_timeout_s or self.settings.idle_timeout_s,
+                env=self.run_env(request),
             )
         parsed = self.parse_run(result, request)
         if parsed.ok and request.json_schema is not None and parsed.structured is None:

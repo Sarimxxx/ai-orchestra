@@ -186,6 +186,25 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
   inline deny is what makes a run read-only. Use all three (two layers each).
 - **Unknown model** → `UnknownError` "Unexpected server error", exit 1, nothing spent.
 
+### Verified live, step B.4 (2026-12-16, `opencode` 1.19.6, free Zen model only)
+- **Hidden title call:** `run --print-logs --log-level DEBUG` shows two streams: `agent=title
+  small=true` and `agent=build`. With a paid-capable provider the small model could bill.
+  `--title <text>` removes the title stream (verified). The run config also sets
+  `small_model` to the task's model and `enabled_providers` to its provider only
+  (`enabled_providers: ["groq"]` with no Groq key lists 0 models, so the key is honoured).
+  V1 ignores unknown config keys silently, so `small_model` is defence in depth only.
+- **No keys stored** (`opencode providers list`: 0 credentials): `opencode models openrouter`
+  → "Provider not found". Other providers appear only after the user runs
+  `opencode providers login`; `*_API_KEY` env vars never reach OpenCode (`core/env.py`).
+- **Catalog (`~/.cache/opencode/models.json`, models.dev):** OpenRouter 370 models, 11 with
+  `:free`, 15 with cost 0 — e.g. `google/lyria-4` lists cost 0 without `:free`, so cost is
+  no proof of free. Groq 13 / Google 36 models list paid prices: their free tiers are free
+  only while billing is off on the account, which we cannot see → opt-in through
+  `allowed_models` plus a `doctor` billing warning. **GitHub Models is not an OpenCode
+  1.19.6 provider** (only `github-copilot`, which is the Copilot plan).
+- **Not yet verified live:** a real OpenRouter `:free`, Groq or Gemini run (needs the
+  user's own key in OpenCode's store).
+
 ## Ollama (step B.5)
 - **Trap (verified):** `ollama list` with no server running **starts the Ollama app** (server
   + UI). `doctor` must probe `GET http://127.0.0.1:11434/api/version` instead and never

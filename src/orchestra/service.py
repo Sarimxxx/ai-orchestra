@@ -227,6 +227,7 @@ async def _provider_checks(provider: Provider) -> list[Check]:
         if provider.settings.blocked_models:
             detail += f"; blocked: {', '.join(provider.settings.blocked_models)}"
         checks.append(Check(name, "models", "ok", detail))
+        checks += [Check(name, "billing", "warn", w) for w in provider.billing_warnings()]
     except OrchestraError as exc:
         checks.append(Check(name, "probe", "fail", str(exc)))
     return checks

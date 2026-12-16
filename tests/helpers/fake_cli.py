@@ -349,7 +349,10 @@ def opencode(scenario: str, args: list[str]) -> int:
         print("1.19.6")
         return 0
     if args == ["models"]:
-        print("opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\nopencode/iceman-free")
+        print(
+            "opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\nopencode/iceman-free\n"
+            "openrouter/z-ai/glm-5.3:free\nopenrouter/google/lyria-4"
+        )
         return 0
     prompt = sys.stdin.read()
     if not prompt:

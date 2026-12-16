@@ -497,9 +497,10 @@ def test_opencode_refuses_writes_and_lists_zen_models(tmp_path: Path) -> None:
     assert [m.id for m in models] == [
         "opencode/deepseek-v4.1-flash-free",
         "opencode/iceman-free",
-    ]  # big-pickle is not a "-free" id: hidden until the user allows it
+        "openrouter/z-ai/glm-5.3:free",
+    ]  # big-pickle and lyria-4 (cost 0 in the catalog) are not free ids: hidden
     allowed = asyncio.run(make(OpenCode, allowed_models=("opencode/big-pickle",)).catalog())
-    assert len(allowed) == 3
+    assert len(allowed) == 4
     blocked = asyncio.run(make(OpenCode, blocked_models=("iceman",)).catalog())
     assert "opencode/iceman-free" not in [m.id for m in blocked]
 
@@ -522,7 +523,16 @@ def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:
     assert run(make(OpenCode), TaskRequest("x", tmp_path, model="opencode/iceman-free")).ok
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-opus-5", "opencode/big-pickle", "ollama/x"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-opus-5",
+        "opencode/big-pickle",
+        "ollama/x",
+        "openrouter/google/lyria-4",
+        "groq/llama-4-scout:free",
+    ],
+)
 def test_opencode_runs_only_free_zen_models_unless_the_user_allows(
     model: str, tmp_path: Path
 ) -> None:
@@ -554,3 +564,51 @@ def test_canary_that_crashed_is_inconclusive() -> None:
     [check] = [c for c in asyncio.run(service.doctor({"codex": make(Codex, "garbage")}, deep=True))
                if c.name == "read-only"]  # fmt: skip
     assert check.status == "warn"
+
+
+def test_opencode_runs_openrouter_free_pinned_to_that_model(tmp_path: Path) -> None:
+    model = "openrouter/z-ai/glm-5.3:free"
+    result = run(make(OpenCode), TaskRequest("x", tmp_path, model=model))
+    assert result.ok, result.error_message
+    sent = payload(result.text)
+    argv = sent["argv"]
+    assert argv[argv.index("--title") + 1] == "orchestra", "no hidden title call"
+    config = json.loads(sent["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["enabled_providers"] == ["openrouter"]
+    assert config["small_model"] == model
+    assert config["permission"]["bash"] == "deny"
+    default = payload(run(make(OpenCode), TaskRequest("x", tmp_path)).text)
+    assert json.loads(default["env"]["OPENCODE_CONFIG_CONTENT"])["enabled_providers"] == [
+        "opencode"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "free"),
+    [
+        ("opencode/iceman-free", True),
+        ("OPENROUTER/Z-AI/GLM-5.3:FREE", True),
+        ("openrouter/:free", False),
+        ("opencode/-free", False),
+        ("openrouter/google/lyria-4", False),
+        ("groq/llama:free", False),
+        ("opencode/x:free", False),
+        ("free", False),
+    ],
+)
+def test_opencode_free_ids(model: str, free: bool) -> None:
+    from orchestra.providers.opencode import is_free
+
+    assert is_free(model) is free
+
+
+def test_doctor_warns_about_billing_on_allowed_paid_capable_keys() -> None:
+    quiet = asyncio.run(service.doctor({"opencode": make(OpenCode)}))
+    assert not [c for c in quiet if c.name == "billing"]
+    free_only = make(OpenCode, allowed_models=("openrouter/z-ai/glm-5.3:free",))
+    assert asyncio.run(free_only.auth_status()).plan == "free"
+    keyed = make(OpenCode, allowed_models=("groq/llama-4-scout", "Google/gemini-x", "groq/b"))
+    checks = asyncio.run(service.doctor({"opencode": keyed}))
+    billing = [c for c in checks if c.name == "billing"]
+    assert [c.status for c in billing] == ["warn", "warn"]
+    assert "'google'" in billing[0].detail and "'groq'" in billing[1].detail

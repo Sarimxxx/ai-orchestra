@@ -16,9 +16,21 @@ Verified on opencode 1.19.6 — OpenCode **V1**; the V2 docs (``permissions`` li
 * ``opencode models`` lists OpenCode Zen models (``opencode/*``) with no login at all.
 * Credentials live in ``~/.local/share/opencode/auth.json``, a plain file: never read.
 * Writing is not wired yet, so workspace-write requests are refused.
-* Only ``opencode/*-free`` models run unless the user file lists more in
-  ``[providers.opencode] allowed_models``: a repository's role spec must never reach a
-  paid key kept in OpenCode's store.
+* Only models free by their id run on their own: ``opencode/*-free`` (Zen) and
+  ``openrouter/*:free``. Anything else (Groq, Gemini API free tier, …) needs the user file's
+  ``[providers.opencode] allowed_models``, and ``doctor`` warns that billing on that key
+  must stay off: a repository's role spec must never reach a paid key kept in OpenCode's
+  store. Catalog ``cost`` is no proof of free (``openrouter/google/lyria-4`` lists 0).
+
+Part 2 (step B.4), verified 2026-12-16:
+
+* ``run`` makes a hidden second call (``agent=title small=true``) on the provider's small
+  model, which could be a paid one; ``--title`` removes that call. The run config also
+  pins ``small_model`` to the task's model and loads only that model's provider
+  (``enabled_providers``).
+* Providers other than Zen appear only once a key sits in OpenCode's store
+  (``opencode providers login``, done by the user); ``*_API_KEY`` variables never reach it.
+* GitHub Models is not an OpenCode 1.19.6 provider.
 """
 
 from __future__ import annotations
@@ -45,27 +57,32 @@ from orchestra.providers.base import (
 
 ZEN_POOL = "opencode-zen"
 FREE_MODEL = "opencode/deepseek-v4.1-flash-free"
-#: V1 config passed inline; it outranks every config file the run can find.
-READ_ONLY_CONFIG = json.dumps(
-    {
-        "autoupdate": False,
-        "permission": {
-            "edit": "deny",
-            "bash": "deny",
-            "webfetch": "deny",
-            "external_directory": "deny",
-        },
-        "tools": {
-            "write": False,
-            "edit": False,
-            "patch": False,
-            "bash": False,
-            "webfetch": False,
-            "task": False,
-        },
+RUN_TITLE = "orchestra"
+_READ_ONLY: dict[str, object] = {
+    "autoupdate": False,
+    "permission": {
+        "edit": "deny",
+        "bash": "deny",
+        "webfetch": "deny",
+        "external_directory": "deny",
     },
-    separators=(",", ":"),
-)
+    "tools": {
+        "write": False,
+        "edit": False,
+        "patch": False,
+        "bash": False,
+        "webfetch": False,
+        "task": False,
+    },
+}
+#: V1 config passed inline; it outranks every config file the run can find.
+READ_ONLY_CONFIG = json.dumps(_READ_ONLY, separators=(",", ":"))
+
+
+def run_config(model: str) -> str:
+    """Read-only config for one run that can reach no model but ``model``."""
+    pinned = {**_READ_ONLY, "enabled_providers": [model.partition("/")[0]], "small_model": model}
+    return json.dumps(pinned, separators=(",", ":"))
 
 
 class OpenCode(Provider):
@@ -76,7 +93,9 @@ class OpenCode(Provider):
     probe_model: ClassVar = FREE_MODEL
     default_model: ClassVar = FREE_MODEL
     vendor: ClassVar = "opencode"
-    overage_hint: ClassVar = "use only free models or keys with billing off (OpenCode Zen: *-free)"
+    overage_hint: ClassVar = (
+        "use only free models (opencode/*-free, openrouter/*:free) or keys with billing off"
+    )
 
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:
@@ -89,14 +108,31 @@ class OpenCode(Provider):
             "OPENCODE_CONFIG_CONTENT": READ_ONLY_CONFIG,
         }
 
+    def run_env(self, request: TaskRequest) -> dict[str, str]:
+        env = self.child_env()
+        env["OPENCODE_CONFIG_CONTENT"] = run_config(
+            request.model or self.default_model or FREE_MODEL
+        )
+        return env
+
     def is_allowed(self, model_id: str) -> bool:
         wanted = model_id.lower()
-        return is_zen_free(wanted) or wanted in (m.lower() for m in self.settings.allowed_models)
+        return is_free(wanted) or wanted in (m.lower() for m in self.settings.allowed_models)
+
+    def billing_warnings(self) -> list[str]:
+        paid_capable = sorted(
+            {m.lower().partition("/")[0] for m in self.settings.allowed_models if not is_free(m)}
+        )
+        return [
+            f"allowed_models use your {provider!r} key in OpenCode's store: keep billing "
+            "off on that account, or a model there can bill you"
+            for provider in paid_capable
+        ]
 
     async def auth_status(self) -> AuthStatus:
-        # OpenCode Zen's free models need no login; keys for other providers (step B.4)
-        # stay in OpenCode's own store, which is never read.
-        only_free = all(is_zen_free(m.lower()) for m in self.settings.allowed_models)
+        # Zen's free models need no login; keys for other providers stay in OpenCode's
+        # own store, which is never read.
+        only_free = all(is_free(m) for m in self.settings.allowed_models)
         return AuthStatus(
             signed_in=True,
             subscription=True,
@@ -124,7 +160,7 @@ class OpenCode(Provider):
         if not self.is_allowed(model):
             raise ProviderError(
                 "policy",
-                f"OpenCode: model {model!r} is not a free Zen model; list it in "
+                f"OpenCode: model {model!r} is not free by its id; list it in "
                 "[providers.opencode] allowed_models of your user config to allow it",
             )
         if request.access != "read-only":
@@ -134,7 +170,7 @@ class OpenCode(Provider):
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         model = request.model or self.default_model or FREE_MODEL
-        args = ["run", "--pure", "--format", "json", "-m", model]
+        args = ["run", "--pure", "--format", "json", "-m", model, "--title", RUN_TITLE]
         if request.effort:
             args += ["--variant", request.effort]
         return args, request.prompt.encode("utf-8")
@@ -190,8 +226,16 @@ class OpenCode(Provider):
 
 def is_zen_free(model_id: str) -> bool:
     """An OpenCode Zen model offered at no cost (``opencode/<name>-free``)."""
-    provider, _, name = model_id.partition("/")
-    return provider == "opencode" and name.endswith("-free")
+    provider, _, name = model_id.lower().partition("/")
+    return provider == "opencode" and len(name) > len("-free") and name.endswith("-free")
+
+
+def is_free(model_id: str) -> bool:
+    """Free by its id alone: Zen ``*-free`` or an OpenRouter ``:free`` variant."""
+    provider, _, name = model_id.lower().partition("/")
+    if provider == "openrouter":
+        return len(name) > len(":free") and name.endswith(":free")
+    return is_zen_free(model_id)
 
 
 def _int(value: object) -> int:

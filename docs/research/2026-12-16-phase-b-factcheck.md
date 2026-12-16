@@ -13,7 +13,7 @@ this Windows 11 machine. **Docs** = official vendor page read on 2026-12-16 (may
 | agy | 1.5.32 | — | self-updated from 1.5.30 |
 | ollama | 0.40.22 | — | RTX 4050 Laptop, 6 GB VRAM, driver 621.47 |
 | copilot | 1.0.127 (installed in B.2) | `@github/copilot` 1.0.127 | |
-| opencode | not installed | `opencode-ai` 1.19.6 | |
+| opencode | 1.19.6 (installed in B.3) | `opencode-ai` 1.19.6 | |
 
 After the update, `orchestra doctor --deep` passed on claude 2.1.348, codex 0.178.0 and
 agy 1.5.32: binaries, logins and quota read; the read-only canary blocked create, edit,
@@ -136,6 +136,25 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
   provider via device OAuth; OpenRouter uses `OPENROUTER_API_KEY` (we strip it; keys must
   live in OpenCode's own store per ADR 0011). `:free` model IDs and GitHub Models: not
   found in the docs read.
+
+### Verified locally (2026-12-16, `opencode` 1.19.6, help and zero-cost commands only)
+- **Install:** `opencode-ai` has a `postinstall.mjs` (read before installing): it picks
+  `opencode-windows-x64` or `-baseline` (AVX2 probe via PowerShell) and copies or
+  hard-links its `bin/opencode.exe` into `opencode-ai/bin/`; on failure it runs
+  `npm install --ignore-scripts` of the platform package into a temp dir. npm 11.20
+  skipped the script (`allowScripts`), yet `bin/opencode.exe` is the full 213 MB binary.
+  Native exe: `node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe`.
+- **`opencode run [message..]`:** prompt is a positional (argv); stdin handling is not in
+  the help → check live. `--format json` = raw JSON events. `--pure` = "run without
+  external plugins" (candidate fix for the `.opencode/plugins` risk; verify it also skips
+  project plugins and whether project `opencode.json` can still loosen permissions).
+  `--auto` auto-approves everything not denied — never pass. No `--standalone` flag in
+  1.19.6: `run` starts its own local server on a random port unless `--attach` is given.
+  `--variant` = reasoning effort.
+- **Free models without any login:** `opencode models` lists 12 OpenCode Zen models
+  (`opencode/*-free`, plus `opencode/big-pickle`) with 0 credentials stored.
+- **Credentials:** `opencode providers list` (alias `auth`) shows the store
+  `~/.local/share/opencode/auth.json` — a plain file. Never read it (invariant 3).
 
 ## Ollama (step B.5)
 - **Trap (verified):** `ollama list` with no server running **starts the Ollama app** (server

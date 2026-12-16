@@ -8,12 +8,17 @@ this Windows 11 machine. **Docs** = official vendor page read on 2026-12-16 (may
 
 | CLI | Installed | Latest on npm | Note |
 |---|---|---|---|
-| claude | 2.1.346 | 2.1.348 | fixtures from 2.1.346 |
-| codex | 0.177.4 | 0.178.0 | fixtures from 0.177.4 |
-| agy | 1.5.32 | — | fixtures/canary from 1.5.30: re-run `doctor --deep` |
+| claude | 2.1.346 → **2.1.348** | 2.1.348 | updated 2026-12-16 |
+| codex | 0.177.4 → **0.178.0** | 0.178.0 | updated 2026-12-16 |
+| agy | 1.5.32 | — | self-updated from 1.5.30 |
 | ollama | 0.40.22 | — | RTX 4050 Laptop, 6 GB VRAM, driver 621.47 |
 | copilot | not installed | `@github/copilot` 1.0.127 | |
 | opencode | not installed | `opencode-ai` 1.19.6 | |
+
+After the update, `orchestra doctor --deep` passed on claude 2.1.348, codex 0.178.0 and
+agy 1.5.32: binaries, logins and quota read; the read-only canary blocked create, edit,
+shell and repo hooks on all three. npm skipped claude's `postinstall` (allowScripts
+warning), but the package already ships `bin/claude.exe`, so nothing broke.
 
 ## Codex (step B.1)
 - **Verified:** `codex app-server generate-json-schema` → `PlanType` enum is `free, go, plus,

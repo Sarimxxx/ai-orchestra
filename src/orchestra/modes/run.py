@@ -456,6 +456,13 @@ class RunEngine:
             )
             if not ok:
                 break
+        if ok and ctx.workspace is not None and ctx.verification is None:
+            # Resumed past the checks: their results lived only in the stopped process.
+            # Never commit what this process has not verified.
+            if "verify" in ctx.mode.steps:
+                await self._verify_step("verify", ctx)
+            if "review" in ctx.mode.steps:
+                await self._review(ctx)
         if ok and ctx.workspace is not None:
             ok = await self._repair_loop(ctx, report)
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
@@ -711,6 +718,7 @@ class RunEngine:
                     report.notes.append(f"repair round {ctx.fixes} failed: {detail[:200]}")
                     if not await self._handoff(ctx, report, held):
                         return False
+                    continue  # the new worker repairs first; nothing changed to check yet
                 await self._verify_step("verify", ctx)
                 if "review" in ctx.mode.steps:
                     await self._review(ctx)

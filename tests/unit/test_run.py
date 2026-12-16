@@ -722,3 +722,19 @@ def test_plan_gate_shows_no_terminal_escapes() -> None:
     assert "x" * 5000 in "\n".join(
         cli._render_plan(plan.model_copy(update={"summary": "x" * 5000}))
     )
+
+
+def test_resume_checks_again_before_it_commits(tmp_path: Path, repo: Path) -> None:
+    # audit R1: the first process stopped after its repair rounds with failing tests
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=1, handoff=False)
+    assert report.status == "failed"
+    assert [s for _i, k, s, _d in store.steps(report.run_id or 0) if k == "verify"] == ["done"]
+    providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    engine = RunEngine(settings(tmp_path, max_fixes=1), providers, store)
+    resumed = asyncio.run(engine.resume(report.run_id or 0))
+    assert resumed.verification is not None, "the checks ran again in this process"
+    assert not resumed.verification.passed
+    # its repair rounds are used up: it fails honestly instead of committing broken code
+    assert resumed.status == "failed" and resumed.commit is None, resumed.notes
+    assert git(repo, "log", "--oneline", resumed.branch or "").count("\n") == 0
+    store.close()

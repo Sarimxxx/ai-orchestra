@@ -8,6 +8,7 @@ reviews and merges the branch themselves.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -30,6 +31,26 @@ JUNK_PATHSPECS = (
     ":(exclude,glob)**/.mypy_cache/**",
     ":(exclude,glob)**/.ruff_cache/**",
     ":(exclude,glob)**/node_modules/**",
+)
+#: Where the user's toolchains live (no credentials): kept for verification commands so a
+#: custom JAVA_HOME or CARGO_HOME still works. The env deny pass applies on top.
+TOOLCHAIN_VARS = (
+    "JAVA_HOME",
+    "MAVEN_HOME",
+    "M2_HOME",
+    "GRADLE_HOME",
+    "GRADLE_USER_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "GOPROXY",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "DOTNET_ROOT",
+    "NUGET_PACKAGES",
+    "DENO_DIR",
+    "BUN_INSTALL",
 )
 _SLUG = re.compile(r"[^a-z0-9]+")
 
@@ -130,15 +151,79 @@ class VerifyResult:
         return self.returncode == 5 or "no tests ran" in self.log
 
 
+#: JavaScript lockfiles and the package manager that owns each, checked in this order.
+_JS_LOCKFILES = (
+    ("bun.lock", "bun"),
+    ("bun.lockb", "bun"),
+    ("pnpm-lock.yaml", "pnpm"),
+    ("yarn.lock", "yarn"),
+    ("package-lock.json", "npm"),
+)
+_JS_MANAGERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+
+
 async def detect_commands(workspace_path: Path, repo: Path) -> list[list[str]]:
-    """Best-effort default: pytest for Python projects (with the user's local venv)."""
+    """Best-effort defaults from the markers at the project root, one check per toolchain.
+
+    Only bare tool names are returned (resolved later on PATH by :func:`_resolve_argv`),
+    except the Python interpreter from :func:`project_python`. Project-local launchers
+    (``gradlew``, ``mvnw``, ``node_modules/.bin``) are never used: they ship with the
+    repository, so the repository would choose what executes.
+    """
+    root = workspace_path
+    commands: list[list[str]] = []
     if any(
-        (workspace_path / name).exists()
-        for name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
+        (root / name).exists() for name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
     ):
         python = await project_python(repo)
-        return [[str(python), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]]
-    return []
+        commands.append([str(python), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"])
+    if any((root / name).is_file() for name in ("deno.json", "deno.jsonc")):
+        commands.append(["deno", "test"])
+    elif (js := _js_command(root)) is not None:
+        commands.append(js)
+    if (root / "Cargo.toml").is_file():
+        commands.append(["cargo", "test"])
+    if (root / "go.mod").is_file():
+        commands.append(["go", "test", "./..."])
+    if _has_dotnet_project(root):
+        commands.append(["dotnet", "test"])  # finds the single solution/project itself
+    if (root / "pom.xml").is_file():
+        commands.append(["mvn", "-B", "test"])
+    elif any(
+        (root / name).is_file()
+        for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+    ):
+        commands.append(["gradle", "test"])
+    return commands
+
+
+def _js_command(root: Path) -> list[str] | None:
+    """``<manager> test`` when ``package.json`` defines a real ``test`` script."""
+    try:
+        manifest = json.loads((root / "package.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    scripts = manifest.get("scripts")
+    test = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(test, str) or not test.strip() or "no test specified" in test:
+        return None  # absent, or the placeholder that `npm init` writes
+    manager = next((tool for lock, tool in _JS_LOCKFILES if (root / lock).is_file()), None)
+    if manager is None:
+        declared = manifest.get("packageManager")
+        name = declared.split("@", 1)[0] if isinstance(declared, str) else ""
+        manager = name if name in _JS_MANAGERS else "npm"
+    # `bun test` is Bun's own test runner; the package's script needs `bun run test`.
+    return ["bun", "run", "test"] if manager == "bun" else [manager, "test"]
+
+
+def _has_dotnet_project(root: Path) -> bool:
+    suffixes = {".sln", ".slnx", ".csproj", ".fsproj", ".vbproj"}
+    try:
+        return any(entry.is_file() and entry.suffix.lower() in suffixes for entry in root.iterdir())
+    except OSError:
+        return False
 
 
 async def project_python(repo: Path) -> Path:
@@ -177,7 +262,23 @@ def which_on_path(name: str, environ: dict[str, str] | None = None) -> Path | No
     return None
 
 
-def _resolve_argv(command: Sequence[str], forbidden_roots: Sequence[Path]) -> tuple[str, ...]:
+#: npm-installed launchers on Windows are ``.cmd`` scripts, which ``run_process`` refuses
+#: (they run through cmd.exe). The same tool runs as ``node.exe`` plus the package's
+#: JavaScript entry point, found next to the shim.
+_NODE_ENTRY_POINTS: dict[str, tuple[str, ...]] = {
+    "npm": ("node_modules", "npm", "bin", "npm-cli.js"),
+    "pnpm": ("node_modules", "pnpm", "bin", "pnpm.cjs"),
+    "yarn": ("node_modules", "yarn", "bin", "yarn.js"),
+}
+
+
+def _resolve_argv(
+    command: Sequence[str],
+    forbidden_roots: Sequence[Path],
+    *,
+    environ: dict[str, str] | None = None,
+    windows: bool = sys.platform == "win32",
+) -> tuple[str, ...]:
     """Absolute path of the program.
 
     Bare names are searched on PATH only — never in the current or the repository's
@@ -190,14 +291,43 @@ def _resolve_argv(command: Sequence[str], forbidden_roots: Sequence[Path]) -> tu
     head = Path(command[0])
     if head.is_absolute():
         return (str(head), *command[1:])
-    found = which_on_path(command[0])
+    found = which_on_path(command[0], environ)
     if found is None:
         raise OrchestraError(f"verification command not found on PATH: {command[0]!r}")
-    resolved = Path(found).resolve()
+    _refuse_inside(found, forbidden_roots)
+    if windows and found.suffix.lower() != ".exe":
+        return _node_script_argv(command, found, forbidden_roots, environ)
+    return (str(found), *command[1:])
+
+
+def _refuse_inside(path: Path, forbidden_roots: Sequence[Path]) -> None:
+    resolved = path.resolve()
     for root in forbidden_roots:
         if resolved.is_relative_to(root.resolve()):
             raise OrchestraError(f"refusing to run {resolved}: it lives inside the repository")
-    return (str(found), *command[1:])
+
+
+def _node_script_argv(
+    command: Sequence[str],
+    shim: Path,
+    forbidden_roots: Sequence[Path],
+    environ: dict[str, str] | None,
+) -> tuple[str, ...]:
+    """``npm.cmd test`` → ``node.exe …/npm-cli.js test``; other scripts are refused."""
+    entry = _NODE_ENTRY_POINTS.get(shim.stem.lower())
+    script = shim.parent.joinpath(*entry) if entry else None
+    # Like npm.cmd itself: a node.exe next to the shim first, then the one on PATH.
+    beside = shim.parent / "node.exe"
+    node = beside if beside.is_file() else which_on_path("node", environ)
+    if script is None or not script.is_file() or node is None or node.suffix.lower() != ".exe":
+        raise OrchestraError(
+            f"{shim.name} is a script that Windows runs through cmd.exe, and ai-orchestra "
+            "launches native programs only; set [verify] commands in your user config to a "
+            "native program (an absolute path to its .exe)"
+        )
+    _refuse_inside(node, forbidden_roots)
+    _refuse_inside(script, forbidden_roots)
+    return (str(node), str(script), *command[1:])
 
 
 async def verify(
@@ -222,7 +352,8 @@ async def verify(
                 "PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}",
                 "PYTHONPYCACHEPREFIX": pycache,
                 "PYTHONDONTWRITEBYTECODE": "1",
-            }
+            },
+            passthrough=TOOLCHAIN_VARS,
         )
         return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
 

@@ -20,6 +20,13 @@ All notable changes to this project are documented here. The format follows
   read those attributes instead of hand-written tables.
 - `[providers.<name>]` accepts a table for any registered provider; a table no provider
   claims (e.g. a typo such as `[providers.codx]`) is an error instead of being ignored.
+- Verification detects more than pytest: `npm`/`pnpm`/`yarn`/`bun` (only for a real
+  `scripts.test`, manager from the lockfile), `deno test`, `cargo test`, `go test ./...`,
+  `dotnet test`, Maven and Gradle; a polyglot repository gets one check per toolchain.
+  Project launchers (`gradlew`, `mvnw`, `node_modules/.bin`) are never run. On Windows an
+  `npm.cmd`/`pnpm.cmd`/`yarn.cmd` shim runs as `node.exe` plus the package's entry script;
+  other `.cmd`/`.bat` tools stop with a hint to set `[verify] commands`. Toolchain paths
+  (`JAVA_HOME`, `CARGO_HOME`, `GOPATH`, …) reach verification commands.
 
 ### Fixed
 - `--members codex,manual` (documented for the web-chat relay) no longer fails with

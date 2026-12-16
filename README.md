@@ -21,15 +21,44 @@ orchestra run --mode fix "average() crashes on [1, 2, 3]"   # failing test → f
 orchestra bench --smoke              # orchestrator vs single agents, hidden tests
 ```
 
-## Install
+## Quick start (Windows)
 
-You need Python 3.11+, git, and the CLIs you want to use (`claude`, `codex`, `agy`),
-installed and logged in with your own subscription.
+ai-orchestra is a command-line tool: there is no window or web app. You use it from
+PowerShell, or from inside Claude Code, Codex and Antigravity through the
+[plugin](#use-it-from-claude-code-codex-or-antigravity).
+
+**1. Prerequisites.** [Python 3.11+](https://www.python.org/downloads/) (tick "Add
+python.exe to PATH"), [git](https://git-scm.com/download/win), and at least one of
+`claude`, `codex`, `agy`, installed and logged in with your own subscription.
+
+**2. Install** with one line in PowerShell (no admin rights needed):
 
 ```powershell
-python -m pip install "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
-orchestra doctor          # checks binaries and logins; spends no quota
+irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 ```
+
+The [installer](install.ps1) checks Python and git, installs ai-orchestra for your user,
+puts the `orchestra` command on your PATH and lists the agent CLIs it found. Prefer to read
+it first? Download it, then run `powershell -ExecutionPolicy Bypass -File install.ps1`.
+
+**3. Open a new PowerShell window** (so it sees the new PATH) and check:
+
+```powershell
+orchestra doctor          # binaries and logins; spends no quota
+orchestra status          # how much of each subscription window is left
+orchestra ask --tier quick "Explain this repository in one paragraph"
+```
+
+<details><summary>Manual install, and "orchestra is not recognized"</summary>
+
+```powershell
+python -m pip install --user "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
+```
+
+If PowerShell then says `orchestra` is not recognized, pip put it in a folder that is not on
+your PATH (pip's warning names it). Either run the installer above, which fixes PATH, or use
+`python -m orchestra ...` instead of `orchestra ...`: it always works.
+</details>
 
 ## How a run works
 

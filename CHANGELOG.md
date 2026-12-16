@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `install.ps1`: one-line Windows installer (`irm .../install.ps1 | iex`) that checks Python
+  and git, installs for the current user, puts `orchestra` on the user PATH and lists the
+  agent CLIs it finds.
+- README (EN/RU): "Quick start" replaces "Install", with the PATH fix and `python -m
+  orchestra` as a fallback; says plainly that ai-orchestra is a command-line tool.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added — phase 9b: pinned-worker arms

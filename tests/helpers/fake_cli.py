@@ -1,4 +1,4 @@
-"""Fake ``claude`` / ``codex`` / ``agy`` for end-to-end tests without network or quota.
+"""Fake ``claude`` / ``codex`` / ``agy`` / ``copilot`` for end-to-end tests (no network, no quota).
 
 Usage (as an executable override): ``python fake_cli.py <provider> <scenario> <real args...>``
 
@@ -304,9 +304,49 @@ def agy(scenario: str, args: list[str]) -> int:
     return 0
 
 
+def copilot(scenario: str, args: list[str]) -> int:
+    if args == ["--version"]:
+        print("GitHub Copilot CLI 1.0.127.")
+        return 0
+    prompt = sys.stdin.read()
+    if scenario == "hang":
+        time.sleep(600)
+    if scenario == "leaky":
+        maybe_leak()
+    emit({"type": "session.start", "data": {"copilotVersion": "1.0.127"}})
+    if scenario in ("quota", "auth"):
+        message = {
+            "quota": "You've hit your rate limit. Please wait.",
+            "auth": "Error: Access denied by policy settings",
+        }[scenario]
+        print(message, file=sys.stderr)
+        emit({"type": "result", "exitCode": 1, "usage": {"premiumRequests": 0}})
+        return 1
+    if scenario == "garbage":
+        return 0
+    model = "mai-code-2-flash"
+    emit({"type": "session.auto_mode_resolved", "data": {"chosenModel": model}})
+    content = echo_payload(args, prompt)
+    emit(
+        {
+            "type": "assistant.message",
+            "data": {"model": model, "content": content, "outputTokens": 3},
+        }
+    )
+    emit(
+        {
+            "type": "session.usage_checkpoint",
+            "data": {"totalNanoAiu": 1000, "totalPremiumRequests": 1},
+        }
+    )
+    emit({"type": "result", "exitCode": 0, "usage": {"premiumRequests": 1}})
+    return 0
+
+
 def main() -> int:
     provider, scenario, *args = sys.argv[1:]
-    return {"claude": claude, "codex": codex, "agy": agy}[provider](scenario, args)
+    handlers = {"claude": claude, "codex": codex, "agy": agy, "copilot": copilot}
+    return handlers[provider](scenario, args)
 
 
 if __name__ == "__main__":

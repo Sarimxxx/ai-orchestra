@@ -66,6 +66,7 @@ _COMMON_ALLOW = frozenset(
         "REQUESTS_CA_BUNDLE",
         # where the official CLIs keep their own state (never read by us)
         "CODEX_HOME",
+        "COPILOT_HOME",
         "CLAUDE_CONFIG_DIR",
     }
 )

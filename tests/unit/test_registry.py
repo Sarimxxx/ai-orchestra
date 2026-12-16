@@ -67,7 +67,7 @@ def toy() -> Iterator[type[Provider]]:
 
 
 def test_builtin_providers_are_registered() -> None:
-    assert set(PROVIDER_TYPES) == {"claude-code", "codex", "antigravity", "manual"}
+    assert set(PROVIDER_TYPES) == {"claude-code", "codex", "antigravity", "copilot", "manual"}
     assert resolve_alias("Claude") == "claude-code"
     assert resolve_alias("agy") == resolve_alias("gemini") == "antigravity"
     assert resolve_alias("nope") is None

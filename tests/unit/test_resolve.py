@@ -135,3 +135,19 @@ def test_posix_uses_path_then_local_bin(tmp_path: Path) -> None:
 def test_posix_not_found_lists_locations(tmp_path: Path) -> None:
     with pytest.raises(ExecutableNotFoundError, match=r"\.local"):
         resolve_executable("agy", environ={"PATH": "", "HOME": str(tmp_path)})
+
+
+def test_npm_shim_maps_to_native_copilot(tmp_path: Path) -> None:
+    """@github/copilot 1.0.127: the exe sits at the root of the platform package."""
+    npm = tmp_path / "npm"
+    touch(npm / "copilot.ps1")
+    touch(
+        npm.joinpath(
+            "node_modules", "@github", "copilot", "node_modules", "@github",
+            "copilot-win32-x64", "copilot.exe",
+        )
+    )  # fmt: skip
+    exe = resolve_executable("copilot", environ={"PATH": str(npm)}, windows=True)
+    assert exe.path.name == "copilot.exe"
+    assert exe.via == "npm-shim"
+    assert "copilot-win32-x64" in exe.path.parts

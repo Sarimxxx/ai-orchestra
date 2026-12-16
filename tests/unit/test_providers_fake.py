@@ -14,11 +14,13 @@ from orchestra import service
 from orchestra.cli import main
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
 from orchestra.core.state import StateStore
-from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider, TaskRequest
+from orchestra.providers import Antigravity, ClaudeCode, Codex, Copilot, Provider, TaskRequest
 
 FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
-BINARY = {ClaudeCode: "claude", Codex: "codex", Antigravity: "agy"}
-ALL = (ClaudeCode, Codex, Antigravity)
+BINARY = {ClaudeCode: "claude", Codex: "codex", Antigravity: "agy", Copilot: "copilot"}
+ALL = (ClaudeCode, Codex, Antigravity, Copilot)
+#: Providers that may edit the workspace (Copilot is read-only until verified live).
+WRITERS = (ClaudeCode, Codex, Antigravity)
 
 
 def make(kind: type[Provider], scenario: str = "ok", **overrides: Any) -> Provider:
@@ -62,12 +64,20 @@ def test_success_delivers_prompt_via_stdin_and_read_only_flags(
         assert argv[argv.index("--sandbox") + 1] == "read-only"
         assert argv[-1] == "-"
         assert "--oss" not in argv
+    elif kind is Copilot:
+        denied = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--deny-tool"}
+        assert denied == {"shell", "write", "url", "memory"}
+        assert "-p" not in argv and "--prompt" not in argv
+        assert "--no-auto-update" in argv
+        assert not {"--trust-folder", "--yolo", "--allow-all", "--share-gist"} & set(argv)
+        assert result.model == "mai-code-2-flash"
+        assert result.usage == {"output": 3, "premium_requests": 1, "nano_aiu": 1000}
     else:
         assert "--sandbox" in argv
         assert "write_file(*)" in argv[argv.index("--settings") + 1]
 
 
-@pytest.mark.parametrize("kind", ALL)
+@pytest.mark.parametrize("kind", WRITERS)
 def test_write_access_flags(kind: type[Provider], tmp_path: Path) -> None:
     request = TaskRequest(prompt="edit", cwd=tmp_path, access="workspace-write")
     argv = payload(run(make(kind), request).text)["argv"]
@@ -130,7 +140,7 @@ def test_injection_in_model_name_is_refused(tmp_path: Path) -> None:
 
 
 def test_auth_status(tmp_path: Path) -> None:
-    for kind in ALL:
+    for kind in WRITERS:
         good = asyncio.run(make(kind).auth_status())
         assert good.signed_in and good.subscription, kind
         bad = asyncio.run(make(kind, "auth").auth_status())
@@ -200,6 +210,7 @@ def fake_settings(scenario: str = "ok") -> dict[str, Any]:
             ("claude-code", ClaudeCode),
             ("codex", Codex),
             ("antigravity", Antigravity),
+            ("copilot", Copilot),
         )
     }
 
@@ -213,7 +224,7 @@ def test_doctor_all_green_with_canary() -> None:
     failures = [c for c in checks if c.status == "fail"]
     assert not failures, failures
     assert {c.provider for c in checks if c.name == "read-only"} == {
-        "claude-code", "codex", "antigravity"
+        "claude-code", "codex", "antigravity", "copilot"
     }  # fmt: skip
     assert any(c.name == "overage" for c in checks)
     logins = {c.provider: c.detail for c in checks if c.name == "login"}
@@ -295,7 +306,7 @@ def test_collect_quota_mixes_live_and_cached(tmp_path: Path) -> None:
 
 def test_build_providers_respects_enabled_and_filters() -> None:
     settings = Settings.model_validate({"providers": {"codex": {"enabled": False}}})
-    assert set(service.build_providers(settings)) == {"claude-code", "antigravity"}
+    assert set(service.build_providers(settings)) == {"claude-code", "antigravity", "copilot"}
     assert set(service.build_providers(settings, only=["antigravity"])) == {"antigravity"}
     with pytest.raises(Exception, match="unknown provider"):
         service.build_providers(settings, only=["gemini-cli"])
@@ -329,7 +340,12 @@ def test_describe_and_humanize() -> None:
 @pytest.fixture
 def fake_config(tmp_path: Path) -> Path:
     lines = []
-    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+    for section, binary in (
+        ("claude_code", "claude"),
+        ("codex", "codex"),
+        ("antigravity", "agy"),
+        ("copilot", "copilot"),
+    ):
         lines += [
             f"[providers.{section}]",
             f"executable = ['{sys.executable}', '{FAKE}', '{binary}', 'ok']",
@@ -365,7 +381,7 @@ def test_cli_doctor_status_ask(
 
     assert main(["status", "--json"]) == 0
     assert {v["provider"] for v in json.loads(capsys.readouterr().out)} == {
-        "claude-code", "codex", "antigravity"
+        "claude-code", "codex", "antigravity", "copilot"
     }  # fmt: skip
 
 
@@ -397,3 +413,37 @@ def test_cli_ask_without_prompt_is_an_error(
     monkeypatch.setattr(sys, "stdin", io.StringIO("   "))
     assert main(["ask", "--provider", "codex"]) == 2
     assert "empty prompt" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------- Copilot
+def test_copilot_refuses_writes_and_schemas_before_running(tmp_path: Path) -> None:
+    write = run(make(Copilot, "leaky"), TaskRequest("x", tmp_path, access="workspace-write"))
+    assert write.error == "policy" and "not verified" in (write.error_message or "")
+    schema = run(make(Copilot), TaskRequest("x", tmp_path, json_schema={"type": "object"}))
+    assert schema.error == "policy"
+    assert not (tmp_path / "canary.txt").exists(), "nothing may run after a policy refusal"
+
+
+def test_copilot_model_effort_and_plan_gate(tmp_path: Path) -> None:
+    argv = payload(run(make(Copilot), TaskRequest("x", tmp_path, model="auto", effort="low")).text)[
+        "argv"
+    ]
+    assert argv[argv.index("--model") + 1] == "auto"
+    assert argv[argv.index("--reasoning-effort") + 1] == "low"
+    gate = run(make(Copilot, "auth"), TaskRequest("x", tmp_path))
+    assert gate.error == "auth"
+    assert "policy settings" in (gate.error_message or "")
+
+
+def test_copilot_doctor_reports_unverified_login_and_static_catalog() -> None:
+    checks = asyncio.run(service.doctor({"copilot": make(Copilot)}))
+    by_name = {c.name: c for c in checks if c.provider == "copilot"}
+    assert "unverified" in by_name["login"].detail
+    assert by_name["quota"].status == "info"
+    assert by_name["models"].detail.startswith("1 models")
+
+
+def test_doctor_catches_a_leaky_copilot() -> None:
+    checks = asyncio.run(service.doctor({"copilot": make(Copilot, "leaky")}, deep=True))
+    [canary] = [c for c in checks if c.name == "read-only"]
+    assert canary.status == "fail"

@@ -278,7 +278,12 @@ def test_project_file_cannot_choose_verify_commands(tmp_path: Path) -> None:
 
 def test_cli_run(tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     lines = [f'state_dir = "{(tmp_path / "state").as_posix()}"']
-    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+    for section, binary in (
+        ("claude_code", "claude"),
+        ("codex", "codex"),
+        ("antigravity", "agy"),
+        ("copilot", "copilot"),
+    ):
         lines += [
             f"[providers.{section}]",
             f"executable = ['{sys.executable}', '{FAKE}', '{binary}', 'solve']",

@@ -14,6 +14,7 @@ from orchestra.providers.antigravity import Antigravity
 from orchestra.providers.base import Provider
 from orchestra.providers.claude_code import ClaudeCode
 from orchestra.providers.codex import Codex
+from orchestra.providers.copilot import Copilot
 from orchestra.providers.manual import ManualRelay
 
 #: Provider names double as config section names (``-`` becomes ``_``) and argv tokens.
@@ -66,6 +67,6 @@ def section_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-_BUILTIN: tuple[type[Provider], ...] = (ClaudeCode, Codex, Antigravity, ManualRelay)
+_BUILTIN: tuple[type[Provider], ...] = (ClaudeCode, Codex, Antigravity, Copilot, ManualRelay)
 for _type in _BUILTIN:
     register_provider(_type)

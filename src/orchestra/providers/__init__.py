@@ -12,12 +12,14 @@ from orchestra.providers.base import (
 )
 from orchestra.providers.claude_code import ClaudeCode
 from orchestra.providers.codex import Codex
+from orchestra.providers.copilot import Copilot
 
 __all__ = [
     "Antigravity",
     "AuthStatus",
     "ClaudeCode",
     "Codex",
+    "Copilot",
     "ModelInfo",
     "Provider",
     "ProviderError",

@@ -10,7 +10,14 @@ import pytest
 
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings
 from orchestra.core.process import ProcessResult
-from orchestra.providers import Antigravity, ClaudeCode, Codex, ProviderError, TaskRequest
+from orchestra.providers import (
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    Copilot,
+    ProviderError,
+    TaskRequest,
+)
 from orchestra.providers.antigravity import (
     READ_ONLY_SETTINGS,
     credit_warnings,
@@ -20,6 +27,7 @@ from orchestra.providers.antigravity import (
 from orchestra.providers.base import classify_failure, iter_json_lines, plan_kind, safe_token
 from orchestra.providers.claude_code import quota_from_rate_info
 from orchestra.providers.codex import overage_warnings, parse_catalog, quota_from_rate_limits
+from orchestra.providers.copilot import classify as copilot_classify
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "cli"
 REQUEST = TaskRequest(prompt="Reply OK", cwd=Path())
@@ -286,3 +294,66 @@ def test_agy_credits_report() -> None:
 def test_agy_credits_unreadable_is_a_warning_not_silence(text: str) -> None:
     [warning] = credit_warnings(text)
     assert "could not read" in warning
+
+
+# --------------------------------------------------------------------- Copilot
+def test_copilot_run_success() -> None:
+    result = Copilot(ProviderSettings()).parse_run(captured("copilot_run_ok.jsonl"), REQUEST)
+    assert result.ok, result.error_message
+    assert result.text == "PONG"
+    assert result.model == "mai-code-2-flash"
+    assert result.usage == {"output": 6, "premium_requests": 1, "nano_aiu": 131426000}
+    assert not result.warnings
+
+
+def test_copilot_read_only_denials_are_warnings_when_it_still_answers() -> None:
+    result = Copilot(ProviderSettings()).parse_run(
+        captured("copilot_readonly_denied.jsonl"), REQUEST
+    )
+    assert result.ok
+    assert result.text.startswith("BLOCKED")
+    assert result.warnings == ("copilot was denied: powershell, apply_patch",)
+
+
+def test_copilot_denials_without_an_answer_fail_read_only() -> None:
+    lines = [
+        line
+        for line in (FIXTURES / "copilot_readonly_denied.jsonl").read_text("utf-8").splitlines()
+        if '"phase":"final_answer"' not in line.replace(" ", "")
+    ]
+    result = Copilot(ProviderSettings()).parse_run(
+        ProcessResult(("x.exe",), 0, "\n".join(lines).encode(), b"", 1.0), REQUEST
+    )
+    assert not result.ok
+    assert result.error == "denied"
+
+
+def test_copilot_plan_gate_is_an_auth_error() -> None:
+    stderr = (FIXTURES / "copilot_policy_denied.stderr.txt").read_bytes()
+    process = ProcessResult(
+        ("x.exe",),
+        1,
+        (FIXTURES / "copilot_policy_denied.jsonl").read_bytes(),
+        stderr,
+        1.0,
+    )
+    result = Copilot(ProviderSettings()).parse_run(process, REQUEST)
+    assert not result.ok
+    assert result.error == "auth"
+    assert result.usage["premium_requests"] == 0
+
+
+@pytest.mark.parametrize(
+    ("message", "kind"),
+    [
+        ("You've hit the rate limit for this model.", "quota"),
+        ("You've hit your session rate limit.", "quota"),
+        ("You've reached your weekly rate limit.", "quota"),
+        ("Copilot received too many requests from your account in a short time", "quota"),
+        ("Plan: 100% used, resets 2027-01-01", "quota"),
+        ("Error: Access denied by policy settings", "auth"),
+        ("something else broke", "failed"),
+    ],
+)
+def test_copilot_error_messages(message: str, kind: str) -> None:
+    assert copilot_classify(message) == kind

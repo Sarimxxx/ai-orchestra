@@ -22,15 +22,46 @@ orchestra run --mode fix "average() падает на [1, 2, 3]"   # падаю�
 orchestra bench --smoke              # оркестр против одиночных агентов, скрытые тесты
 ```
 
-## Установка
+## Быстрый старт (Windows)
 
-Нужны Python 3.11+, git и те CLI, которыми вы хотите пользоваться (`claude`, `codex`,
-`agy`), установленные и залогиненные в вашу подписку.
+ai-orchestra — консольная программа: окна или веб-приложения у неё нет. Ею пользуются из
+PowerShell или прямо внутри Claude Code, Codex и Antigravity через
+[плагин](#использование-из-claude-code-codex-и-antigravity).
+
+**1. Что нужно заранее.** [Python 3.11+](https://www.python.org/downloads/) (при установке
+отметьте «Add python.exe to PATH»), [git](https://git-scm.com/download/win) и хотя бы один из
+`claude`, `codex`, `agy`, установленный и залогиненный в вашу подписку.
+
+**2. Установка** одной строкой в PowerShell (права администратора не нужны):
 
 ```powershell
-python -m pip install "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
-orchestra doctor          # проверяет бинарники и логины; лимиты не тратит
+irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 ```
+
+[Установщик](install.ps1) проверяет Python и git, ставит ai-orchestra для вашего
+пользователя, добавляет команду `orchestra` в PATH и показывает, какие CLI агентов найдены.
+Хотите сначала прочитать его? Скачайте файл и запустите
+`powershell -ExecutionPolicy Bypass -File install.ps1`.
+
+**3. Откройте новое окно PowerShell** (чтобы оно увидело новый PATH) и проверьте:
+
+```powershell
+orchestra doctor          # бинарники и логины; лимиты не тратит
+orchestra status          # сколько осталось в окне каждой подписки
+orchestra ask --tier quick "Объясни этот репозиторий одним абзацем"
+```
+
+<details><summary>Ручная установка и ошибка «orchestra не распознано»</summary>
+
+```powershell
+python -m pip install --user "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
+```
+
+Если после этого PowerShell пишет, что имя `orchestra` не распознано, значит pip положил
+команду в папку, которой нет в PATH (её путь есть в предупреждении pip). Запустите
+установщик выше, он исправит PATH, или пишите `python -m orchestra ...` вместо
+`orchestra ...`: так работает всегда.
+</details>
 
 ## Как проходит запуск
 

@@ -1,0 +1,101 @@
+# ai-orchestra installer for Windows (PowerShell 5.1 or 7).
+#
+#   irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
+#
+# or, after reading it:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Ref v0.2.0]
+#
+# What it does: checks Python 3.11+ and git, installs ai-orchestra for the current user
+# with pip, puts pip's user Scripts folder on the user PATH (only if it is missing) and
+# tells you which agent CLIs it found. It needs no admin rights and reads no credentials.
+# Keep this file ASCII: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
+
+param(
+    [string]$Ref = "v0.2.0"
+)
+
+$ErrorActionPreference = "Stop"
+$Repo = "https://github.com/Sarimxxx/ai-orchestra"
+
+function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
+function Write-Ok([string]$Text) { Write-Host "    ok: $Text" -ForegroundColor Green }
+function Write-Note([string]$Text) { Write-Host "    $Text" -ForegroundColor Yellow }
+function Stop-Install([string]$Text) {
+    Write-Host "    error: $Text" -ForegroundColor Red
+    throw "ai-orchestra was not installed."
+}
+
+function Find-Python {
+    # The py launcher picks the newest Python; a bare "python" may be the Store stub.
+    foreach ($candidate in @(@("py", "-3"), @("python"), @("python3"))) {
+        $exe = $candidate[0]
+        if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
+        $rest = @($candidate | Select-Object -Skip 1)
+        try {
+            $version = & $exe @rest -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+        } catch { continue }
+        if ($LASTEXITCODE -ne 0 -or -not $version) { continue }
+        $parts = "$version".Trim().Split(".")
+        if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
+            return , (@($exe) + $rest)
+        }
+    }
+    return $null
+}
+
+Write-Step "Checking Python 3.11+"
+$py = Find-Python
+if (-not $py) {
+    Stop-Install "Python 3.11 or newer was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), open a new PowerShell window and run this again."
+}
+$pyExe = $py[0]
+$pyArgs = @($py | Select-Object -Skip 1)
+Write-Ok ((& $pyExe @pyArgs --version) -join " ")
+
+Write-Step "Checking git"
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Stop-Install "git was not found. Install it from https://git-scm.com/download/win and run this again."
+}
+Write-Ok ((git --version) -join " ")
+
+Write-Step "Installing ai-orchestra ($Ref) for the current user"
+& $pyExe @pyArgs -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location "git+$Repo@$Ref"
+if ($LASTEXITCODE -ne 0) { Stop-Install "pip failed; the lines above say why." }
+Write-Ok "installed"
+
+Write-Step "Making the 'orchestra' command available"
+$scripts = (& $pyExe @pyArgs -c "import os, sysconfig; print(sysconfig.get_path('scripts', os.name + '_user'))").Trim()
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$entries = @()
+if ($userPath) { $entries = $userPath.Split(";") | Where-Object { $_ } }
+if ($entries -contains $scripts) {
+    Write-Ok "$scripts is already on your PATH"
+} else {
+    $entries += $scripts
+    [Environment]::SetEnvironmentVariable("Path", ($entries -join ";"), "User")
+    Write-Ok "added $scripts to your user PATH"
+}
+if (($env:Path.Split(";")) -notcontains $scripts) { $env:Path = "$env:Path;$scripts" }
+
+Write-Step "Looking for the agent CLIs"
+$found = 0
+foreach ($cli in @(
+        @("claude", "Claude Code", "https://claude.com/claude-code"),
+        @("codex", "OpenAI Codex", "https://developers.openai.com/codex/cli"),
+        @("agy", "Google Antigravity", "https://antigravity.google"))) {
+    if (Get-Command $cli[0] -ErrorAction SilentlyContinue) {
+        Write-Ok "$($cli[1]) ($($cli[0]))"
+        $found++
+    } else {
+        Write-Note "not found: $($cli[1]) ($($cli[0])) - optional, see $($cli[2])"
+    }
+}
+if ($found -eq 0) { Write-Note "Install and log in to at least one of them before using ai-orchestra." }
+
+Write-Host ""
+& "$scripts\orchestra.exe" --version
+Write-Host ""
+Write-Host "Done. Open a NEW PowerShell window (so it picks up PATH) and run:" -ForegroundColor Green
+Write-Host "    orchestra doctor        # checks binaries and logins, spends no quota"
+Write-Host "    orchestra status        # quota left in each subscription"
+Write-Host "    orchestra ask --tier quick `"Explain this repository in one paragraph`""
+Write-Host "If 'orchestra' is still not found, 'python -m orchestra ...' always works."

@@ -33,6 +33,8 @@ def _isolated_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The suite may itself run as a verify step of `orchestra run` (depth 1); tests start
     # at the top level unless they set a depth themselves.
     monkeypatch.delenv("ORCHESTRA_DEPTH", raising=False)
+    # Messages are asserted in English whatever the language of the machine.
+    monkeypatch.setenv("ORCHESTRA_LANG", "en")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

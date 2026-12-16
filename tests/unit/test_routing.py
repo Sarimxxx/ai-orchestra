@@ -309,6 +309,8 @@ def test_no_agent_error_names_the_reset_and_parks() -> None:
     assert "try again after the reset (paid overflow is never used)" in message
     unavailable = router(available=()).decide("worker")
     assert "after the reset" not in autoroute.explain_empty(unavailable)
+    assert autoroute.no_agent(decision).parked
+    assert not autoroute.no_agent(unavailable).parked
 
 
 def test_pool_of() -> None:

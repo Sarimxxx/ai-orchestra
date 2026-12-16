@@ -15,7 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, autoroute, roles, service
+from orchestra import __version__, autoroute, hints, i18n, roles, service
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -70,6 +70,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         "--strategy",
         choices=["balanced", "quality", "economy", "speed", "burn", "free-first"],
         help="routing strategy for this command",
+    )
+    parser.add_argument(
+        "--lang",
+        choices=["auto", *i18n.LANGS],
+        default="auto",
+        help=f"language of messages (default: auto from {i18n.LANG_VAR} or the system)",
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>")
 
@@ -328,7 +334,13 @@ def _live_progress(args: argparse.Namespace) -> contextlib.AbstractContextManage
 def _say_routing(args: argparse.Namespace) -> None:
     """Quota checks before routing take seconds; say so instead of sitting silent."""
     if not args.json:
-        print("checking quotas and picking agents...", file=sys.stderr)
+        print(i18n.t("routing"), file=sys.stderr)
+
+
+def _hint(text: str | None, *, file: Any = None) -> None:
+    """Print a "what to do" line after a failure (stdout unless ``file`` says otherwise)."""
+    if text:
+        print(i18n.t("hint", text=text), file=file or sys.stdout)
 
 
 def _cmd_ask(args: argparse.Namespace) -> int:
@@ -367,8 +379,12 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         }
         if not args.json:
             print(
-                f"routed: {' -> '.join(route_info['tried'])} "
-                f"({run.decision.tier}, {run.decision.strategy})",
+                i18n.t(
+                    "routed",
+                    tried=" -> ".join(route_info["tried"]),
+                    tier=run.decision.tier,
+                    strategy=run.decision.strategy,
+                ),
                 file=sys.stderr,
             )
     else:
@@ -390,14 +406,20 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         _print_json(payload)
     else:
         for warning in result.warnings:
-            print(f"warning: {warning}", file=sys.stderr)
+            print(i18n.t("warning", text=warning), file=sys.stderr)
         if result.ok:
             print(result.text)
         else:
             print(
-                f"orchestra: {result.provider} failed ({result.error}): {result.error_message}",
+                i18n.t(
+                    "agent_failed",
+                    provider=result.provider,
+                    kind=result.error,
+                    message=result.error_message,
+                ),
                 file=sys.stderr,
             )
+            _hint(hints.for_result(result), file=sys.stderr)
     return 0 if result.ok else 1
 
 
@@ -457,7 +479,14 @@ def _print_council(result: CouncilResult) -> None:
     for member in result.members:
         print(f"\n=== Answer {member.label} — {member.role}")
         if member.answer is None:
-            print(f"  failed: {member.result.error}: {member.result.error_message}")
+            print(
+                i18n.t(
+                    "member_failed",
+                    kind=member.result.error,
+                    message=member.result.error_message,
+                )
+            )
+            _hint(hints.for_result(member.result))
             continue
         print(f"  confidence: {member.answer.confidence}")
         print(f"  {member.answer.answer}")
@@ -546,9 +575,11 @@ def _cmd_review(args: argparse.Namespace) -> int:
 def _print_review(report: ReviewReport) -> None:
     for outcome in report.outcomes:
         if outcome.review is None:
-            print(
-                f"[{outcome.critic}] failed: {outcome.result.error}: {outcome.result.error_message}"
+            failed = i18n.t(
+                "member_failed", kind=outcome.result.error, message=outcome.result.error_message
             )
+            print(f"[{outcome.critic}] {failed.strip()}")
+            _hint(hints.for_result(outcome.result))
         else:
             print(f"[{outcome.critic}] {outcome.review.verdict}: {outcome.review.summary}")
     if not report.findings:
@@ -750,9 +781,9 @@ def split_command(command: str, *, windows: bool = sys.platform == "win32") -> l
 
 def _ask_yes(question: str) -> bool:
     if sys.stdin is None or not sys.stdin.isatty():
-        print(f"{question} [y/N] (no terminal: treating as 'no')", file=sys.stderr)
+        print(i18n.t("yes_no", question=question) + i18n.t("no_terminal"), file=sys.stderr)
         return False
-    answer = input(f"{question} [y/N] ").strip().lower()
+    answer = input(i18n.t("yes_no", question=question)).strip().lower()
     return answer in ("y", "yes", "д", "да")
 
 
@@ -833,6 +864,9 @@ def _print_run(report: RunReport) -> None:
             print(f"  {finding.severity.upper():<8} {finding.file}:{finding.line} {finding.title}")
     for note in report.notes:
         print(f"  note: {note}")
+    verification = report.verification
+    if verification is not None and (verification.skipped or verification.no_tests):
+        _hint(i18n.t("hint_no_tests"))
     if report.branch and report.status == "done":
         print(f"\nBranch {report.branch} (commit {report.commit}); worktree {report.worktree}")
         print(f"Review and merge it yourself:  git diff HEAD...{report.branch}")
@@ -1117,9 +1151,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 0
-    try:
-        _refuse_nested(args)
-        return handler()
-    except OrchestraError as exc:
-        print(f"orchestra: error: {exc}", file=sys.stderr)
-        return 2
+    with i18n.using(i18n.resolve(args.lang)):
+        try:
+            _refuse_nested(args)
+            return handler()
+        except OrchestraError as exc:
+            print(i18n.t("error", message=exc), file=sys.stderr)
+            _hint(hints.for_error(exc), file=sys.stderr)
+            return 2

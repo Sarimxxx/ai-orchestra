@@ -9,7 +9,7 @@ from pathlib import Path
 
 from orchestra import service
 from orchestra.core.config import PlanKind, Settings, Strategy, Tier
-from orchestra.core.errors import OrchestraError
+from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.core.models import ProviderName, QuotaSnapshot
 from orchestra.core.state import StateStore
 from orchestra.providers import Provider, TaskRequest, TaskResult
@@ -66,6 +66,11 @@ async def make_router(
     )
 
 
+def no_agent(decision: RouteDecision) -> NoAgentError:
+    parked = any("blocked" in why for _, why in decision.excluded)
+    return NoAgentError(explain_empty(decision), parked=parked)
+
+
 def explain_empty(decision: RouteDecision) -> str:
     reasons = "; ".join(f"{role}: {why}" for role, why in decision.excluded) or "no candidates"
     message = f"no agent available for role {decision.role_name!r} ({reasons})"
@@ -114,7 +119,7 @@ async def run_routed(
     router = await make_router(settings, providers, store, strategy)
     decision = router.decide(role_name, tier)
     if decision.chosen is None:
-        raise OrchestraError(explain_empty(decision))
+        raise no_agent(decision)
     run_id = store.start_run(f"ask:{role_name}")
     record = service.make_recorder(store, run_id)
     attempts: list[Ranked] = []
@@ -155,7 +160,7 @@ async def run_routed(
         if result.ok or result.error not in FAILOVER_ERRORS:
             break
     if result is None:  # pragma: no cover - decision.chosen guarantees one attempt
-        raise OrchestraError(explain_empty(decision))
+        raise no_agent(decision)
     store.finish_run(run_id, "done" if result.ok else "failed")
     return AutoRun(result, decision, tuple(attempts), sample)
 
@@ -172,7 +177,7 @@ def pick_members(router: Router, size: int) -> list[RoleSpec]:
         members.append(decision.chosen.role)
         vendors.add(decision.chosen.role.vendor)
     if len(members) < 2:
-        raise OrchestraError("fewer than two vendors are available for a council")
+        raise NoAgentError("fewer than two vendors are available for a council")
     return members
 
 
@@ -181,5 +186,5 @@ def pick_one(
 ) -> RoleSpec:
     decision = router.decide(role_name, exclude_vendors=exclude_vendors or set())
     if decision.chosen is None:
-        raise OrchestraError(explain_empty(decision))
+        raise no_agent(decision)
     return decision.chosen.role

@@ -1,0 +1,103 @@
+# Phase B fact check (2026-12-16)
+
+Re-check of third-party CLI facts before phase 11 (free AIs). **Verified** = observed on
+this Windows 11 machine. **Docs** = official vendor page read on 2026-12-16 (may change).
+**Lead** = third-party blogs only; do not build on it without a live check.
+
+## Installed versions
+
+| CLI | Installed | Latest on npm | Note |
+|---|---|---|---|
+| claude | 2.1.346 | 2.1.348 | fixtures from 2.1.346 |
+| codex | 0.177.4 | 0.178.0 | fixtures from 0.177.4 |
+| agy | 1.5.32 | — | fixtures/canary from 1.5.30: re-run `doctor --deep` |
+| ollama | 0.40.22 | — | RTX 4050 Laptop, 6 GB VRAM, driver 621.47 |
+| copilot | not installed | `@github/copilot` 1.0.127 | |
+| opencode | not installed | `opencode-ai` 1.19.6 | |
+
+## Codex (step B.1)
+- **Verified:** `codex app-server generate-json-schema` → `PlanType` enum is `free, go, plus,
+  pro, prolite, promax, team, self_serve_business_prolite, self_serve_business_usage_based,
+  business, ent26, hc_consumption, law, finserv, enterprise_cbp_automation,
+  enterprise_cbp_usage_based, enterprise, edu, edu_plus, edu_pro, sci, sci_plus, unknown`.
+  `plan_kind()` maps only `free` to free; `go` is a paid plan, so that is correct.
+  `unknown` currently counts as paid (safe direction).
+- **Verified:** `RateLimitSnapshot` has `credits {balance, hasCredits, unlimited}`,
+  `spendControlReached`, `rateLimitReachedType`; account response has
+  `ordinaryUsageAllowed`, `rateLimitResetCredits`. We already warn on credits.
+- **Docs** (help.openai.com 11369540): "Codex is included across ChatGPT plans, including
+  Free and Go" and lists the CLI as a client; Codex Cloud is not included with Free/Go.
+  The pricing page (learn.chatgpt.com/docs/pricing) only names the desktop app for
+  Free/Go. Free/Go limits are **not published**; credits are offered to Plus/Pro/Business,
+  not stated for Free/Go.
+- **Open:** CLI on Free/Go is only provable live. Invariant 5 (one account per vendor)
+  means the live test needs the user to sign the CLI into a free account temporarily, or
+  is skipped and the free path is covered by fixtures only.
+
+## Antigravity (step B.1)
+- **Verified:** `agy usage --json` has no plan/tier field (groups `Gemini Models` and
+  `Claude and GPT models`, buckets `weekly` + `5h`, `remaining_fraction`, `reset_time`).
+- **Verified:** `agy -p "/credits" --output-format json` is a zero-cost report:
+  `command.data.remaining_credits` (0 here) and `upgrade_uri`. Use it as the paid-overflow
+  signal (credits > 0 → warn), like Codex `credits`.
+- **Trap (verified):** from Git Bash, `"/credits"` is rewritten by MSYS into a path and
+  agy answers with a **model call** (~27k tokens spent). Our `run_process` launches the
+  native exe, so the orchestrator is not affected; manual checks: PowerShell or
+  `MSYS_NO_PATHCONV=1`.
+- **Lead:** free Individual tier includes `agy`, quota weekly only, numbers unpublished;
+  at the limit a run fails with "Individual quota reached" (exit code 3 reported).
+  Re-check the message and exit code live before matching on them.
+
+## GitHub Copilot CLI (step B.2)
+- **Docs** (github.com/features/copilot/plans): Free includes CLI and programmatic mode;
+  billing is GitHub AI Credits since 2026-06-01 (1 credit = $0.01); Free gets
+  "Limited chat and agent usage" (no number) and **cannot buy extra credits**. Paid plans
+  can set a dollar budget for overflow → `overage_hint` must say "keep the budget at $0".
+- **Docs** (cli-programmatic-reference): `-p PROMPT` takes the prompt in argv; piped stdin
+  is also supported, but "ignored if you also provide a prompt with `-p`". Our stdin rule →
+  pipe the prompt **without** `-p`; check live that this exits after one turn.
+- **Docs:** `--output-format json` = JSONL, but the event schema for prompt mode is **not
+  documented** → capture fixtures locally after install.
+- **Docs:** read-only via `--available-tools` / `--deny-tool` (kinds: `shell`, `write`,
+  `read`, `url`, `memory`, MCP server names); deny beats allow even with `--allow-all`.
+  Repo hooks, workspace MCP and repo plugins load in `-p` only with `--trust-folder`.
+  Config home: `COPILOT_HOME` (default `~/.copilot`).
+- **Docs:** login is `copilot login` (OAuth); token in the system credential store, else a
+  plain file under `~/.copilot/`. Env tokens `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITHUB_TOKEN` are already stripped by `core/env.py` (`TOKEN` pattern) — keep it so.
+- **Not found:** auth-status command, quota readout in the CLI. `doctor` may have to
+  report quota as unknown.
+
+## OpenCode (steps B.3–B.5)
+- **Docs** describe the **V2** config: `permissions` is an ordered rule list
+  (`action`, `resource`, `effect`), last match wins, no match = `ask`; the default policy
+  allows everything, including `external_directory`. Deny rules hold for non-interactive
+  clients.
+- **Risk:** project config is searched from cwd up to the root, and `.ts/.js` files in any
+  discovered `.opencode/plugins/` are loaded — a hostile repo means code execution. No
+  documented switch turns project config off. B.3 must solve this before `opencode` may
+  review code (e.g. run in a sanitized copy without `.opencode/`), or stay writer-only.
+- **Docs:** by default the CLI uses one shared background server per user; env vars must
+  reach that server. Prefer `--standalone` so our child env applies.
+- **Docs:** the `opencode run "…"` example passes the prompt in argv; stdin, `--format json`
+  events and approval flags are not on the pages read → `opencode run --help` live.
+- **Docs:** Ollama is auto-discovered at `http://127.0.0.1:11434`; GitHub Copilot is a
+  provider via device OAuth; OpenRouter uses `OPENROUTER_API_KEY` (we strip it; keys must
+  live in OpenCode's own store per ADR 0011). `:free` model IDs and GitHub Models: not
+  found in the docs read.
+
+## Ollama (step B.5)
+- **Trap (verified):** `ollama list` with no server running **starts the Ollama app** (server
+  + UI). `doctor` must probe `GET http://127.0.0.1:11434/api/version` instead and never
+  start it.
+- **Verified:** local models `study` (4.6 GB), `study-qwen` (3.3 GB), plus two embedding
+  models. 6 GB VRAM limits us to ~7–8B models at 4-bit.
+
+## Sources
+- https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan
+- https://learn.chatgpt.com/docs/pricing
+- https://github.com/features/copilot/plans
+- https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference
+- https://docs.github.com/en/copilot/how-tos/copilot-cli/automate-copilot-cli/run-cli-programmatically
+- https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference
+- https://opencode.ai/docs/cli, /docs/permissions, /docs/providers, /docs/config, /docs/plugins

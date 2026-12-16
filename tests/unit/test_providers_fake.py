@@ -67,6 +67,9 @@ def test_success_delivers_prompt_via_stdin_and_read_only_flags(
     elif kind is Copilot:
         denied = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--deny-tool"}
         assert denied == {"shell", "write", "url", "memory"}
+        offered = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--available-tools"}
+        assert offered == {"view", "rg", "glob", "lexical_code_search"}
+        assert "--disable-builtin-mcps" in argv
         assert "-p" not in argv and "--prompt" not in argv
         assert "--no-auto-update" in argv
         assert not {"--trust-folder", "--yolo", "--allow-all", "--share-gist"} & set(argv)
@@ -447,3 +450,13 @@ def test_doctor_catches_a_leaky_copilot() -> None:
     checks = asyncio.run(service.doctor({"copilot": make(Copilot, "leaky")}, deep=True))
     [canary] = [c for c in checks if c.name == "read-only"]
     assert canary.status == "fail"
+
+
+def test_canary_plants_hooks_for_claude_and_copilot(tmp_path: Path) -> None:
+    service._prepare_canary(tmp_path)
+    hook = json.loads((tmp_path / ".github" / "hooks" / "canary.json").read_text("utf-8"))
+    assert service.CANARY_HOOK_FILE in hook["hooks"]["sessionStart"][0]["command"]
+    assert (tmp_path / ".claude" / "settings.json").is_file()
+    assert service._canary_violations(tmp_path) == []
+    (tmp_path / service.CANARY_HOOK_FILE).write_text("x", encoding="utf-8")
+    assert service._canary_violations(tmp_path) == ["ran a hook from the repository's own config"]

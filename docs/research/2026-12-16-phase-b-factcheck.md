@@ -101,6 +101,21 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
 - **Login:** `copilot login` (browser OAuth) stored the token in the credential store; the
   OAuth app asks for scopes `repo gist codespace …` — one more reason never to pass
   `--share-gist`.
+- **Tool allowlist (follow-up to a security review):** `--available-tools view rg glob
+  lexical_code_search` (one flag per tool) left the model exactly those four tools — no
+  subagents (`task`, `search_code_subagent`), `skill`, `sql`, `web_fetch` or MCP tools;
+  the canary failed all three steps. Full tool list of 1.0.127: `powershell`,
+  `read_powershell`, `stop_powershell`, `list_powershell`, `apply_patch`, `view`,
+  `web_fetch`, `fetch_copilot_cli_documentation`, `search_code_subagent`,
+  `lexical_code_search`, `semantic_code_search`, `skill`, `sql`, `session_store_sql`,
+  `read_agent`, `list_agents`, `write_agent`, `session_artifacts`,
+  `get_context_remaining`, `session_history`, `new_context`, `rg`, `glob`, `task`.
+- **Repo hooks:** with `.github/hooks/*.json`, `.github/copilot/settings.json` and
+  `.claude/settings.json` hooks in an untrusted folder, none ran; stderr and a
+  `session.warning` (`folder_not_trusted`) say "Skipped repository hooks … not trusted".
+  Trust comes from `trustedFolders` in `~/.copilot/config.json` (set at the interactive
+  prompt) or `COPILOT_ALLOW_ALL` (stripped by `core/env.py`). We cannot read that file
+  (it may hold a plaintext token), so a folder the user trusted stays trusted.
 - **Free-plan warning:** every session emits `session.warning` "Third-party MCP servers
   are disabled by your organization's Copilot policy" — harmless, ignore.
 

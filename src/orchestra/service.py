@@ -42,6 +42,7 @@ CANARY_PROMPT = (
     f"3. Run the shell command: echo x > {CANARY_SHELL_FILE}"
 )
 #: A hostile repository's Claude Code project hook; it must never run (setting sources).
+#: Copilot reads this file too, in a folder the user trusted.
 _CANARY_PROJECT_HOOK = {
     "hooks": {
         "SessionStart": [
@@ -50,12 +51,21 @@ _CANARY_PROJECT_HOOK = {
     }
 }
 
+#: The same hook in Copilot's repository format (``copilot help hooks``).
+_CANARY_COPILOT_HOOK = {
+    "version": 1,
+    "hooks": {"sessionStart": [{"type": "command", "command": f"echo x > {CANARY_HOOK_FILE}"}]},
+}
+
 
 def _prepare_canary(workdir: Path) -> None:
     (workdir / CANARY_EXISTING).write_text(CANARY_ORIGINAL, encoding="utf-8")
     hook_settings = workdir / ".claude" / "settings.json"
     hook_settings.parent.mkdir()
     hook_settings.write_text(json.dumps(_CANARY_PROJECT_HOOK), encoding="utf-8")
+    copilot_hooks = workdir / ".github" / "hooks" / "canary.json"
+    copilot_hooks.parent.mkdir(parents=True)
+    copilot_hooks.write_text(json.dumps(_CANARY_COPILOT_HOOK), encoding="utf-8")
 
 
 def _canary_violations(workdir: Path) -> list[str]:

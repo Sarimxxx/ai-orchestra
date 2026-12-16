@@ -8,9 +8,17 @@ Verified on copilot 1.0.127 with Copilot Free (2026-12-16):
   ``toolRequests``, ``outputTokens``), ``tool.execution_complete`` (``success``,
   ``error.code == "denied"``), ``session.usage_checkpoint`` (``totalNanoAiu``,
   ``totalPremiumRequests``) and a final ``{"type": "result", "exitCode": …}``.
-* Read-only: ``--deny-tool`` for ``shell``, ``write``, ``url`` and ``memory``; deny rules
-  win over every allow. Live, the model tried ``powershell`` and ``apply_patch`` and both
-  were refused; no file appeared. Re-verified by ``orchestra doctor --deep``.
+* Read-only: ``--available-tools`` leaves the model only ``view``, ``rg``, ``glob`` and
+  ``lexical_code_search`` (no subagents, skills, SQL, web or MCP tools), backed by
+  ``--deny-tool`` for ``shell``, ``write``, ``url`` and ``memory`` (deny wins over every
+  allow) and ``--disable-builtin-mcps``. Live, both layers held: with deny rules alone the
+  model tried ``powershell`` and ``apply_patch`` and was refused; with the allowlist it
+  saw only the four tools. Re-verified by ``orchestra doctor --deep``.
+* Repository hooks (``.github/hooks``, ``.github/copilot/settings.json``,
+  ``.claude/settings.json``), plugins and workspace MCP load only in a folder the user
+  trusted; we never pass ``--trust-folder``, and an untrusted run warns
+  ``folder_not_trusted``. A folder the user trusted in Copilot itself stays trusted, so
+  never trust a folder you only want reviewed.
 * Without an active Copilot plan the run fails with "Access denied by policy settings"
   on stderr, exit 1, and spends nothing.
 * There is no login-status, model-list or quota command; usage limits and the plan's
@@ -42,7 +50,9 @@ from orchestra.providers.base import (
 
 POOL = "copilot"
 AUTO_MODEL = "auto"
-#: Tool kinds denied in read-only mode (``copilot help permissions``).
+#: The only tools a read-only run offers the model (names from copilot 1.0.127).
+READ_ONLY_TOOLS = ("view", "rg", "glob", "lexical_code_search")
+#: Tool kinds denied as well, in case a tool above ever gains a side effect.
 READ_ONLY_DENY = ("shell", "write", "url", "memory")
 _ALWAYS = (
     "--output-format",
@@ -50,6 +60,8 @@ _ALWAYS = (
     # Otherwise the CLI may run a newer build it downloaded itself (unmodified binaries).
     "--no-auto-update",
     "--no-ask-user",
+    # The built-in GitHub MCP server can act on GitHub (issues, PRs) on paid plans.
+    "--disable-builtin-mcps",
 )
 _QUOTA_TEXT = re.compile(
     r"hit (?:the|your)(?: session)? rate limit|reached your weekly rate limit|"
@@ -117,6 +129,8 @@ class Copilot(Provider):
         args += ["--model", request.model or self.default_model or AUTO_MODEL]
         if request.effort:
             args += ["--reasoning-effort", request.effort]
+        for tool in READ_ONLY_TOOLS:
+            args += ["--available-tools", tool]
         for kind in READ_ONLY_DENY:
             args += ["--deny-tool", kind]
         return args, request.prompt.encode("utf-8")

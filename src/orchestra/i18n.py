@@ -45,6 +45,11 @@ MESSAGES: dict[str, dict[Lang, str]] = {
     "member_failed": {"en": "  failed: {kind}: {message}", "ru": "  сбой: {kind}: {message}"},
     "yes_no": {"en": "{question} [y/N] ", "ru": "{question} [д/Н] "},
     "no_terminal": {"en": "(no terminal: treating as 'no')", "ru": "(нет терминала: считаю 'нет')"},
+    "interrupted": {
+        "en": "orchestra: interrupted; runs marked cancelled: {runs} (--resume continues a run)",
+        "ru": "orchestra: прервано; запуски помечены отменёнными: {runs} "
+        "(--resume продолжит запуск)",
+    },
     "plan_title": {"en": "Plan for approval: {summary}", "ru": "План на одобрение: {summary}"},
     "plan_tests": {"en": "  tests: {items}", "ru": "  тесты: {items}"},
     "plan_risks": {"en": "  risks: {items}", "ru": "  риски: {items}"},

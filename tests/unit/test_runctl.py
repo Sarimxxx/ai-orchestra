@@ -237,3 +237,148 @@ def test_cli_logs_and_cancel(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert main(["cancel", str(again)]) == 0
     out = capsys.readouterr().out
     assert "marked cancelled" in out and f"--resume {again}" in out
+
+
+# ------------------------------------------------------------------- Ctrl+C
+def test_ctrl_c_marks_this_process_runs_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from orchestra import cli
+
+    path = tmp_path / "state" / STATE_FILE_NAME
+    with StateStore(path) as store:
+        foreign = store.start_run("run:auto")
+        _set_owner(store, foreign, 4242, "1")  # another process: left alone
+        mine = store.start_run("run:auto")
+        store.set_step(mine, 0, "implement", "running")
+
+    def interrupted(_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_cmd_history", interrupted)
+    assert main(["history"]) == 130
+    assert f"runs marked cancelled: {mine}" in capsys.readouterr().err
+    with StateStore(path) as store:
+        assert store.run_status(mine) == "cancelled"
+        assert store.steps(mine)[0][2] == "cancelled"
+        assert store.run_status(foreign) == "running"
+
+
+def test_a_cancel_stops_the_shared_plan_of_a_race(tmp_path: Path, repo: Path) -> None:
+    from orchestra import race
+    from orchestra.providers import ClaudeCode
+    from orchestra.roles import parse_roles
+
+    store = _store(tmp_path)
+    providers = {
+        "codex": make(Codex),
+        "claude-code": make(ClaudeCode),
+        "antigravity": make(Antigravity, "hang"),  # the planner never answers
+    }
+    engine = RunEngine(settings(tmp_path), providers, store)  # type: ignore[arg-type]
+    engine.cancel_poll_s = 0.05
+
+    async def cancel_while_planning() -> race.RaceReport:
+        racing = asyncio.create_task(
+            race.run_race(engine, "auto", "make f return 2", repo, parse_roles("codex,claude"))
+        )
+        for _ in range(400):
+            await asyncio.sleep(0.05)
+            if runs := store.list_runs(mode_prefix="race:"):
+                break
+        await asyncio.sleep(0.5)
+        store.request_cancel(runs[0].id)
+        return await racing
+
+    started = time.monotonic()
+    found = asyncio.run(cancel_while_planning())
+    assert time.monotonic() - started < 30
+    assert found.status == "cancelled" and not found.entries
+    assert found.notes[0] == "no shared plan: cancelled by 'orchestra cancel'"
+    assert store.run_status(found.race_id or 0) == "cancelled"
+    store.close()
+
+
+# ------------------------------------------------------------------- audit fixes
+def test_resume_claims_the_run(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        run_id = store.start_run("run:auto")
+        _set_owner(store, run_id, _dead_pid(), "1")
+        store.request_cancel(run_id)
+        store.mark_cancelled(run_id)
+        assert store.claim(run_id) is None
+        pid, token = owner.me()
+        meta = store.meta(run_id)
+        assert store.run_status(run_id) == "running", "a resumed run is running again"
+        assert meta[OWNER_PID] == str(pid) and meta.get(OWNER_STARTED) == token
+        assert CANCEL_KEY not in meta
+        assert store.get_run(run_id).finished_at is None
+
+
+@pytest.mark.skipif(not CAN_FORCE, reason="no process start times on this platform")
+def test_a_run_still_owned_by_a_live_process_cannot_be_resumed(tmp_path: Path) -> None:
+    from orchestra.core.errors import OrchestraError
+
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        token = owner.started(sleeper.pid)
+        with _store(tmp_path) as store:
+            run_id = store.start_run("run:auto")
+            store.set_meta(run_id, "mode", "auto")
+            store.set_meta(run_id, "task", "t")
+            store.set_meta(run_id, "cwd", str(tmp_path))
+            _set_owner(store, run_id, sleeper.pid, token)
+            assert store.claim(run_id) == (sleeper.pid, token)
+            assert store.meta(run_id)[OWNER_PID] == str(sleeper.pid), "nothing changed"
+            engine = RunEngine(settings(tmp_path), {}, store)
+            with pytest.raises(OrchestraError, match="still running in process"):
+                asyncio.run(engine.resume(run_id))
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_two_processes_migrating_at_once_do_not_collide(tmp_path: Path) -> None:
+    import sqlite3
+
+    from orchestra.core import state
+
+    path = tmp_path / "s.sqlite3"
+    old = sqlite3.connect(path, isolation_level=None)
+    for script in state._MIGRATIONS[:3]:
+        for statement in (part.strip() for part in script.split(";")):
+            if statement:
+                old.execute(statement)
+    old.execute("PRAGMA user_version = 3")
+    old.close()
+    StateStore(path).close()  # the first process migrates to the current version
+
+    class Stale(StateStore):
+        """The second process read the old version just before the first migrated."""
+
+        reads = 0
+
+        @property
+        def schema_version(self) -> int:
+            Stale.reads += 1
+            return 3 if Stale.reads == 1 else super().schema_version
+
+    with Stale(path) as second:
+        assert second.schema_version == state.SCHEMA_VERSION
+
+
+def test_project_settings_follow_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from orchestra import cli
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".orchestra.toml").write_text('[routing]\nstrategy = "economy"\n', encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    args = argparse.Namespace(profile=None, strategy=None, cwd=project)
+    assert cli._loaded(args).settings.routing.strategy == "economy"
+    args.cwd = None
+    assert cli._loaded(args).settings.routing.strategy != "economy"

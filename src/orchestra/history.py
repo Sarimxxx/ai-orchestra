@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from orchestra.core import progress
 from orchestra.core.models import AttemptRecord
 from orchestra.core.state import RunSummary, StateStore
 from orchestra.providers.registry import PROVIDER_TYPES
@@ -111,9 +112,9 @@ def detail(store: StateStore, run_id: int) -> RunDetail:
 
 
 def one_line(text: str, width: int) -> str:
-    """Collapse whitespace (tasks and step details span lines) and cut to ``width``."""
-    flat = " ".join(text.split())
-    return flat if len(flat) <= width else flat[: width - 1] + "…"
+    """One clean line (tasks and step details span lines; agents wrote some), cut to
+    ``width``: no escape or control characters."""
+    return progress.clean(text, width)
 
 
 def local_time(value: datetime | None) -> str:

@@ -173,8 +173,9 @@ async def run_race(
         emit(f"race: plan by {planner} …")
         report.plan, detail = await engine.plan_only(race_id, mode, task, repo, planner)
         if report.plan is None:
+            report.cancelled = store.cancel_requested(race_id)
             report.notes.append(f"no shared plan: {detail}")
-            store.finish_run(race_id, "failed")
+            store.finish_run(race_id, report.status)
             return report
 
     async def race_one(racer: RoleSpec) -> RaceEntry:

@@ -37,7 +37,7 @@ from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summar
 from orchestra.bench.runner import BenchRunner
 from orchestra.bench.session import load_results, run_session, self_check
 from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select
-from orchestra.core import config, paths, progress
+from orchestra.core import config, owner, paths, progress, terminal
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import RunSummary as StateRunSummary
@@ -369,9 +369,16 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true")
 
 
+def _project_dir(args: argparse.Namespace) -> Path | None:
+    """Where the project file ``.orchestra.toml`` is read: ``--cwd`` when given, so the
+    project the agents work in is also the project whose settings apply."""
+    cwd: Path | None = getattr(args, "cwd", None)
+    return cwd.resolve() if cwd is not None else None
+
+
 def _loaded(args: argparse.Namespace) -> config.LoadedConfig:
     overrides = {"routing": {"strategy": args.strategy}} if args.strategy else None
-    return config.load_config(profile=args.profile, overrides=overrides)
+    return config.load_config(profile=args.profile, overrides=overrides, cwd=_project_dir(args))
 
 
 def _print_json(value: Any) -> None:
@@ -1081,7 +1088,9 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
+    loaded = config.load_config(
+        profile=args.profile, overrides=_run_overrides(args), cwd=_project_dir(args)
+    )
     settings = loaded.settings
     if args.race and args.escalate:
         raise OrchestraError("--race cannot be combined with --escalate")
@@ -1375,7 +1384,9 @@ def _print_race(found: race.RaceReport) -> None:
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
-    settings = config.load_config(profile=args.profile, overrides=_run_overrides(args)).settings
+    settings = config.load_config(
+        profile=args.profile, overrides=_run_overrides(args), cwd=_project_dir(args)
+    ).settings
     tasks = batch.load_tasks(args.file, modes=sorted(all_modes(settings)))
     return _run_many(args, settings, tasks)
 
@@ -1566,6 +1577,25 @@ def _cmd_history(args: argparse.Namespace) -> int:
             f"{run.calls:>5}  {cost.describe()[:26]:<26} {run.branch or ''}".rstrip()
         )
     return 0
+
+
+def _mark_interrupted(args: argparse.Namespace) -> list[int]:
+    """After Ctrl+C: every run this process still has open becomes ``cancelled``.
+
+    Their agents are gone already (each Job Object closed with its task), so leaving
+    them ``running`` would only mislead ``history``. Best effort: nothing may mask the
+    interrupt itself."""
+    pid, token = owner.me()
+    if token is None:
+        return []
+    try:
+        with service.open_store(_loaded(args).settings) as store:
+            stopped = store.running_owned_by(pid, token)
+            for run_id in stopped:
+                store.mark_cancelled(run_id)
+            return stopped
+    except Exception:  # interrupted anyway: report what we can
+        return []
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
@@ -1965,7 +1995,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 0
-    with i18n.using(i18n.resolve(args.lang)):
+    with i18n.using(i18n.resolve(args.lang)), terminal.guarded():
         try:
             _refuse_nested(args)
             return handler()
@@ -1973,3 +2003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(i18n.t("error", message=exc), file=sys.stderr)
             _hint(hints.for_error(exc), file=sys.stderr)
             return 2
+        except KeyboardInterrupt:
+            stopped = _mark_interrupted(args)
+            print(i18n.t("interrupted", runs=", ".join(map(str, stopped)) or "-"), file=sys.stderr)
+            return 130

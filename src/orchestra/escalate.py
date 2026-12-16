@@ -141,6 +141,7 @@ async def _shared_plan(
         report.escalation_id, mode, report.task, await repo_root(cwd), planner
     )
     if report.plan is None:
+        report.cancelled = engine.store.cancel_requested(report.escalation_id)
         report.notes.append(f"no shared plan: {detail}")
         return False
     return True
@@ -205,7 +206,7 @@ async def run_escalation(
         store.set_meta(ladder_id, key, value)
 
     if "plan" in mode.steps and not await _shared_plan(engine, report, mode, cwd, emit):
-        store.finish_run(ladder_id, "failed")
+        store.finish_run(ladder_id, report.status)
         return report
 
     hint = ""

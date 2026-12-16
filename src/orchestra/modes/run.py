@@ -15,10 +15,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from orchestra import autoroute, service
 from orchestra.core import progress
@@ -50,6 +50,7 @@ from orchestra.workspace import (
 )
 
 Confirm = Callable[[str], bool]
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -215,13 +216,17 @@ class RunEngine:
     async def plan_only(
         self, run_id: int, mode: ModeSpec, task: str, cwd: Path, planner: RoleSpec
     ) -> tuple[Plan | None, str]:
-        """Run the ``plan`` step alone, read-only in ``cwd`` (a race shares one plan)."""
+        """Run the ``plan`` step alone, read-only in ``cwd`` (a race shares one plan).
+
+        ``orchestra cancel`` on ``run_id`` stops it too: the result is then no plan."""
         ctx = _Context(run_id, mode, task, cwd, {"planner": planner})
         try:
-            _ok, detail = await self._plan(ctx)
+            finished, outcome = await self._cancellable(run_id, self._plan(ctx))
         except OrchestraError as exc:
             return None, str(exc)
-        return ctx.plan, detail
+        if not finished or outcome is None:
+            return None, "cancelled by 'orchestra cancel'"
+        return ctx.plan, outcome[1]
 
     async def _start(
         self,
@@ -291,11 +296,16 @@ class RunEngine:
         meta = self.store.meta(run_id)
         if not meta.get("mode"):
             raise OrchestraError(f"run {run_id} has no checkpoint to resume")
+        if busy := self.store.claim(run_id):
+            raise OrchestraError(
+                f"run {run_id} is still running in process {busy[0]}; "
+                f"stop it first with 'orchestra cancel {run_id}'"
+            )
         mode = get_mode(self.settings, meta["mode"])
         roles = {
             key.removeprefix("role."): parse_role(value)
             for key, value in meta.items()
-            if key.startswith("role.") and value  # an emptied role was dropped by a handoff
+            if key.startswith("role.") and value  # empty: a critic dropped before 9b1ed38
         }
         ctx = _Context(
             run_id,
@@ -383,6 +393,29 @@ class RunEngine:
         while not self.store.cancel_requested(run_id):
             await asyncio.sleep(self.cancel_poll_s)
 
+    async def _cancellable(
+        self, run_id: int, work: Coroutine[Any, Any, _T]
+    ) -> tuple[bool, _T | None]:
+        """Run ``work`` until it ends or ``orchestra cancel`` asks to stop ``run_id``.
+
+        Returns ``(True, result)``, or ``(False, None)`` after a cancel; the agent's
+        process tree dies with the cancelled task (its Job Object closes). Progress of
+        the work also goes to the run's log."""
+        with progress.reporting(self._tee_progress(run_id)):
+            task = asyncio.create_task(work)
+        watcher = asyncio.create_task(self._watch_cancel(run_id))
+        try:
+            await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pending in (watcher, task):
+                if not pending.done():
+                    pending.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pending
+        if task.cancelled():
+            return False, None
+        return True, task.result()
+
     async def _execute(self, ctx: _Context, report: RunReport) -> RunReport:
         """Run the steps while watching for ``orchestra cancel``.
 
@@ -390,25 +423,14 @@ class RunEngine:
         (its Job Object closes), the run becomes ``cancelled`` and the worktree stays,
         so ``--resume`` can continue it."""
         report.run_id = ctx.run_id
-        self.store.clear_cancel(ctx.run_id)  # a resume after a cancel starts afresh
-        with progress.reporting(self._tee_progress(ctx.run_id)):
-            work = asyncio.create_task(self._run_steps(ctx, report))
-        watcher = asyncio.create_task(self._watch_cancel(ctx.run_id))
-        try:
-            await asyncio.wait({work, watcher}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in (watcher, work):
-                if not task.done():
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-        if not work.cancelled():
-            return work.result()
+        finished, result = await self._cancellable(ctx.run_id, self._run_steps(ctx, report))
+        if finished and result is not None:
+            return result
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
         report.status = "cancelled"
         report.notes.append("cancelled by 'orchestra cancel'; the worktree is kept for --resume")
+        self._say(ctx, "cancelled")  # before the status: `logs --follow` stops on it
         self.store.mark_cancelled(ctx.run_id)
-        self._say(ctx, "cancelled")
         return report
 
     async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:

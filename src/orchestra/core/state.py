@@ -201,24 +201,32 @@ class StateStore:
         row = self._db.execute("PRAGMA user_version").fetchone()
         return int(row[0])
 
-    def _migrate(self) -> None:
-        current = self.schema_version
+    def _check_version(self, current: int) -> None:
         if current > SCHEMA_VERSION:
             raise RuntimeError(
                 f"state database {self.path} has schema v{current}; this ai-orchestra "
                 f"understands up to v{SCHEMA_VERSION}. Upgrade ai-orchestra."
             )
-        for version, script in enumerate(_MIGRATIONS[current:], start=current + 1):
-            statements = [part.strip() for part in script.split(";") if part.strip()]
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                for statement in statements:
-                    self._db.execute(statement)
+
+    def _migrate(self) -> None:
+        """Bring the schema up to date. The version is read again under the write lock:
+        two processes opening an old database at once must not both migrate it."""
+        self._check_version(self.schema_version)
+        if self.schema_version == SCHEMA_VERSION:
+            return
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            current = self.schema_version
+            self._check_version(current)
+            for version, script in enumerate(_MIGRATIONS[current:], start=current + 1):
+                for statement in (part.strip() for part in script.split(";")):
+                    if statement:
+                        self._db.execute(statement)
                 self._db.execute(f"PRAGMA user_version = {version}")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
-            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        self._db.execute("COMMIT")
 
     # ----------------------------------------------------------------- runs
     def start_run(self, mode: str) -> int:
@@ -452,6 +460,39 @@ class StateStore:
             (PARENT_KEY, str(run_id)),
         ).fetchall()
         return [int(r["run_id"]) for r in rows]
+
+    def claim(self, run_id: int) -> tuple[int, str | None] | None:
+        """Take over a stopped run for ``--resume``: this process becomes its owner, the
+        run is ``running`` again and an old cancel request is dropped.
+
+        Returns ``None`` when done; while the run's owner still works on it, nothing is
+        changed and that owner ``(pid, token)`` is returned. Raises ``KeyError``."""
+        pid, token = owner.me()
+        with self._transaction():
+            status = self.run_status(run_id)
+            meta = self.meta(run_id)
+            held = meta.get(OWNER_PID, "")
+            held_pid = int(held) if held.isdigit() else None
+            held_token = meta.get(OWNER_STARTED)
+            if (
+                status == "running"
+                and held_pid is not None
+                and held_pid != pid
+                and owner.alive(held_pid, held_token)
+            ):
+                return held_pid, held_token
+            self._db.execute(
+                "UPDATE runs SET status = 'running', finished_at = NULL WHERE id = ?", (run_id,)
+            )
+            self.set_meta(run_id, OWNER_PID, str(pid))
+            if token is not None:
+                self.set_meta(run_id, OWNER_STARTED, token)
+            else:
+                self._db.execute(
+                    "DELETE FROM run_meta WHERE run_id = ? AND key = ?", (run_id, OWNER_STARTED)
+                )
+            self.clear_cancel(run_id)
+        return None
 
     def request_cancel(self, run_id: int) -> None:
         self.set_meta(run_id, CANCEL_KEY, str(datetime.now(UTC).timestamp()))

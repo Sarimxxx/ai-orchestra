@@ -225,6 +225,10 @@ else:
     _CREATION_KWARGS: dict[str, Any] = {"start_new_session": True}
 
 
+#: Seconds a cancelled run waits for its killed child to be reaped.
+_REAP_S = 5.0
+
+
 async def run_process(spec: ProcessSpec) -> ProcessResult:
     """Run one child process to completion under the rules in the module docstring."""
     validate_argv(spec.argv)
@@ -243,6 +247,11 @@ async def run_process(spec: ProcessSpec) -> ProcessResult:
         returncode, timed_out, idle_timed_out = await supervisor.wait(tree)
     finally:
         tree.close()
+        if process.returncode is None:
+            # Cancelled (``orchestra cancel``, Ctrl+C): the tree is dead now; reap the
+            # child so its pipes and transport close instead of leaking.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(process.wait(), _REAP_S)
 
     return ProcessResult(
         argv=spec.argv,

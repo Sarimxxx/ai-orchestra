@@ -103,15 +103,16 @@ class Router:
         return tier
 
     def candidates(
-        self, role_name: str, tier: Tier, *, climb: bool = False
+        self, role_name: str, tier: Tier, *, climb: bool = False, unpinned: bool = False
     ) -> tuple[list[RoleSpec], bool]:
         """Candidates for ``role_name``. A role fixed in ``[roles]`` ignores the tier, unless
-        ``climb`` (the escalation ladder): then the tier's models of that provider."""
+        ``climb`` (the escalation ladder): then the tier's models of that provider.
+        ``unpinned`` (a stuck worker's handoff) ignores the fixed role: the whole tier."""
         tiered = [
             parse_role(spec).with_defaults() for spec in getattr(self.settings.routing.tiers, tier)
         ]
         configured = getattr(self.settings.roles, role_name, "auto")
-        if configured == "auto":
+        if configured == "auto" or unpinned:
             return tiered, False
         pinned = parse_role(configured).with_defaults()
         if climb:
@@ -126,9 +127,10 @@ class Router:
         exclude_vendors: Collection[str] = (),
         exclude: Collection[RoleSpec] = (),
         climb: bool = False,
+        unpinned: bool = False,
     ) -> RouteDecision:
         tier = tier or self.tier_for(role_name)
-        candidates, explicit = self.candidates(role_name, tier, climb=climb)
+        candidates, explicit = self.candidates(role_name, tier, climb=climb, unpinned=unpinned)
         ranked: list[Ranked] = []
         excluded: list[tuple[RoleSpec, str]] = []
         for index, role in enumerate(candidates):

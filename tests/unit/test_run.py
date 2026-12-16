@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import shutil
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 
 from orchestra.cli import main
-from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
+from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Roles, Settings
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.modes.pipelines import BUILTIN_MODES, get_mode
@@ -123,16 +124,79 @@ def test_failed_check_triggers_a_repair_round(tmp_path: Path, repo: Path) -> Non
 
 
 def test_gives_up_after_max_fixes_without_committing(tmp_path: Path, repo: Path) -> None:
-    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=1)
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=1, handoff=False)
     assert report.status == "failed"
     assert report.commit is None
     assert any("still failing after 1" in note for note in report.notes)
+    assert "stuck-worker" not in report.roles
     assert git(repo, "log", "--oneline", report.branch or "").count("\n") == 0  # only init
     store.close()
 
 
+def test_stuck_worker_hands_the_task_to_another_vendor(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=1)
+    assert report.status == "done", report.notes
+    assert report.roles["stuck-worker"].startswith("codex")
+    assert report.roles["worker"].startswith("antigravity")
+    assert report.roles["critic"].startswith("codex"), "the critic must not review itself"
+    assert [s.kind for s in report.steps][-2:] == ["repair-1", "repair-2"]
+    meta = store.meta(report.run_id or 0)
+    assert meta["handoff.from"].startswith("codex") and meta["handoff.at"] == "1"
+    assert meta["role.worker"].startswith("antigravity"), "--resume must keep the new worker"
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "BEGIN-DATA STUCK-AGENT" in log and "BEGIN-DATA TEST-LOG" in log
+    body = git(repo, "log", "-1", "--format=%b", report.branch or "")
+    assert "took over from codex" in body
+    store.close()
+
+
+def test_handoff_happens_only_once(tmp_path: Path, repo: Path) -> None:
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", critic="stubborn", max_fixes=1)
+    assert report.status == "failed"
+    assert report.commit is None
+    assert sum("took over" in note for note in report.notes) == 1
+    assert [s.kind for s in report.steps if s.kind.startswith("repair")] == [
+        "repair-1",
+        "repair-2",
+    ]
+    store.close()
+
+
+def test_a_failed_repair_round_hands_off_at_once(tmp_path: Path, repo: Path) -> None:
+    # stubborn writes the same wrong value again in round 2: "changed no file" = stuck
+    report, store = run(tmp_path, repo, "auto", worker="stubborn", max_fixes=2)
+    assert report.status == "done", report.notes
+    repairs = {s.kind: s.status for s in report.steps if s.kind.startswith("repair")}
+    assert repairs["repair-2"] == "failed"
+    assert any(note.startswith("repair round 2 failed") for note in report.notes)
+    assert report.roles["worker"].startswith("antigravity")
+    store.close()
+
+
+def test_no_handoff_without_another_vendor(tmp_path: Path, repo: Path) -> None:
+    providers = {"codex": make(Codex, "stubborn")}
+    store = StateStore(tmp_path / "s.sqlite3")
+    only_codex = settings(tmp_path, max_fixes=1, critic="never").model_copy(
+        update={"roles": Roles(worker="codex", critic="codex", planner="codex", scout="codex")}
+    )
+    engine = RunEngine(only_codex, providers, store)
+    report = asyncio.run(engine.run("auto", "make f return 2", repo))
+    assert report.status == "failed"
+    assert any("no worker of another vendor" in note for note in report.notes)
+    store.close()
+
+
+def test_no_handoff_flag() -> None:
+    from orchestra.cli import _run_overrides
+
+    args = argparse.Namespace(
+        verify=None, max_fixes=None, critic=None, strategy=None, no_handoff=True
+    )
+    assert _run_overrides(args) == {"verify": {"handoff": False}}
+
+
 def test_blocking_review_findings_feed_the_repair(tmp_path: Path, repo: Path) -> None:
-    report, store = run(tmp_path, repo, "auto", critic="findings", max_fixes=1)
+    report, store = run(tmp_path, repo, "auto", critic="findings", max_fixes=1, handoff=False)
     assert report.status == "failed"  # the fake critic always objects
     log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
     assert "BEGIN-DATA FINDINGS" in log

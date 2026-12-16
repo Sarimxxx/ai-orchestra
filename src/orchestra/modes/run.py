@@ -4,6 +4,8 @@
   never touched and only the controller commits.
 * A single worker edits; a critic from a *different vendor* reviews the diff with the
   test log; up to ``max_fixes`` repair rounds; tests — not agents — decide success.
+* A worker still stuck after its rounds hands the task, once, to a worker of another
+  vendor that sees the failure (``verify.handoff``); that worker gets its own rounds.
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
   quota pause.
 """
@@ -111,6 +113,12 @@ class _Context:
     fixes: int = 0
     #: Failure log of a cheaper attempt (the escalation ladder), shown to the worker.
     hint: str = ""
+    #: Whether a stuck worker may hand the task to another vendor (once per run).
+    handoff: bool = True
+    #: Repair rounds done when the handoff happened; ``None`` = no handoff yet.
+    handoff_at: int | None = None
+    #: What the stuck worker did, shown to the worker that took over.
+    handoff_note: str = ""
 
 
 class RunEngine:
@@ -148,11 +156,13 @@ class RunEngine:
         plan: Plan | None = None,
         review: bool = True,
         hint: str = "",
+        handoff: bool | None = None,
     ) -> RunReport:
         """One run. A race passes its racer as ``worker``, the shared ``plan`` and
         ``review=False`` (the race's tests and blind judge replace the critic); the
         escalation ladder passes its rung's worker, the shared plan and, as ``hint``,
-        what went wrong on the rung below."""
+        what went wrong on the rung below. Both pass ``handoff=False``: they change the
+        agent themselves; ``None`` follows ``verify.handoff``."""
         mode = get_mode(self.settings, mode_name)
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
@@ -162,7 +172,15 @@ class RunEngine:
         )
         with self._busy(roles):
             return await self._start(
-                mode, mode_name, task, cwd, roles, dry_run=dry_run, plan=plan, hint=hint
+                mode,
+                mode_name,
+                task,
+                cwd,
+                roles,
+                dry_run=dry_run,
+                plan=plan,
+                hint=hint,
+                handoff=self.settings.verify.handoff if handoff is None else handoff,
             )
 
     async def plan_only(
@@ -187,6 +205,7 @@ class RunEngine:
         dry_run: bool,
         plan: Plan | None = None,
         hint: str = "",
+        handoff: bool = True,
     ) -> RunReport:
         report = RunReport(
             None,
@@ -215,7 +234,8 @@ class RunEngine:
         }
         for key, value in meta.items():
             self.store.set_meta(run_id, key, value)
-        ctx = _Context(run_id, mode, task, cwd, roles, plan=plan, hint=hint)
+        ctx = _Context(run_id, mode, task, cwd, roles, plan=plan, hint=hint, handoff=handoff)
+        self.store.set_meta(run_id, "handoff.allowed", "1" if handoff else "0")
         if hint:
             self.store.set_meta(run_id, "hint", hint)
         if plan is not None and "plan" in mode.steps:
@@ -243,7 +263,7 @@ class RunEngine:
         roles = {
             key.removeprefix("role."): parse_role(value)
             for key, value in meta.items()
-            if key.startswith("role.")
+            if key.startswith("role.") and value  # an emptied role was dropped by a handoff
         }
         ctx = _Context(
             run_id,
@@ -253,7 +273,11 @@ class RunEngine:
             roles,
             fixes=int(meta.get("fixes", "0")),
             hint=meta.get("hint", ""),
+            handoff=meta.get("handoff.allowed", "1") == "1",
+            handoff_note=meta.get("handoff.note", ""),
         )
+        if "handoff.at" in meta:
+            ctx.handoff_at = int(meta["handoff.at"])
         if "worktree" in meta:
             ctx.workspace = Workspace(
                 Path(meta["repo"]), Path(meta["worktree"]), meta["branch"], meta["base"]
@@ -422,6 +446,12 @@ class RunEngine:
                 "do not repeat its mistakes."
             )
             parts.append(data_block("PREVIOUS-ATTEMPT", ctx.hint))
+        if ctx.handoff_note:
+            parts.append(
+                "Another agent worked on this task and got stuck; you take over. Its changes "
+                "are already in the working tree: keep what is right, undo what is wrong."
+            )
+            parts.append(data_block("STUCK-AGENT", ctx.handoff_note))
         if findings:
             parts.append("The previous attempt was rejected. Fix every problem below.")
             parts.append(findings)
@@ -524,21 +554,96 @@ class RunEngine:
         return "\n\n".join(problems)
 
     async def _repair_loop(self, ctx: _Context, report: RunReport) -> bool:
-        while problems := self._needs_repair(ctx):
-            if ctx.fixes >= self.settings.verify.max_fixes:
-                report.notes.append(f"still failing after {ctx.fixes} repair round(s)")
-                return False
-            ctx.fixes += 1
-            self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
-            self.emit(f"[repair {ctx.fixes}/{self.settings.verify.max_fixes}] …")
-            ok, detail = await self._work("implement", ctx, findings=problems)
-            report.steps.append(StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail))
-            if not ok:
-                return False
-            await self._verify_step("verify", ctx)
-            if "review" in ctx.mode.steps:
-                await self._review(ctx)
+        max_fixes = self.settings.verify.max_fixes
+        with contextlib.ExitStack() as held:
+            while problems := self._needs_repair(ctx):
+                limit = max_fixes + (ctx.handoff_at or 0)
+                if ctx.fixes >= limit:
+                    report.notes.append(f"still failing after {ctx.fixes} repair round(s)")
+                    if not await self._handoff(ctx, report, held):
+                        return False
+                    continue
+                ctx.fixes += 1
+                self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
+                self.emit(f"[repair {ctx.fixes}/{limit}] …")
+                ok, detail = await self._work("implement", ctx, findings=problems)
+                report.steps.append(
+                    StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail)
+                )
+                if not ok:
+                    report.notes.append(f"repair round {ctx.fixes} failed: {detail[:200]}")
+                    if not await self._handoff(ctx, report, held):
+                        return False
+                await self._verify_step("verify", ctx)
+                if "review" in ctx.mode.steps:
+                    await self._review(ctx)
         return True
+
+    async def _handoff(self, ctx: _Context, report: RunReport, held: contextlib.ExitStack) -> bool:
+        """Give the stuck worker's task to a worker of another vendor, once per run.
+
+        The new worker should differ from the critic too, so the review stays
+        independent; failing that, the critic is re-picked from a vendor other than the
+        new worker's. Candidates come from the tier lists only (no paid overflow)."""
+        stuck = ctx.roles.get("worker")
+        if not ctx.handoff or ctx.handoff_at is not None or stuck is None:
+            return False
+        if self.settings.verify.max_fixes == 0:
+            return False  # no repair rounds wanted, so none for a second worker either
+        # A fresh router: the stuck worker's rounds may have moved the pools.
+        router = await autoroute.make_router(
+            self.settings, self.providers, self.store, self.strategy, load=self.load
+        )
+        critic = ctx.roles.get("critic")
+        avoid = {stuck.vendor} | ({critic.vendor} if critic else set())
+        decision = router.decide("worker", exclude_vendors=avoid, unpinned=True)
+        if decision.chosen is None and critic is not None:
+            decision = router.decide("worker", exclude_vendors={stuck.vendor}, unpinned=True)
+        if decision.chosen is None:
+            report.notes.append(
+                "no worker of another vendor to take over: " + autoroute.explain_empty(decision)
+            )
+            return False
+        fresh = decision.chosen.role
+        if critic is not None and critic.vendor == fresh.vendor:
+            again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
+            if again.chosen is None:
+                del ctx.roles["critic"]
+                ctx.review = None
+                self.store.set_meta(ctx.run_id, "role.critic", "")
+                report.roles.pop("critic", None)
+                report.notes.append("no critic of another vendor left; the tests decide")
+            else:
+                ctx.roles["critic"] = again.chosen.role
+                self.store.set_meta(ctx.run_id, "role.critic", str(again.chosen.role))
+                report.roles["critic"] = str(again.chosen.role)
+        ctx.handoff_at = ctx.fixes
+        ctx.handoff_note = self._stuck_summary(ctx, report, stuck)
+        ctx.roles["worker"] = fresh
+        if self.load is not None:
+            held.enter_context(self.load.hold({fresh.provider}))
+        for key, value in (
+            ("role.worker", str(fresh)),
+            ("handoff.from", str(stuck)),
+            ("handoff.at", str(ctx.fixes)),
+            ("handoff.note", ctx.handoff_note),
+        ):
+            self.store.set_meta(ctx.run_id, key, value)
+        report.roles["worker"] = str(fresh)
+        report.roles["stuck-worker"] = str(stuck)
+        report.notes.append(f"worker {stuck} was stuck; {fresh} took over")
+        self.emit(f"[handoff] {stuck} is stuck → {fresh} takes over")
+        return True
+
+    @staticmethod
+    def _stuck_summary(ctx: _Context, report: RunReport, stuck: RoleSpec) -> str:
+        lines = [f"Agent {stuck} made {ctx.fixes} repair round(s) and the task still fails."]
+        lines += [
+            f"{step.kind}: {step.status} — {step.detail[:300]}"
+            for step in report.steps
+            if step.kind == "implement" or step.kind.startswith("repair-")
+        ]
+        return "\n".join(lines)
 
     async def _commit(self, ctx: _Context, report: RunReport) -> bool:
         assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
@@ -548,9 +653,11 @@ class RunEngine:
             report.notes.append("commit not confirmed; changes left in the worktree")
             return False
         worker = ctx.roles.get("worker")
+        stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
+        took_over = f" (took over from {stuck})" if stuck else ""
         message = (
             f"orchestra {report.mode}: {ctx.task.strip().splitlines()[0][:72]}\n\n"
-            f"Run {ctx.run_id}; worker {worker}; critic {ctx.roles.get('critic')}."
+            f"Run {ctx.run_id}; worker {worker}{took_over}; critic {ctx.roles.get('critic')}."
         )
         sha = await commit(ctx.workspace, message)
         report.commit = sha

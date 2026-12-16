@@ -331,6 +331,11 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--max-fixes", type=int, help="repair rounds after a failed check")
     parser.add_argument("--critic", choices=["always", "on-failure", "never"])
+    parser.add_argument(
+        "--no-handoff",
+        action="store_true",
+        help="keep a stuck worker; do not hand the task to an agent of another vendor",
+    )
     parser.add_argument("--cwd", type=Path, default=None)
     parser.add_argument("--json", action="store_true")
 
@@ -935,6 +940,8 @@ def _run_overrides(args: argparse.Namespace) -> dict[str, Any]:
         verify["max_fixes"] = args.max_fixes
     if args.critic:
         verify["critic"] = args.critic
+    if args.no_handoff:
+        verify["handoff"] = False
     overrides: dict[str, Any] = {"verify": verify} if verify else {}
     if args.strategy:
         overrides["routing"] = {"strategy": args.strategy}
@@ -966,8 +973,10 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
     with service.open_store(settings) as store:
         router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
         engine = RunEngine(settings, providers, store, strategy=args.strategy)
-        calls = estimate.mode_calls(mode, engine.pick_roles(router, mode), settings.verify)
-        found = estimate.build(f"run --mode {args.mode}", calls, store, router.pools)
+        roles = engine.pick_roles(router, mode)
+        calls = estimate.mode_calls(mode, roles, settings.verify)
+        notes = estimate.handoff_note(roles, settings.verify) if calls else []
+        found = estimate.build(f"run --mode {args.mode}", calls, store, router.pools, notes=notes)
     return _show_estimate(args, found)
 
 

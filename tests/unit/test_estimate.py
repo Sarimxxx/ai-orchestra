@@ -50,6 +50,17 @@ def test_mode_calls_follow_verify_settings() -> None:
     assert [c.label for c in no_critic] == ["worker"]
 
 
+def test_handoff_note_says_what_the_numbers_leave_out(store: StateStore) -> None:
+    note = estimate.handoff_note(ROLES, Verify())
+    assert len(note) == 1 and "up to 2 more call(s)" in note[0]
+    assert estimate.handoff_note(ROLES, Verify(handoff=False)) == []
+    assert estimate.handoff_note(ROLES, Verify(max_fixes=0)) == []
+    assert estimate.handoff_note({"planner": CODEX}, Verify()) == []
+    found = estimate.build("run", [], store, {}, notes=note)
+    assert found.as_json()["notes"] == note
+    assert estimate.render(found)[-1] == f"note: {note[0]}"
+
+
 def test_build_prices_pools(store: StateStore) -> None:
     store.record_cost_sample("codex", "gpt-x", "high", "codex", 0.02)
     store.record_cost_sample("codex", "gpt-x", "high", "codex", 0.02)
@@ -145,7 +156,13 @@ def test_cli_estimate_calls_no_agent(
     )
     assert "synthesizer" not in capsys.readouterr().out
     assert main(["run", "--estimate", "--mode", "plan", "--json"]) == 0
-    assert [c["label"] for c in json.loads(capsys.readouterr().out)["calls"]] == ["planner"]
+    planned = json.loads(capsys.readouterr().out)
+    assert [c["label"] for c in planned["calls"]] == ["planner"]
+    assert planned["notes"] == [], "a read-only mode has no worker to hand off"
+    assert main(["run", "--estimate", "--mode", "docs"]) == 0
+    assert "another vendor may take over" in capsys.readouterr().out
+    assert main(["run", "--estimate", "--mode", "docs", "--no-handoff"]) == 0
+    assert "another vendor" not in capsys.readouterr().out
     assert main(["run", "--estimate", "--max-fixes", "0", "--mode", "docs"]) == 0
     assert "1 call(s)" in capsys.readouterr().out
     assert no_runs(tmp_path)

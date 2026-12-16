@@ -177,8 +177,9 @@ async def run_race(
         entry = RaceEntry(racer)
         emit(f"race: {racer} starts")
         try:
+            # A racer stays its own vendor: no handoff, or racers would collide.
             entry.report = await engine.run(
-                mode_name, task, cwd, worker=racer, plan=report.plan, review=False
+                mode_name, task, cwd, worker=racer, plan=report.plan, review=False, handoff=False
             )
         except OrchestraError as exc:
             entry.error = str(exc)

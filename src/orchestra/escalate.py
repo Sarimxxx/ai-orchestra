@@ -213,8 +213,15 @@ async def run_escalation(
             continue
         emit(f"escalate: {tier} → {rung.worker} …")
         try:
+            # The ladder changes the agent itself: no handoff inside a rung.
             rung.report = await engine.run(
-                mode_name, task, cwd, worker=rung.worker, plan=report.plan, hint=hint
+                mode_name,
+                task,
+                cwd,
+                worker=rung.worker,
+                plan=report.plan,
+                hint=hint,
+                handoff=False,
             )
         except OrchestraError as exc:
             rung.error = str(exc)

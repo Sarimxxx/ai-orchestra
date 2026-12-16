@@ -243,6 +243,9 @@ class Verify(_Section):
     commands: tuple[tuple[str, ...], ...] = ()
     timeout_s: float = Field(default=900.0, gt=0)
     max_fixes: int = Field(default=2, ge=0, le=5)
+    #: A worker still failing after ``max_fixes`` rounds hands the task, once, to a worker
+    #: of another vendor (from the tier lists, never outside the plan) with its own rounds.
+    handoff: bool = True
     critic: Literal["always", "on-failure", "never"] = "always"
     fail_on: Literal["critical", "high", "medium", "low", "info"] = "high"
 

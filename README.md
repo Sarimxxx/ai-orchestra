@@ -86,6 +86,9 @@ flowchart LR
   exist before the fix.
 - **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
   Blocking findings go back to the worker, up to `max_fixes` times.
+- **Handoff.** A worker still stuck after its rounds hands the task, once, to an agent of
+  another vendor that sees what went wrong and gets its own rounds (`--no-handoff` to keep
+  one worker).
 
 ## Benchmark
 

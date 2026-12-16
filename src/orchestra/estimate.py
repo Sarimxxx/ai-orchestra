@@ -88,6 +88,8 @@ class Estimate:
     title: str
     lines: list[Line]
     pools: list[PoolLine]
+    #: What the numbers leave out (e.g. a possible handoff to another vendor).
+    notes: tuple[str, ...] = ()
 
     def as_json(self) -> dict[str, object]:
         return {
@@ -117,6 +119,7 @@ class Estimate:
                 }
                 for pool in self.pools
             ],
+            "notes": list(self.notes),
         }
 
 
@@ -151,6 +154,8 @@ def build(
     calls: Sequence[Call],
     store: StateStore,
     pools: Mapping[tuple[ProviderName, str], PoolView],
+    *,
+    notes: Sequence[str] = (),
 ) -> Estimate:
     model = CostModel(store)
     lines: list[Line] = []
@@ -188,7 +193,17 @@ def build(
                 used_now=view.used_5h if view else None,
             )
         )
-    return Estimate(title, lines, pool_lines)
+    return Estimate(title, lines, pool_lines, tuple(notes))
+
+
+def handoff_note(roles: Mapping[str, RoleSpec], verify: Verify) -> list[str]:
+    """A stuck worker may hand over to another vendor; who is not known in advance."""
+    if not verify.handoff or not verify.max_fixes or "worker" not in roles:
+        return []
+    return [
+        f"if {roles['worker']} gets stuck, a worker of another vendor may take over: "
+        f"up to {verify.max_fixes} more call(s), not counted above (--no-handoff to forbid)"
+    ]
 
 
 def render(found: Estimate) -> list[str]:
@@ -204,4 +219,5 @@ def render(found: Estimate) -> list[str]:
         now = "?" if pool.used_now is None else f"{pool.used_now:.0%}"
         after = f"  → {pool.after}" if pool.after else ""
         out.append(f"  {pool.provider} / {pool.pool}: now {now}, {pool.change}{after}")
+    out.extend(f"note: {note}" for note in found.notes)
     return out

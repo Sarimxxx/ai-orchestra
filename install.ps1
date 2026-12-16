@@ -31,7 +31,7 @@ function Find-Python {
         if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
         $rest = @($candidate | Select-Object -Skip 1)
         try {
-            $version = & $exe @rest -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+            $version = & $exe @rest -I -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
         } catch { continue }
         if ($LASTEXITCODE -ne 0 -or -not $version) { continue }
         $parts = "$version".Trim().Split(".")
@@ -58,12 +58,17 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 Write-Ok ((git --version) -join " ")
 
 Write-Step "Installing ai-orchestra ($Ref) for the current user"
-& $pyExe @pyArgs -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location "git+$Repo@$Ref"
+# -P (3.11+): never import modules from the current folder. Not -I: pip must still
+# see the user site to upgrade an existing install cleanly.
+& $pyExe @pyArgs -P -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location "git+$Repo@$Ref"
 if ($LASTEXITCODE -ne 0) { Stop-Install "pip failed; the lines above say why." }
 Write-Ok "installed"
 
 Write-Step "Making the 'orchestra' command available"
-$scripts = (& $pyExe @pyArgs -c "import os, sysconfig; print(sysconfig.get_path('scripts', os.name + '_user'))").Trim()
+$scripts = (& $pyExe @pyArgs -I -c "import os, sysconfig; print(sysconfig.get_path('scripts', os.name + '_user'))").Trim()
+if (-not [System.IO.Path]::IsPathRooted($scripts) -or -not $scripts.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
+    Stop-Install "unexpected Scripts folder '$scripts'; PATH was not changed."
+}
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $entries = @()
 if ($userPath) { $entries = $userPath.Split(";") | Where-Object { $_ } }

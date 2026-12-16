@@ -39,6 +39,13 @@ _FREE_FIRST_BONUS: Mapping[PlanKind, float] = {"free": 4.0, "local": 2.0, "paid"
 CostLookup = Callable[[ProviderName, str | None, str | None], CostEstimate | None]
 
 
+def _blocked_reason(pool: str, view: PoolView | None) -> str:
+    reason = f"pool {pool} blocked: {view.reason if view else ''}"
+    if view is not None and view.resets_at is not None:
+        reason += f"; resets {view.resets_at.astimezone():%Y-%m-%d %H:%M}"
+    return reason
+
+
 def pool_of(role: RoleSpec) -> str:
     kind = PROVIDER_TYPES.get(role.provider)
     return kind.pool_of_model(role.model) if kind is not None else role.provider
@@ -118,7 +125,7 @@ class Router:
             view = self.pools.get((role.provider, pool))
             state: PoolState = view.state if view else "unknown"
             if state == "blocked":
-                excluded.append((role, f"pool {pool} blocked: {view.reason if view else ''}"))
+                excluded.append((role, _blocked_reason(pool, view)))
                 continue
             score, reasons = self._score(role, index, len(candidates), state, view)
             ranked.append(Ranked(role, pool, state, score, tuple(reasons)))

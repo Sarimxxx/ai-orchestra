@@ -77,6 +77,7 @@ def test_executable_override_is_parsed_from_the_user_file(tmp_path: Path) -> Non
         ("state_dir = 'C:/Windows/Temp/x'\n", "state_dir"),
         ("[providers.claude_code]\nblocked_models = []\n", "providers.claude_code.blocked_models"),
         ("[providers.antigravity]\nplan = 'free'\n", "providers.antigravity.plan"),
+        ("[providers.codex]\nbudget = 1.0\n", "providers.codex.budget"),
     ],
 )
 def test_untrusted_project_file_cannot_pick_programs_or_paths(

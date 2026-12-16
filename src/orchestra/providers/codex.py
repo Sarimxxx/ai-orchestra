@@ -11,6 +11,9 @@ Verified on codex-cli 0.177.4 (2026-12-13):
 * ``codex login status`` prints "Logged in using ChatGPT" on stderr, without the plan;
   ``account/rateLimits/read`` carries it as ``rateLimits.planType`` (``team`` on
   Business; re-checked 2026-12-16).
+* app-server schema of 0.178.0: ``ordinaryUsageAllowed: false`` or a
+  ``rateLimitReachedType`` means included usage is gone regardless of the percentages
+  (``free``/``go`` plans covered by synthetic fixtures only).
 """
 
 from __future__ import annotations
@@ -252,9 +255,20 @@ def quota_from_rate_limits(response: dict[str, Any]) -> QuotaSnapshot:
                 )
             )
     windows.sort(key=lambda w: {"5h": 0, "weekly": 1}.get(w.kind, 2))
+    if _included_usage_exhausted(response, limits):
+        # The backend says no: "clients must not infer recovery from percentages or reset
+        # times" (app-server schema), so every window counts as full until the next read.
+        windows = [w.model_copy(update={"used_fraction": 1.0}) for w in windows] or [
+            QuotaWindow(kind="other", used_fraction=1.0)
+        ]
     return QuotaSnapshot(
         provider="codex", pool=POOL, windows=tuple(windows), source="account/rateLimits/read"
     )
+
+
+def _included_usage_exhausted(response: dict[str, Any], limits: dict[str, Any]) -> bool:
+    """``ordinaryUsageAllowed: false`` or a ``rateLimitReachedType`` (free plans hit this)."""
+    return response.get("ordinaryUsageAllowed") is False or bool(limits.get("rateLimitReachedType"))
 
 
 def overage_warnings(response: dict[str, Any]) -> list[str]:

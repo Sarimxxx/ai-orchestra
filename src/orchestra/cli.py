@@ -32,7 +32,7 @@ from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
-from orchestra.routing.pools import PoolView, assess
+from orchestra.routing.pools import PoolView
 from orchestra.routing.weights import model_weight
 
 _STATUS_MARK = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
@@ -271,9 +271,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     states: dict[tuple[str, str], PoolView] = {}
     for view in views:
         if view.snapshot is not None:
-            reserve = settings.routing.claude_reserve if view.provider == "claude-code" else 0.0
-            states[(view.provider, view.snapshot.pool)] = assess(
-                view.provider, view.snapshot.pool, view.snapshot, settings.routing, reserve=reserve
+            states[(view.provider, view.snapshot.pool)] = service.assess_pool(
+                settings, view.snapshot
             )
     if args.json:
         rows = []
@@ -698,6 +697,7 @@ synthesizer = "auto"
 
 # [providers.antigravity]
 # plan = "free"                # free | paid | local | key — agy cannot report it (user file only)
+# budget = 0.5                 # share of each quota window ai-orchestra may use (user file only)
 """
 
 

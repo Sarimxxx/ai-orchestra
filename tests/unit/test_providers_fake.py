@@ -177,6 +177,13 @@ def test_direct_quota_and_catalogs() -> None:
     assert asyncio.run(make(ClaudeCode).quota()) == []
 
 
+def test_agy_quota_report_warns_about_google_ai_credits() -> None:
+    _, warnings = asyncio.run(make(Antigravity).quota_report())
+    assert warnings == []
+    _, warnings = asyncio.run(make(Antigravity, "credits").quota_report())
+    assert len(warnings) == 1 and "250" in warnings[0]
+
+
 def test_codex_quota_error_from_app_server() -> None:
     from orchestra.providers import ProviderError
 

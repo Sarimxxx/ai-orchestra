@@ -11,6 +11,9 @@ Verified on agy 1.5.30 (2026-12-13):
 * ``agy login --status`` prints ``Signed in as <account> (Google OAuth).``; the account
   is never stored. Neither it nor ``agy usage`` names the plan (2026-12-16), so the plan
   comes from ``[providers.antigravity] plan`` or stays unknown.
+* ``agy -p "/credits" --output-format json`` is a headless report (agy 1.5.31+, no model
+  turn, re-checked on 1.5.32): ``command.data.remaining_credits``. Google AI credits can
+  pay for usage beyond the plan, so a positive balance is a paid-overflow warning.
 * Read-only needs explicit ``permissions.deny`` rules (see ``READ_ONLY_SETTINGS``).
 """
 
@@ -50,6 +53,7 @@ READ_ONLY_SETTINGS = json.dumps(
 )
 WRITE_SETTINGS = json.dumps({"toolPermission": "proceed-in-sandbox"}, separators=(",", ":"))
 THIRD_PARTY_POOL = "Claude and GPT models"
+_CREDITS_TIMEOUT = "30s"
 GEMINI_POOL = "Gemini Models"
 
 
@@ -105,6 +109,28 @@ class Antigravity(Provider):
                 f"agy usage --json: {message[:500] or exc}",
             ) from exc
         return parse_usage(data)
+
+    async def quota_report(self) -> tuple[list[QuotaSnapshot], list[str]]:
+        snapshots = await self.quota()
+        return snapshots, await self.credit_warnings()
+
+    async def credit_warnings(self) -> list[str]:
+        # A fixed slash command, not a user prompt. Should a future agy treat it as a
+        # prompt, the read-only rules and the print timeout keep that turn harmless.
+        result = await self.call(
+            [
+                "-p",
+                "/credits",
+                "--output-format",
+                "json",
+                "--settings",
+                READ_ONLY_SETTINGS,
+                "--print-timeout",
+                _CREDITS_TIMEOUT,
+            ],
+            timeout_s=60,
+        )
+        return credit_warnings(result.stdout_text)
 
     def model_slug(self, request: TaskRequest) -> str:
         model = request.model or self.default_model
@@ -242,6 +268,24 @@ def _parse_time(value: object) -> datetime | None:
 
 def _window_kind(value: object) -> WindowKind:
     return value if value in ("5h", "weekly") else "other"
+
+
+def credit_warnings(text: str) -> list[str]:
+    """``agy -p "/credits" --output-format json`` → paid-overflow warnings."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = None
+    command = as_dict(data.get("command")) if isinstance(data, dict) else {}
+    if command.get("name") != "credits":
+        return ["could not read Google AI credits; check them in Antigravity (/credits)"]
+    remaining = as_dict(command.get("data")).get("remaining_credits")
+    if isinstance(remaining, int | float) and not isinstance(remaining, bool) and remaining > 0:
+        return [
+            f"Google AI credits available ({remaining:g}): Antigravity can spend them "
+            "beyond the plan quota (paid overflow)"
+        ]
+    return []
 
 
 def parse_usage(data: dict[str, Any]) -> list[QuotaSnapshot]:

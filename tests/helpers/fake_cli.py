@@ -3,7 +3,7 @@
 Usage (as an executable override): ``python fake_cli.py <provider> <scenario> <real args...>``
 
 Scenarios: ``ok`` (normal, paid plan), ``free`` (as ``ok`` on a free plan), ``quota``
-(limit reached), ``auth`` (signed out / API key),
+(limit reached), ``auth`` (signed out / API key), ``credits`` (agy has Google AI credits),
 ``leaky`` (ignores read-only and writes the canary file), ``garbage`` (unparseable output),
 ``hang`` (never answers). Successful runs answer with a JSON object holding the argv and
 the prompt so tests can assert exactly what the provider sent.
@@ -257,6 +257,12 @@ def agy(scenario: str, args: list[str]) -> int:
         return 0
     if args[:2] == ["usage", "--json"]:
         print((FIXTURES / "agy_usage.json").read_text(encoding="utf-8"))
+        return 0
+    if args[:2] == ["-p", "/credits"]:
+        report = json.loads((FIXTURES / "agy_credits.json").read_text(encoding="utf-8"))
+        if scenario == "credits":
+            report["command"]["data"]["remaining_credits"] = 250
+        print(json.dumps(report))
         return 0
     line = sys.stdin.readline()
     prompt = json.loads(line)["message"]["content"]

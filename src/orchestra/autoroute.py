@@ -16,7 +16,7 @@ from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.base import Access
 from orchestra.roles import RoleSpec
 from orchestra.routing.costmodel import CostModel
-from orchestra.routing.pools import PoolView, assess
+from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Ranked, RouteDecision, Router
 
 #: Errors after which the same task is retried once on the next-best *other* pool.
@@ -30,11 +30,7 @@ async def pool_views(
     for view in await service.collect_quota(providers, store):
         if view.snapshot is None:
             continue
-        reserve = settings.routing.claude_reserve if view.provider == "claude-code" else 0.0
-        pool = view.snapshot.pool
-        views[(view.provider, pool)] = assess(
-            view.provider, pool, view.snapshot, settings.routing, reserve=reserve
-        )
+        views[(view.provider, view.snapshot.pool)] = service.assess_pool(settings, view.snapshot)
     return views
 
 
@@ -72,7 +68,11 @@ async def make_router(
 
 def explain_empty(decision: RouteDecision) -> str:
     reasons = "; ".join(f"{role}: {why}" for role, why in decision.excluded) or "no candidates"
-    return f"no agent available for role {decision.role_name!r} ({reasons})"
+    message = f"no agent available for role {decision.role_name!r} ({reasons})"
+    if any("blocked" in why for _, why in decision.excluded):
+        # ADR 0002: an exhausted pool is parked until it resets, never topped up.
+        message += "; try again after the reset (paid overflow is never used)"
+    return message
 
 
 # ----------------------------------------------------------------- cost samples

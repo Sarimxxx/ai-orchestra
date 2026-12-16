@@ -11,8 +11,13 @@ import pytest
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings
 from orchestra.core.process import ProcessResult
 from orchestra.providers import Antigravity, ClaudeCode, Codex, ProviderError, TaskRequest
-from orchestra.providers.antigravity import READ_ONLY_SETTINGS, parse_models, parse_usage
-from orchestra.providers.base import classify_failure, iter_json_lines, safe_token
+from orchestra.providers.antigravity import (
+    READ_ONLY_SETTINGS,
+    credit_warnings,
+    parse_models,
+    parse_usage,
+)
+from orchestra.providers.base import classify_failure, iter_json_lines, plan_kind, safe_token
 from orchestra.providers.claude_code import quota_from_rate_info
 from orchestra.providers.codex import overage_warnings, parse_catalog, quota_from_rate_limits
 
@@ -205,3 +210,79 @@ def test_agy_write_mode_runs_commands_in_the_sandbox() -> None:
     assert args[args.index("--mode") + 1] == "accept-edits"
     assert "--sandbox" in args
     assert json.loads(args[args.index("--settings") + 1]) == json.loads(WRITE_SETTINGS)
+
+
+# ------------------------------------------- free plans (synthetic fixtures, phase B.1)
+# Shaped by the verified app-server schema / agy output, not captured from a free account:
+# the owner keeps one account per vendor (invariant 5). Re-check live in phase H.
+def fixture_json(name: str) -> dict[str, object]:
+    data = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    return data
+
+
+def test_codex_free_plan_with_exhausted_usage_is_full_in_every_window() -> None:
+    response = fixture_json("codex_rate_limits_free.synthetic.json")
+    limits = response["rateLimits"]
+    assert isinstance(limits, dict)
+    assert plan_kind(limits["planType"]) == "free"
+    snapshot = quota_from_rate_limits(response)
+    assert [(w.kind, w.used_fraction) for w in snapshot.windows] == [("weekly", 1.0)]
+    assert overage_warnings(response) == []
+
+
+def test_codex_go_is_a_paid_plan_with_both_windows() -> None:
+    response = fixture_json("codex_rate_limits_go.synthetic.json")
+    limits = response["rateLimits"]
+    assert isinstance(limits, dict)
+    assert plan_kind(limits["planType"]) == "paid"
+    snapshot = quota_from_rate_limits(response)
+    assert [(w.kind, w.used_fraction) for w in snapshot.windows] == [
+        ("5h", 0.2),
+        ("weekly", 0.4),
+    ]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"ordinaryUsageAllowed": False,
+         "rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300}}},
+        {"rateLimits": {"rateLimitReachedType": "workspace_member_usage_limit_reached",
+                        "primary": {"usedPercent": 10, "windowDurationMins": 300}}},
+        {"ordinaryUsageAllowed": False, "rateLimits": {}},
+    ],
+)  # fmt: skip
+def test_codex_backend_refusal_wins_over_percentages(response: dict[str, object]) -> None:
+    snapshot = quota_from_rate_limits(response)
+    assert snapshot.windows
+    assert all(w.used_fraction == 1.0 for w in snapshot.windows)
+
+
+def test_codex_ordinary_usage_unknown_is_not_a_refusal() -> None:
+    window = {"usedPercent": 10, "windowDurationMins": 300}
+    response = {"ordinaryUsageAllowed": None, "rateLimits": {"primary": window}}
+    assert quota_from_rate_limits(response).windows[0].used_fraction == pytest.approx(0.1)
+
+
+def test_agy_free_account_with_a_weekly_window_only() -> None:
+    [gemini] = parse_usage(fixture_json("agy_usage_free_weekly.synthetic.json"))
+    assert [(w.kind, w.used_fraction) for w in gemini.windows] == [("weekly", 0.75)]
+
+
+def test_agy_credits_report() -> None:
+    text = (FIXTURES / "agy_credits.json").read_text(encoding="utf-8")
+    assert credit_warnings(text) == []
+    data = json.loads(text)
+    data["command"]["data"]["remaining_credits"] = 120
+    [warning] = credit_warnings(json.dumps(data))
+    assert "120" in warning and "paid overflow" in warning
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "not json", '{"status":"SUCCESS","response":"some model answer","num_turns":1}'],
+)
+def test_agy_credits_unreadable_is_a_warning_not_silence(text: str) -> None:
+    [warning] = credit_warnings(text)
+    assert "could not read" in warning

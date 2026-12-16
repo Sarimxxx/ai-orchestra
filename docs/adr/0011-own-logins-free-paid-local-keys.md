@@ -43,3 +43,18 @@ What the CLIs report (checked live on 2026-12-16):
   config)`); `orchestra route --strategy free-first` shows `plan …` and the bonus.
 - Plan names are vendor strings that may change; an unknown one degrades to `paid`.
 - Codex `auth_status` now also starts the app-server once (about a second).
+
+## Addendum (phase B.1, 2026-12-16)
+- **Pool budget.** `[providers.<name>] budget` (user file only) is the share of every
+  quota window ai-orchestra may use; beyond it the pool is blocked like an exhausted one.
+  With Claude's `claude_reserve` the stricter limit wins.
+- **Any window blocks.** Windows of other lengths (`other`) block a pool too, so an
+  unfamiliar free-plan limit cannot be overrun.
+- **Backend refusal wins.** Codex `ordinaryUsageAllowed: false` or a
+  `rateLimitReachedType` marks every window full, whatever the percentages say.
+- **Parking.** When every candidate is blocked, the error names each pool's reset time and
+  says to retry after it; nothing is topped up with paid usage.
+- **Credits.** `doctor` reads Antigravity's Google AI credits (`agy -p "/credits"`, a
+  zero-cost report) and warns when a balance could pay for overflow, like Codex credits.
+- Free-plan behaviour is tested on synthetic fixtures (`*.synthetic.json`) built from the
+  verified schemas; a live free-account run is left for phase H (one account per vendor).

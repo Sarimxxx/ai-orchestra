@@ -45,9 +45,14 @@ def assess(  # noqa: PLR0911 - one return per state reads best
     routing: Routing,
     *,
     reserve: float = 0.0,
+    budget: float | None = None,
     now: datetime | None = None,
 ) -> PoolView:
-    """Classify one pool. ``reserve`` keeps that share of the 5-hour window untouched."""
+    """Classify one pool.
+
+    ``reserve`` keeps that share of the 5-hour window untouched; ``budget`` is the share of
+    *every* window the orchestrator may use (``[providers.<name>] budget``).
+    """
     now = now or datetime.now(UTC)
     if snapshot is None:
         return PoolView(provider, pool, "unknown", "no quota data yet")
@@ -59,11 +64,19 @@ def assess(  # noqa: PLR0911 - one return per state reads best
     def view(state: PoolState, reason: str, resets: datetime | None = None) -> PoolView:
         return PoolView(provider, pool, state, reason, resets_at=resets, **base)
 
-    for label, window in (("5-hour", five), ("weekly", week)):
-        if window and window.used_fraction is not None and window.used_fraction >= routing.block_at:
-            return view(
-                "blocked", f"{label} window {window.used_fraction:.0%} used", window.resets_at
-            )
+    # Windows of other lengths (a free plan's daily limit, say) can block a pool too.
+    others = [
+        window
+        for window in (_rolled_over(w, now) for w in snapshot.windows if w.kind == "other")
+        if window is not None
+    ]
+    limit = routing.block_at if budget is None else min(routing.block_at, budget)
+    for label, window in (("5-hour", five), ("weekly", week), *(("other", w) for w in others)):
+        if window and window.used_fraction is not None and window.used_fraction >= limit:
+            reason = f"{label} window {window.used_fraction:.0%} used"
+            if limit < routing.block_at:
+                reason += f"; budget {limit:.0%}"
+            return view("blocked", reason, window.resets_at)
     if reserve > 0 and used_5h is not None and used_5h >= 1.0 - reserve:
         resets = five.resets_at if five else None
         return view(

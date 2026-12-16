@@ -24,6 +24,7 @@ from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.manual import ManualRelay
 from orchestra.providers.registry import PROVIDER_TYPES, section_name
 from orchestra.roles import RoleSpec
+from orchestra.routing.pools import PoolView, assess
 
 STATE_FILE_NAME = "state.sqlite3"
 RELAY_DIR_NAME = "relay"
@@ -92,6 +93,22 @@ class QuotaView:
 def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
     section = settings.providers.section(section_name(name))
     return section if section is not None else ProviderSettings()
+
+
+def assess_pool(
+    settings: Settings, snapshot: QuotaSnapshot, *, now: datetime | None = None
+) -> PoolView:
+    """Pool state with the user's limits: Claude's reserve and the provider's budget."""
+    reserve = settings.routing.claude_reserve if snapshot.provider == "claude-code" else 0.0
+    return assess(
+        snapshot.provider,
+        snapshot.pool,
+        snapshot,
+        settings.routing,
+        reserve=reserve,
+        budget=_settings_for(settings, snapshot.provider).budget,
+        now=now,
+    )
 
 
 def build_providers(

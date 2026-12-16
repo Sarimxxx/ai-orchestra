@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import autoroute
+from orchestra import autoroute, service
 from orchestra.cli import main
 from orchestra.core import config
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Routing, Settings
@@ -105,6 +105,45 @@ def test_stale_window_that_already_reset_counts_as_empty() -> None:
     later = NOW + timedelta(hours=4)  # the 5h window (reset at NOW+3h) has rolled over
     assert assess("claude-code", "claude", old, Routing(), now=NOW).state == "blocked"
     assert assess("claude-code", "claude", old, Routing(), now=later).state == "normal"
+
+
+@pytest.mark.parametrize(
+    ("budget", "state", "reason"),
+    [
+        (None, "normal", "plenty left"),
+        (0.3, "blocked", "5-hour window 35% used; budget 30%"),
+        (0.99, "normal", "plenty left"),  # above block_at: block_at still rules
+    ],
+)
+def test_budget_blocks_a_pool_early(budget: float | None, state: str, reason: str) -> None:
+    view = assess("codex", "codex", snap(0.35, 0.1), Routing(), budget=budget, now=NOW)
+    assert (view.state, view.reason) == (state, reason)
+
+
+def test_budget_and_claude_reserve_the_stricter_wins() -> None:
+    settings = Settings.model_validate({"providers": {"claude_code": {"budget": 0.5}}})
+    snapshot = snap(0.55, 0.1, provider="claude-code", pool="claude")
+    blocked = service.assess_pool(
+        settings, snapshot, now=NOW
+    )  # reserve 0.40 → limit 0.60; budget 0.5
+    assert blocked.state == "blocked" and "budget 50%" in blocked.reason
+    assert service.assess_pool(Settings(), snapshot, now=NOW).state == "normal"  # 55% < 60%
+
+
+def test_a_full_window_of_another_length_blocks_the_pool() -> None:
+    """A free plan may report, say, a daily window: it must block like the known ones."""
+    daily = QuotaSnapshot(
+        provider="codex",
+        pool="codex",
+        source="t",
+        observed_at=NOW,
+        windows=(QuotaWindow(kind="other", used_fraction=1.0, resets_at=NOW + timedelta(hours=9)),),
+    )
+    view = assess("codex", "codex", daily, Routing(), now=NOW)
+    assert view.state == "blocked"
+    assert view.resets_at == NOW + timedelta(hours=9)
+    later = assess("codex", "codex", daily, Routing(), now=NOW + timedelta(hours=10))
+    assert later.state == "unknown"  # rolled over; no 5h/weekly data to judge by
 
 
 # -------------------------------------------------------------------- cost model
@@ -255,6 +294,21 @@ def test_free_first_does_not_lift_a_blocked_free_pool() -> None:
         Settings(), pools, available=("codex", "antigravity"), plans=plans, strategy="free-first"
     ).decide("worker")
     assert [r.role.provider for r in decision.ranked] == ["codex"]
+
+
+def test_no_agent_error_names_the_reset_and_parks() -> None:
+    resets = NOW + timedelta(hours=5)
+    pools = {
+        ("codex", "codex"): PoolView("codex", "codex", "blocked", "weekly window 100% used",
+                                     resets_at=resets),
+    }  # fmt: skip
+    decision = router(pools, available=("codex",)).decide("worker")
+    assert decision.chosen is None
+    message = autoroute.explain_empty(decision)
+    assert f"resets {resets.astimezone():%Y-%m-%d %H:%M}" in message
+    assert "try again after the reset (paid overflow is never used)" in message
+    unavailable = router(available=()).decide("worker")
+    assert "after the reset" not in autoroute.explain_empty(unavailable)
 
 
 def test_pool_of() -> None:

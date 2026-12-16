@@ -399,5 +399,5 @@ def test_opencode_models_parser() -> None:
     models = opencode_models("opencode/big-pickle\nbanner text\nollama/study\n")
     assert [(m.id, m.pool) for m in models] == [
         ("opencode/big-pickle", "opencode-zen"),
-        ("ollama/study", "opencode-ollama"),
+        ("ollama/study", "local"),
     ]

@@ -9,7 +9,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
 
 from orchestra.core.config import ProviderSettings, Settings
 from orchestra.core.env import build_child_env, find_leaks
@@ -21,6 +20,7 @@ from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.providers import Provider, TaskRequest, TaskResult
+from orchestra.providers.base import HealthStatus
 from orchestra.providers.manual import ManualRelay
 from orchestra.providers.registry import PROVIDER_TYPES, section_name
 from orchestra.roles import RoleSpec
@@ -81,7 +81,7 @@ def _canary_violations(workdir: Path) -> list[str]:
     return violations
 
 
-CheckStatus = Literal["ok", "warn", "fail", "info"]
+CheckStatus = HealthStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +228,9 @@ async def _provider_checks(provider: Provider) -> list[Check]:
             detail += f"; blocked: {', '.join(provider.settings.blocked_models)}"
         checks.append(Check(name, "models", "ok", detail))
         checks += [Check(name, "billing", "warn", w) for w in provider.billing_warnings()]
+        checks += [
+            Check(name, row, status, detail) for row, status, detail in await provider.health()
+        ]
     except OrchestraError as exc:
         checks.append(Check(name, "probe", "fail", str(exc)))
     return checks

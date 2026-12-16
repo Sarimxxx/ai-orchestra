@@ -212,6 +212,18 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
 - **Verified:** local models `study` (4.6 GB), `study-qwen` (3.3 GB), plus two embedding
   models. 6 GB VRAM limits us to ~7–8B models at 4-bit.
 
+### Verified live, step B.5 (2026-12-16, Ollama 0.40.22, `opencode` 1.19.6)
+- **Correction:** OpenCode 1.19.6 does **not** auto-discover Ollama (`opencode models
+  ollama` → "Provider not found", with Ollama running). An inline `provider.ollama` entry
+  (`@ai-sdk/openai-compatible`, `baseURL http://127.0.0.1:11434/v1`, one model) works.
+- A read-only run on `ollama/qwen3:4b` answered PONG: 99 s cold, 14 s warm; 4 098 input
+  tokens (OpenCode's system prompt) in an 8 192-token context (`/api/ps`
+  `context_length`), so little room is left for files on this GPU.
+- `/api/show` → `capabilities` (`tools`, `embedding`, …): 6 of 8 local models can call
+  tools; the two embedding models cannot and are not offered.
+- `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader` → RTX 4050 Laptop,
+  6 141 MiB.
+
 ## Sources
 - https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan
 - https://learn.chatgpt.com/docs/pricing

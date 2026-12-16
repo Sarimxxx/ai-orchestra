@@ -32,6 +32,8 @@ DEFAULT_WEIGHTS: Mapping[str, float] = {
     "haiku": 0.05,
     "sonnet": 0.5,
     "opus": 1.0,
+    #: Local Ollama models cost no quota, but small and slow: a low prior either way.
+    "ollama/": 0.1,
 }
 
 EFFORT_FACTOR: Mapping[str, float] = {

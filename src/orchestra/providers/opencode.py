@@ -31,6 +31,7 @@ Part 2 (step B.4), verified 2026-12-16:
 * Providers other than Zen appear only once a key sits in OpenCode's store
   (``opencode providers login``, done by the user); ``*_API_KEY`` variables never reach it.
 * GitHub Models is not an OpenCode 1.19.6 provider.
+* Local models (``ollama/<name>``, step B.5) run through Ollama: see ``ollama.py``.
 """
 
 from __future__ import annotations
@@ -41,9 +42,11 @@ from typing import ClassVar
 
 from orchestra.core.models import QuotaSnapshot
 from orchestra.core.process import ProcessResult
+from orchestra.providers import ollama
 from orchestra.providers.base import (
     AuthStatus,
     ErrorKind,
+    HealthStatus,
     ModelInfo,
     Provider,
     ProviderError,
@@ -56,6 +59,8 @@ from orchestra.providers.base import (
 )
 
 ZEN_POOL = "opencode-zen"
+#: Local models: no quota window, no bill; the router still prefers listed roles first.
+LOCAL_POOL = "local"
 FREE_MODEL = "opencode/deepseek-v4.1-flash-free"
 RUN_TITLE = "orchestra"
 _READ_ONLY: dict[str, object] = {
@@ -81,7 +86,10 @@ READ_ONLY_CONFIG = json.dumps(_READ_ONLY, separators=(",", ":"))
 
 def run_config(model: str) -> str:
     """Read-only config for one run that can reach no model but ``model``."""
-    pinned = {**_READ_ONLY, "enabled_providers": [model.partition("/")[0]], "small_model": model}
+    provider, _, name = model.partition("/")
+    pinned = {**_READ_ONLY, "enabled_providers": [provider], "small_model": model}
+    if provider == "ollama":
+        pinned["provider"] = {"ollama": ollama.provider_block(name)}
     return json.dumps(pinned, separators=(",", ":"))
 
 
@@ -100,6 +108,8 @@ class OpenCode(Provider):
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:
         provider = (model or FREE_MODEL).partition("/")[0]
+        if provider == "ollama":
+            return LOCAL_POOL
         return ZEN_POOL if provider == "opencode" else f"opencode-{provider}"
 
     def extra_env(self) -> dict[str, str]:
@@ -145,11 +155,26 @@ class OpenCode(Provider):
         result = await self.call(["models"], timeout_s=120)
         if not result.ok:
             raise ProviderError(classify_failure(result.stderr_text), result.stderr_text[:500])
+        local = await ollama.local_state()
+        listed = parse_models(result.stdout_text)
+        listed += parse_models("".join(f"ollama/{name}\n" for name in local.tool_models))
         return [
-            model
-            for model in parse_models(result.stdout_text)
-            if self.is_allowed(model.id) and not self.is_blocked(model.id)
+            model for model in listed if self.is_allowed(model.id) and not self.is_blocked(model.id)
         ]
+
+    async def health(self) -> list[tuple[str, HealthStatus, str]]:
+        local = await ollama.local_state()
+        if local.version is None:
+            return [("ollama", "info", f"not running at {ollama.OLLAMA_URL}: no local models")]
+        rows: list[tuple[str, HealthStatus, str]] = []
+        if local.tool_models:
+            names = ", ".join(local.tool_models)
+            rows.append(("ollama", "ok", f"{local.version}; models with tool calls: {names}"))
+        else:
+            rows.append(("ollama", "warn", f"{local.version}; no downloaded model can call tools"))
+        gpu = await ollama.gpu_memory()
+        rows.append(("gpu", "info", gpu or "no NVIDIA GPU found (nvidia-smi); CPU is slow"))
+        return rows
 
     async def quota(self) -> list[QuotaSnapshot]:
         return []
@@ -231,8 +256,11 @@ def is_zen_free(model_id: str) -> bool:
 
 
 def is_free(model_id: str) -> bool:
-    """Free by its id alone: Zen ``*-free`` or an OpenRouter ``:free`` variant."""
+    """Free by its id alone: Zen ``*-free``, an OpenRouter ``:free`` variant or a local
+    Ollama model."""
     provider, _, name = model_id.lower().partition("/")
+    if provider == "ollama":
+        return bool(name)
     if provider == "openrouter":
         return len(name) > len(":free") and name.endswith(":free")
     return is_zen_free(model_id)

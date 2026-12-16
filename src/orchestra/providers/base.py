@@ -23,6 +23,7 @@ from orchestra.core.resolve import Executable, resolve_executable
 
 Access = Literal["read-only", "workspace-write"]
 ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
+HealthStatus = Literal["ok", "warn", "fail", "info"]
 
 #: ``/`` is for OpenCode's ``provider/model`` ids; never first, so never an option or root.
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
@@ -255,6 +256,10 @@ class Provider(ABC):
 
     def billing_warnings(self) -> list[str]:
         """Accounts whose billing the user must keep off; ``doctor`` shows each one."""
+        return []
+
+    async def health(self) -> list[tuple[str, HealthStatus, str]]:
+        """Extra ``doctor`` rows (name, status, detail) beyond the common checks."""
         return []
 
     # ----------------------------------------------------------- operations

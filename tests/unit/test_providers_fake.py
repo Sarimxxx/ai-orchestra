@@ -528,7 +528,6 @@ def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:
     [
         "anthropic/claude-opus-5",
         "opencode/big-pickle",
-        "ollama/x",
         "openrouter/google/lyria-4",
         "groq/llama-4-scout:free",
     ],

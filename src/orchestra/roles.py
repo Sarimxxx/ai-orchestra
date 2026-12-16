@@ -64,7 +64,13 @@ def parse_roles(specs: str) -> list[RoleSpec]:
 
 
 def ensure_independent_critic(critic: RoleSpec, author_vendor: str | None) -> None:
-    """Hard rule: a model never reviews work from its own vendor."""
+    """Hard rules: a model never reviews work from its own vendor, and a local model never
+    reviews at all until a read-only canary covers local models (plan step B.5)."""
+    if critic.model and critic.model.lower().startswith("ollama/"):
+        raise OrchestraError(
+            f"critic {critic} is a local model; local models cannot review yet "
+            "(no read-only canary covers them)"
+        )
     if author_vendor is not None and critic.vendor == author_vendor:
         raise OrchestraError(
             f"critic {critic} is from the same vendor ({critic.vendor}) as the author; "

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +69,37 @@ ApprovePlan = Callable[[Plan], PlanDecision]
 RepairNote = Callable[[int, int], str]
 #: Re-plans one run may ask for before the gate gives up.
 MAX_PLAN_REVISIONS = 5
+
+
+async def ask_person(ask: Callable[..., _T], *args: Any) -> _T:
+    """Wait for a person's answer without stopping the event loop (audit R8, K6).
+
+    ``ask`` may block (``input()`` on a terminal, or a queue a window fills); it runs on a
+    daemon thread, so the cancel watcher and parallel runs keep going, and a cancel ends
+    the wait at once. The thread itself may stay blocked on its prompt; being a daemon,
+    it never keeps the process alive."""
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[_T] = loop.create_future()
+
+    def deliver(value: _T | None, error: BaseException | None) -> None:
+        if answer.done():  # the wait was cancelled meanwhile
+            return
+        if error is not None:
+            answer.set_exception(error)
+        else:
+            answer.set_result(value)  # type: ignore[arg-type]
+
+    def work() -> None:
+        try:
+            value, error = ask(*args), None
+        except BaseException as exc:  # handed over to the waiting task
+            value, error = None, exc
+        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits
+            loop.call_soon_threadsafe(deliver, value, error)
+
+    threading.Thread(target=work, name="orchestra-ask", daemon=True).start()
+    return await answer
+
 
 #: Steps in which the worker edits files.
 WORK_STEPS = frozenset({"implement", "repro", "tests", "docs"})
@@ -581,7 +613,7 @@ class RunEngine:
             summary = f"{len(plan.steps)} steps: {plan.summary}"
             if self.approve_plan is None:
                 return True, summary
-            decision = self.approve_plan(plan)
+            decision = await ask_person(self.approve_plan, plan)
             if decision.action == "approve":
                 self.store.set_meta(ctx.run_id, "plan.approved", "1")
                 return True, f"approved; {summary}"
@@ -620,8 +652,8 @@ class RunEngine:
     async def _work(self, kind: str, ctx: _Context, *, findings: str = "") -> tuple[bool, str]:
         if ctx.workspace is None:  # defence in depth: ModeSpec validation already forbids it
             raise OrchestraError(f"refusing step {kind!r}: writes happen only in a worktree")
-        if self.confirm and not self.confirm(
-            f"Let {ctx.roles['worker']} edit files in {self._workdir(ctx)} ({kind})?"
+        if self.confirm and not await ask_person(
+            self.confirm, f"Let {ctx.roles['worker']} edit files in {self._workdir(ctx)} ({kind})?"
         ):
             raise OrchestraError("stopped: edit not confirmed")
         parts = [
@@ -669,8 +701,9 @@ class RunEngine:
     async def _verify_step(self, kind: str, ctx: _Context) -> tuple[bool, str]:
         if ctx.workspace is None:
             raise OrchestraError(f"refusing step {kind!r}: code runs only in a worktree")
-        if self.confirm and not self.confirm(
-            f"Run the verification commands on agent-written code in {ctx.workspace.path}?"
+        if self.confirm and not await ask_person(
+            self.confirm,
+            f"Run the verification commands on agent-written code in {ctx.workspace.path}?",
         ):
             raise OrchestraError("stopped: verification not confirmed")
         workdir = self._workdir(ctx)
@@ -683,6 +716,11 @@ class RunEngine:
             forbidden_roots=(repo, workdir),
         )
         ctx.verification = result
+        if broken := result.broken:
+            raise OrchestraError(
+                f"the verification command cannot run: {broken}; install it there or set "
+                "[verify] commands"
+            )
         if kind == "expect-fail":
             if result.skipped:
                 return False, "no verification command; cannot prove the reproduction"
@@ -757,7 +795,9 @@ class RunEngine:
                     continue
                 ctx.fixes += 1
                 self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
-                note = self.repair_note(ctx.fixes, limit).strip() if self.repair_note else ""
+                note = ""
+                if self.repair_note is not None:
+                    note = (await ask_person(self.repair_note, ctx.fixes, limit)).strip()
                 if note:
                     self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
                     # the person's own words: plain text after the untrusted DATA blocks
@@ -847,8 +887,8 @@ class RunEngine:
 
     async def _commit(self, ctx: _Context, report: RunReport) -> bool:
         assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
-        if self.confirm and not self.confirm(
-            f"Commit the result to branch {ctx.workspace.branch}?"
+        if self.confirm and not await ask_person(
+            self.confirm, f"Commit the result to branch {ctx.workspace.branch}?"
         ):
             report.notes.append("commit not confirmed; changes left in the worktree")
             return False

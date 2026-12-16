@@ -53,6 +53,13 @@ READ_ONLY_SETTINGS = json.dumps(
     {"permissions": {"deny": ["write_file(*)", "command(regex:.*)"]}},
     separators=(",", ":"),
 )
+#: agy ends its turn, with no answer, at the first refused action; a user's plugin (e.g.
+#: one whose rule says to use its MCP tools) made every read-only plan fail that way
+#: (live smoke, 2026-12-17). Told up front, it keeps to the tools it may use.
+READ_ONLY_NOTE = (
+    "This task is read-only: use only the tools that read, list and search files. Do not "
+    "call MCP tools and do not run shell commands: they are refused and would end the task."
+)
 WRITE_SETTINGS = json.dumps({"toolPermission": "proceed-in-sandbox"}, separators=(",", ":"))
 THIRD_PARTY_POOL = "Claude and GPT models"
 _CREDITS_TIMEOUT = "30s"
@@ -160,7 +167,10 @@ class Antigravity(Provider):
             # approval nobody can give in print mode; agy then gives up with an empty
             # "SUCCESS" (live, 2026-12-13). Commands run inside the terminal sandbox.
             args += ["--mode", "accept-edits", "--sandbox", "--settings", WRITE_SETTINGS]
-        message = {"event": "user", "message": {"content": request.prompt}}
+        prompt = request.prompt
+        if request.access == "read-only":
+            prompt = f"{READ_ONLY_NOTE}\n\n{prompt}"
+        message = {"event": "user", "message": {"content": prompt}}
         return args, (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
 
     def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:

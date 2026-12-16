@@ -559,3 +559,38 @@ def test_worktree_creation_waits_for_another_process_git_lock(tmp_path: Path, re
         return created.path
 
     assert (asyncio.run(scenario()) / "app.py").is_file()
+
+
+def test_a_cancel_works_while_a_person_is_asked(tmp_path: Path, repo: Path) -> None:
+    import threading
+
+    from orchestra.modes.run import PlanDecision
+
+    store = _store(tmp_path)
+    providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    never = threading.Event()  # audit R8: nobody answers the gate
+
+    def silent(_plan: object) -> PlanDecision:
+        never.wait(60)
+        return PlanDecision("approve")
+
+    engine = RunEngine(settings(tmp_path), providers, store, approve_plan=silent)  # type: ignore[arg-type]
+    engine.cancel_poll_s = 0.05
+
+    async def cancel_at_the_gate() -> object:
+        running = asyncio.create_task(engine.run("auto", "make f return 2", repo))
+        for _ in range(400):
+            await asyncio.sleep(0.05)
+            runs = store.list_runs(mode_prefix="run:")
+            if runs and store.meta(runs[0].id).get("plan"):  # planned, now at the gate
+                break
+        await asyncio.sleep(0.3)
+        store.request_cancel(runs[0].id)
+        return await running
+
+    started = time.monotonic()
+    report = asyncio.run(cancel_at_the_gate())
+    never.set()
+    assert report.status == "cancelled"  # type: ignore[attr-defined]
+    assert time.monotonic() - started < 15, "the cancel waited for the prompt"
+    store.close()

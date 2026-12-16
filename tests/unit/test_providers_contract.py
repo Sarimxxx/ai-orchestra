@@ -401,3 +401,16 @@ def test_opencode_models_parser() -> None:
         ("opencode/big-pickle", "opencode-zen"),
         ("ollama/study", "local"),
     ]
+
+
+def test_agy_read_only_prompt_names_the_tools_it_may_use() -> None:
+    from orchestra.providers.antigravity import READ_ONLY_NOTE
+
+    agy = Antigravity(ProviderSettings())
+    _, stdin = agy.build_run(TaskRequest(prompt="plan it", cwd=Path()), Path())
+    content = json.loads(stdin)["message"]["content"]
+    assert content == f"{READ_ONLY_NOTE}\n\nplan it", "live smoke L2: MCP calls ended plans"
+    _, stdin = agy.build_run(
+        TaskRequest(prompt="edit it", cwd=Path(), access="workspace-write"), Path()
+    )
+    assert json.loads(stdin)["message"]["content"] == "edit it"

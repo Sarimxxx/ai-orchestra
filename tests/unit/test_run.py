@@ -738,3 +738,25 @@ def test_resume_checks_again_before_it_commits(tmp_path: Path, repo: Path) -> No
     assert resumed.status == "failed" and resumed.commit is None, resumed.notes
     assert git(repo, "log", "--oneline", resumed.branch or "").count("\n") == 0
     store.close()
+
+
+def test_a_verification_that_cannot_run_stops_the_run(tmp_path: Path, repo: Path) -> None:
+    # live smoke L3: the test runner was missing; in fix mode that passed for a reproduced bug
+    missing = [sys.executable, "-m", "no_such_test_runner_xyz"]
+    report, store = run(tmp_path, repo, "fix", commands=[missing])
+    assert report.status == "failed"
+    failed = [step for step in report.steps if step.status == "failed"]
+    assert failed[0].kind == "expect-fail"
+    assert "no_such_test_runner_xyz is not installed" in failed[0].detail
+    assert not any(step.kind.startswith("repair") for step in report.steps)
+    store.close()
+
+
+def test_verify_result_names_a_missing_runner() -> None:
+    from orchestra.workspace import VerifyResult
+
+    broken = VerifyResult(False, "No module named pytest", ("C:/py/python.exe -m pytest -q",), 1)
+    assert broken.broken == "pytest is not installed for C:/py/python.exe"
+    failing = VerifyResult(False, "assert 1 == 2", ("python -m pytest",), 1)
+    assert failing.broken is None
+    assert VerifyResult(True, "No module named pytest", ("python -m pytest",)).broken is None

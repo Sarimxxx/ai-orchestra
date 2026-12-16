@@ -48,7 +48,7 @@
 | R5 | P1 | `modes/run.py` `_repair_loop` | After a failed repair round and a handoff, verify/review ran before the new worker changed anything | quota stop in repair → handoff → checks of unchanged code; a failing new critic could clear blocking findings | `continue` after the handoff | fixed |
 | R6 | P1 | `modes/run.py` `resume`, `StateStore.claim` | `--resume` accepted race/escalate parent ids and finished (`done`) runs | `run --resume <race_id>` → `KeyError: 'planner'`, run left `running` | allow only `run:` runs that are not `done` | fixed: refused before anything changes |
 | R7 | P1 | `modes/run.py` | `--resume --approve-plan` skipped the gate when the plan step was checkpointed without approval | the worker edits without the approval the user asked for | ask for the stored plan when `plan.approved` is missing | fixed: `_plan(start=…)` gates the stored plan; a shared plan approved under its race/ladder is not asked again |
-| R8 | P1 | `cli.py` callbacks | `input()` in the event loop freezes the cancel watcher | `cancel` while a run waits at `--approve-plan` → forced kill after 15 s | async decisions (K6, A.4) | open |
+| R8 | P1 | `cli.py` callbacks | `input()` in the event loop freezes the cancel watcher | `cancel` while a run waits at `--approve-plan` → forced kill after 15 s | async decisions (K6, A.4) | fixed: person prompts run on a daemon thread (`ask_person`); the cancel watcher keeps running and a cancel ends the wait at once |
 | R9 | P1 | `runctl.py` `_force` | A forced cancel of one batch task kills the whole batch process | `cancel <task> --wait 0` in `batch --parallel 4` | refuse the kill while the owner runs other runs unless `--force` | fixed: `cancel --force` |
 | R10 | P1 | `race.py`, `escalate.py` | The judge call and the start of each racer/rung do not check the cancel flag | cancel during judging → race still `done` | check before each start and after `_decide` | fixed (judge call itself still not interrupted; its result is discarded) |
 | R11 | P1 (POSIX) | `core/owner.py` | No start token on macOS; Linux zombies count as alive | Ctrl+C on macOS leaves runs `running`; `cancel` times out | track runs started here in memory; skip `Z` state | fixed: zombies count as gone; Ctrl+C also closes runs this process started (per database), token or not; macOS start time still unread (forced cancel there needs a manual stop) |
@@ -70,6 +70,25 @@
 - Competitors (Gemini Deep Research, 20 products): full text in
   `E:\Projects\ai-orchestra-audit\gemini-competitors.md`. AI-generated research: the
   items below are leads; each must be checked at its primary source before it drives code.
+
+## Live smoke (A.8, 2026-12-17) — real CLIs on a throwaway repository
+Agents: Antigravity `gemini-4-hydrogen-medium` (planner, worker), Claude `sonnet@low`
+(critic); Codex disabled to spare the owner's ChatGPT quota. Cost: under 1% of the
+Gemini window per run.
+
+| Run | What | Result |
+|---|---|---|
+| 102 | `run` | plan failed in 19 s: agy called an MCP tool of the user's context-mode plugin, was refused and ended with no answer → **L2** |
+| 103 | `run` after the L2 fix | plan, edit, review worked; verification failed because the system Python on PATH has no pytest, and the worker was sent to repair it → **L3** |
+| 104 | `run` | **done**: plan → edit → tests passed → review 0 findings → commit on its branch (2 min) |
+| 105 | `run`, then `orchestra cancel` from another process | **cancelled in 1.8 s**, worktree kept, no `agy.exe` left; `logs` showed the live steps |
+| 105 | `run --resume 105` | **done** from the checkpoint; tests failed, the critic flagged it, one repair round fixed it |
+
+| ID | P | Finding | Status |
+|---|---|---|---|
+| L1 | P2 | After a 5-hour reset, Claude's window shows 0% until a new call refreshes it (it was ~35% used), and Claude has no cost samples yet (`cost … ?`) | open: the router may over-rate Claude right after a reset |
+| L2 | P1 | agy ends its turn with no answer at its first refused action; a user plugin whose rule says "use my MCP tools" made every read-only agy step fail | fixed: read-only agy prompts start with the tools it may use (`READ_ONLY_NOTE`) |
+| L3 | P1 | A verification command whose test runner is missing ("No module named pytest") counted as failing tests: repair rounds were wasted, and in `fix` mode it would pass for a reproduced bug | fixed: `VerifyResult.broken` stops the run with a hint |
 
 ## Competitors (Gemini Deep Research, 2026-12-17) — leads, not yet verified
 

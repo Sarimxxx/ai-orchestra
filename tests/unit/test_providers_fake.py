@@ -66,7 +66,9 @@ def test_success_delivers_prompt_via_stdin_and_read_only_flags(
     result = run(make(kind), TaskRequest(prompt=prompt, cwd=tmp_path))
     assert result.ok, result.error_message
     sent = payload(result.text)
-    assert sent["prompt"] == prompt, "prompt must arrive intact via stdin"
+    # agy gets one rule line ahead of a read-only prompt (READ_ONLY_NOTE); the rest is intact
+    assert sent["prompt"].endswith(prompt), "prompt must arrive intact via stdin"
+    assert sent["prompt"] == prompt or kind is Antigravity
     assert prompt not in " ".join(sent["argv"]), "prompt must never travel in argv"
     argv = sent["argv"]
     if kind is ClaudeCode:
@@ -503,7 +505,7 @@ def test_cli_ask_reads_stdin(
 
     monkeypatch.setattr(sys, "stdin", io.StringIO("из stdin"))
     assert main(["ask", "--provider", "antigravity", "--cwd", str(tmp_path), "-"]) == 0
-    assert json.loads(capsys.readouterr().out)["prompt"] == "из stdin"
+    assert json.loads(capsys.readouterr().out)["prompt"].endswith("\n\nиз stdin")
 
 
 def test_cli_ask_without_prompt_is_an_error(

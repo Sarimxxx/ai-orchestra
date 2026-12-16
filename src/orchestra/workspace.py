@@ -209,6 +209,22 @@ class VerifyResult:
         """pytest exit 5 / "no tests ran": a failure that proves nothing."""
         return self.returncode == 5 or "no tests ran" in self.log
 
+    @property
+    def broken(self) -> str | None:
+        """Why the check itself could not run (its test runner is missing), else ``None``.
+
+        Such a failure says nothing about the code: repair rounds cannot fix it, and in
+        `fix` mode it would pass for a reproduced bug (live smoke, 2026-12-17)."""
+        if self.passed:
+            return None
+        for command in self.commands:
+            parts = command.split()
+            if "-m" in parts[:-1]:
+                module = parts[parts.index("-m") + 1]
+                if re.search(rf"No module named '?{re.escape(module)}'?", self.log):
+                    return f"{module} is not installed for {parts[0]}"
+        return None
+
 
 #: JavaScript lockfiles and the package manager that owns each, checked in this order.
 _JS_LOCKFILES = (

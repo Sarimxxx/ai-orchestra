@@ -67,6 +67,8 @@ class Antigravity(Provider):
     vendor: ClassVar = "google"
     aliases: ClassVar = ("agy", "gemini")
     overage_hint: ClassVar = "keep Google AI credits off for Antigravity overage"
+    install_hint: ClassVar = "installer from https://antigravity.google"
+    login_hint: ClassVar = "agy login   (your Google account)"
 
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:

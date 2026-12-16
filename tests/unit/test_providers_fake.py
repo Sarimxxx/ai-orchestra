@@ -23,6 +23,7 @@ from orchestra.providers import (
     Provider,
     TaskRequest,
 )
+from orchestra.providers.registry import PROVIDER_TYPES
 
 FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
 BINARY = {
@@ -302,6 +303,67 @@ def test_doctor_reports_missing_binary(tmp_path: Path) -> None:
     checks = asyncio.run(service.doctor({"codex": provider}))
     assert [c.status for c in checks if c.name == "binary"] == ["fail"]
     assert asyncio.run(provider.plan()) is None  # unknown, not an error
+
+
+def _setup_with(monkeypatch: pytest.MonkeyPatch, providers: dict[Any, Provider]) -> None:
+    monkeypatch.setattr(service, "build_providers", lambda *_a, **_k: providers)
+
+
+def test_setup_writes_config_and_reports_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup_with(monkeypatch, fake_providers())
+    assert main(["setup"]) == 0
+    out = capsys.readouterr().out
+    assert (tmp_path / "config" / "config.toml").is_file()
+    assert "nothing to install or sign in to" in out
+    assert "Ready: claude-code, codex, antigravity, copilot, opencode." in out
+    assert "] claude-code  read-only" not in out  # no canary: setup spends no quota
+
+
+def test_setup_keeps_config_and_lists_install_and_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    user_config = tmp_path / "config" / "config.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text("# mine\n", encoding="utf-8")
+    missing = Codex(ProviderSettings(executable=(str(tmp_path / "missing.exe"),)))
+    _setup_with(monkeypatch, {"codex": missing, "claude-code": make(ClaudeCode, "auth")})
+    assert main(["setup"]) == 1
+    out = capsys.readouterr().out
+    assert user_config.read_text(encoding="utf-8") == "# mine\n"
+    assert "kept" in out
+    assert "install:  npm install -g @openai/codex" in out
+    assert "sign in:  claude auth login --claudeai" in out
+    assert "No agent CLI is ready yet" in out
+
+
+def test_setup_steps_and_readiness() -> None:
+    providers = fake_providers()
+    checks = [
+        service.Check("codex", "binary", "fail", "codex was not found"),
+        service.Check("antigravity", "login", "fail", "not signed in"),
+        service.Check("copilot", "login", "warn", "ignored: not a failure"),
+        service.Check("nobody", "binary", "fail", "unknown provider is ignored"),
+    ]
+    steps = service.setup_steps(checks, providers)
+    assert [(s.provider, s.action) for s in steps] == [
+        ("codex", "install"),
+        ("antigravity", "sign in"),
+    ]
+    assert steps[1].hint == "agy login   (your Google account) — not signed in"
+    ready = service.ready_providers(checks, providers)
+    assert ready == ["claude-code", "copilot", "opencode"]
+    leak = service.Check("*", "child env", "fail", "would leak: X_API_KEY")
+    assert service.ready_providers([leak], providers) == []
+
+
+def test_setup_hints_never_point_at_api_billing() -> None:
+    for kind in PROVIDER_TYPES.values():
+        for hint in (kind.install_hint, kind.login_hint):
+            for banned in ("--console", "--with-api-key", "--bare", "--oss", "API_KEY="):
+                assert banned not in (hint or ""), (kind.name, hint)
+    assert all(kind.install_hint for kind in ALL)
 
 
 def test_ask_records_attempt_and_quota(tmp_path: Path) -> None:

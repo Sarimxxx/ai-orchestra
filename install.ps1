@@ -81,25 +81,36 @@ if ($entries -contains $scripts) {
 }
 if (($env:Path.Split(";")) -notcontains $scripts) { $env:Path = "$env:Path;$scripts" }
 
-Write-Step "Looking for the agent CLIs"
-$found = 0
-foreach ($cli in @(
-        @("claude", "Claude Code", "https://claude.com/claude-code"),
-        @("codex", "OpenAI Codex", "https://developers.openai.com/codex/cli"),
-        @("agy", "Google Antigravity", "https://antigravity.google"))) {
-    if (Get-Command $cli[0] -ErrorAction SilentlyContinue) {
-        Write-Ok "$($cli[1]) ($($cli[0]))"
-        $found++
-    } else {
-        Write-Note "not found: $($cli[1]) ($($cli[0])) - optional, see $($cli[2])"
+$orchestra = "$scripts\orchestra.exe"
+Write-Host ""
+& $orchestra --version
+# Older refs have no wizard; fall back to a plain search for the agent CLIs there.
+$hasSetup = ((& $orchestra --help) -join "`n") -match "\bsetup\b"
+if ($hasSetup) {
+    Write-Step "Running the first-run wizard (orchestra setup)"
+    Write-Host ""
+    # It installs nothing and signs in nowhere: it lists what is left for you to do.
+    & $orchestra setup
+} else {
+    Write-Step "Looking for the agent CLIs"
+    $found = 0
+    foreach ($cli in @(
+            @("claude", "Claude Code", "https://claude.com/claude-code"),
+            @("codex", "OpenAI Codex", "https://developers.openai.com/codex/cli"),
+            @("agy", "Google Antigravity", "https://antigravity.google"))) {
+        if (Get-Command $cli[0] -ErrorAction SilentlyContinue) {
+            Write-Ok "$($cli[1]) ($($cli[0]))"
+            $found++
+        } else {
+            Write-Note "not found: $($cli[1]) ($($cli[0])) - optional, see $($cli[2])"
+        }
     }
+    if ($found -eq 0) { Write-Note "Install and log in to at least one of them before using ai-orchestra." }
 }
-if ($found -eq 0) { Write-Note "Install and log in to at least one of them before using ai-orchestra." }
 
 Write-Host ""
-& "$scripts\orchestra.exe" --version
-Write-Host ""
 Write-Host "Done. Open a NEW PowerShell window (so it picks up PATH) and run:" -ForegroundColor Green
+if ($hasSetup) { Write-Host "    orchestra setup         # again, after installing or signing in to a CLI" }
 Write-Host "    orchestra doctor        # checks binaries and logins, spends no quota"
 Write-Host "    orchestra status        # quota left in each subscription"
 Write-Host "    orchestra ask --tier quick `"Explain this repository in one paragraph`""

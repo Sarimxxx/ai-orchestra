@@ -11,6 +11,7 @@ has room. Results are verified by your tests and a blind review from another ven
 benchmark measures what that costs in quota per solved task.
 
 ```powershell
+orchestra setup                      # first run: config, checks, what to install or sign in to
 orchestra init                       # commented config: roles, strategies, profiles
 orchestra doctor --deep              # binaries, subscription logins, quota, read-only canary
 orchestra status                     # live quota + pool state (burn/normal/save/blocked)
@@ -38,12 +39,15 @@ irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | i
 ```
 
 The [installer](install.ps1) checks Python and git, installs ai-orchestra for your user,
-puts the `orchestra` command on your PATH and lists the agent CLIs it found. Prefer to read
+puts the `orchestra` command on your PATH and runs `orchestra setup`, which lists the
+agent CLIs it found and the install or sign-in command for each missing one (it runs
+none of them). Prefer to read
 it first? Download it, then run `powershell -ExecutionPolicy Bypass -File install.ps1`.
 
 **3. Open a new PowerShell window** (so it sees the new PATH) and check:
 
 ```powershell
+orchestra setup           # again after installing or signing in; spends no quota
 orchestra doctor          # binaries and logins; spends no quota
 orchestra status          # how much of each subscription window is left
 orchestra ask --tier quick "Explain this repository in one paragraph"

@@ -58,6 +58,8 @@ class Codex(Provider):
     vendor: ClassVar = "openai"
     aliases: ClassVar = ("openai",)
     overage_hint: ClassVar = "keep ChatGPT Business credits / spending controls off for Codex"
+    install_hint: ClassVar = "npm install -g @openai/codex"
+    login_hint: ClassVar = "codex login   (Sign in with ChatGPT, not an API key)"
 
     def extra_env(self) -> dict[str, str]:
         extra = {"CODEX_MANAGED_BY_NPM": "1"}

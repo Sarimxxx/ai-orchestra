@@ -104,6 +104,8 @@ class OpenCode(Provider):
     overage_hint: ClassVar = (
         "use only free models (opencode/*-free, openrouter/*:free) or keys with billing off"
     )
+    install_hint: ClassVar = "npm install -g opencode-ai"
+    # No login_hint: the free Zen models need none (OpenRouter keys: docs/providers.md).
 
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:

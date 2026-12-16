@@ -12,6 +12,7 @@ ai-orchestra — локальный оркестратор для **официа
 задачу.
 
 ```powershell
+orchestra setup                      # первый запуск: конфиг, проверки, что установить и где войти
 orchestra init                       # конфиг с комментариями: роли, стратегии, профили
 orchestra doctor --deep              # бинарники, вход по подписке, лимиты, read-only canary
 orchestra status                     # живые лимиты и состояние пулов (burn/normal/save/blocked)
@@ -39,13 +40,16 @@ irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | i
 ```
 
 [Установщик](install.ps1) проверяет Python и git, ставит ai-orchestra для вашего
-пользователя, добавляет команду `orchestra` в PATH и показывает, какие CLI агентов найдены.
+пользователя, добавляет команду `orchestra` в PATH и запускает `orchestra setup`: он
+показывает найденные CLI агентов и для недостающих — команду установки или входа (сам
+ничего из этого не запускает).
 Хотите сначала прочитать его? Скачайте файл и запустите
 `powershell -ExecutionPolicy Bypass -File install.ps1`.
 
 **3. Откройте новое окно PowerShell** (чтобы оно увидело новый PATH) и проверьте:
 
 ```powershell
+orchestra setup           # повторно, после установки или входа; лимиты не тратит
 orchestra doctor          # бинарники и логины; лимиты не тратит
 orchestra status          # сколько осталось в окне каждой подписки
 orchestra ask --tier quick "Объясни этот репозиторий одним абзацем"

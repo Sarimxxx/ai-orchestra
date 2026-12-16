@@ -182,6 +182,44 @@ async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = Fal
     return checks
 
 
+@dataclass(frozen=True, slots=True)
+class SetupStep:
+    """Something only the user can do: install a CLI or sign in to their own account."""
+
+    provider: str
+    action: str
+    hint: str
+
+
+def setup_steps(
+    checks: Iterable[Check], providers: Mapping[ProviderName, Provider]
+) -> list[SetupStep]:
+    """What to do next, read off doctor's failed ``binary`` and ``login`` rows."""
+    steps: list[SetupStep] = []
+    for check in checks:
+        provider = providers.get(check.provider)
+        if provider is None or check.status != "fail":
+            continue
+        if check.name == "binary":
+            steps.append(
+                SetupStep(check.provider, "install", provider.install_hint or check.detail)
+            )
+        elif check.name == "login":
+            hint = provider.login_hint or check.detail
+            steps.append(SetupStep(check.provider, "sign in", f"{hint} — {check.detail}"))
+    return steps
+
+
+def ready_providers(
+    checks: Iterable[Check], providers: Mapping[ProviderName, Provider]
+) -> list[str]:
+    """Agent CLIs whose doctor rows have no failure (the human relay is not an agent)."""
+    failed = {check.provider for check in checks if check.status == "fail"}
+    if "*" in failed:  # e.g. credentials would leak into every child: nothing is safe
+        return []
+    return [name for name, p in providers.items() if not p.human and name not in failed]
+
+
 def _env_check() -> Check:
     parent = find_leaks(os.environ)
     child = find_leaks(build_child_env())

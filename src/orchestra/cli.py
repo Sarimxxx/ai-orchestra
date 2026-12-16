@@ -216,6 +216,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
 
     init = commands.add_parser("init", help="write a commented user config to start from")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
+
+    commands.add_parser(
+        "setup",
+        help="first-run wizard: config, checks, and what to install or sign in to",
+    )
     return parser
 
 
@@ -822,14 +827,54 @@ def _cmd_modes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_user_config() -> Path:
+    target = config.config_files()[0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(INIT_TEMPLATE, encoding="utf-8")
+    config.load_config()  # fail loudly if the template ever stops validating
+    return target
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     target = config.config_files()[0]
     if target.exists() and not args.force:
         raise OrchestraError(f"{target} already exists; use --force to overwrite")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(INIT_TEMPLATE, encoding="utf-8")
-    config.load_config()  # fail loudly if the template ever stops validating
-    print(f"wrote {target}")
+    print(f"wrote {_write_user_config()}")
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    """Never installs, signs in or spends quota: it shows the user what to do (ADR 0011)."""
+    print("1/3 config")
+    target = config.config_files()[0]
+    if target.exists():
+        print(f"  kept {target}")
+    else:
+        print(f"  wrote {_write_user_config()} (edit it any time)")
+
+    print("\n2/3 checks (no quota spent)")
+    providers = service.build_providers(_loaded(args).settings)
+    checks = asyncio.run(service.doctor(providers))
+    for check in checks:
+        print(
+            f"  [{_STATUS_MARK[check.status]}] {check.provider:<12} {check.name:<10} {check.detail}"
+        )
+
+    print("\n3/3 next steps")
+    steps = service.setup_steps(checks, providers)
+    for step in steps:
+        print(f"  {step.provider:<12} {step.action + ':':<9} {step.hint}")
+    if steps:
+        print("  Agents you skip are optional. Run 'orchestra setup' again when done.")
+    else:
+        print("  nothing to install or sign in to")
+    ready = service.ready_providers(checks, providers)
+    if not ready:
+        print("\nNo agent CLI is ready yet: install and sign in to at least one of them.")
+        return 1
+    print(f"\nReady: {', '.join(ready)}.")
+    print("  orchestra doctor --deep   # proves read-only mode with a canary (a little quota)")
+    print('  orchestra ask --tier quick "Explain this repository in one paragraph"')
     return 0
 
 
@@ -1043,6 +1088,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "config": lambda: _cmd_config(args),
         "profiles": lambda: _cmd_profiles(args),
         "init": lambda: _cmd_init(args),
+        "setup": lambda: _cmd_setup(args),
         "run": lambda: _cmd_run(args),
         "modes": lambda: _cmd_modes(args),
         "bench": lambda: _cmd_bench(args),

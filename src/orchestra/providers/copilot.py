@@ -92,6 +92,8 @@ class Copilot(Provider):
     overage_hint: ClassVar = (
         "keep additional paid usage off in github.com/settings/copilot (budget $0)"
     )
+    install_hint: ClassVar = "npm install -g @github/copilot"
+    login_hint: ClassVar = "copilot login   (GitHub account; Copilot Free is enough)"
 
     async def auth_status(self) -> AuthStatus:
         # No zero-cost status command exists, and the token store is never read

@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 - `install.ps1`: one-line Windows installer (`irm .../install.ps1 | iex`) that checks Python
   and git, installs for the current user, puts `orchestra` on the user PATH and lists the
   agent CLIs it finds.
+- `orchestra setup`: first-run wizard. Writes the commented config if there is none (never
+  overwrites), runs `doctor` without the canary (no quota) and lists, per missing CLI or
+  sign-in, the install or subscription login command to run yourself; exit 1 while no
+  agent CLI is ready. `install.ps1` runs it when the installed version has it.
 - README (EN/RU): "Quick start" replaces "Install", with the PATH fix and `python -m
   orchestra` as a fallback; says plainly that ai-orchestra is a command-line tool.
 

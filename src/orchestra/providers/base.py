@@ -187,6 +187,10 @@ class Provider(ABC):
     default_effort: ClassVar[str | None] = None
     #: What the user must keep switched off so the account cannot bill overflow (ADR 0002).
     overage_hint: ClassVar[str | None] = None
+    #: How to install the CLI and sign in with the user's own subscription or free plan
+    #: (ADR 0011); ``orchestra setup`` prints them, it never runs them.
+    install_hint: ClassVar[str | None] = None
+    login_hint: ClassVar[str | None] = None
 
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:  # noqa: ARG003 - overrides use it

@@ -60,6 +60,8 @@ class ClaudeCode(Provider):
     vendor: ClassVar = "anthropic"
     aliases: ClassVar = ("claude",)
     overage_hint: ClassVar = "keep Claude 'usage credits' off (claude.ai → Settings → Usage)"
+    install_hint: ClassVar = "npm install -g @anthropic-ai/claude-code"
+    login_hint: ClassVar = "claude auth login --claudeai   (Claude subscription, not Console)"
 
     async def auth_status(self) -> AuthStatus:
         result = await self.call(["auth", "status"], timeout_s=60)

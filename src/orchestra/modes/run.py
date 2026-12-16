@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -28,6 +30,7 @@ from orchestra.prompts import compose, data_block
 from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.base import Access
 from orchestra.roles import RoleSpec, parse_role
+from orchestra.routing.load import ProviderLoad
 from orchestra.routing.router import Router
 from orchestra.schemas import Plan, Research, strict_json_schema
 from orchestra.workspace import (
@@ -115,6 +118,7 @@ class RunEngine:
         emit: Emit = lambda _line: None,
         confirm: Confirm | None = None,
         strategy: Strategy | None = None,
+        load: ProviderLoad | None = None,
     ) -> None:
         self.settings = settings
         self.providers = providers
@@ -122,6 +126,10 @@ class RunEngine:
         self.emit = emit
         self.confirm = confirm
         self.strategy = strategy
+        #: Shared by parallel runs: busy providers rank lower, see ``routing.load``.
+        self.load = load
+        #: ``git worktree add`` takes repository-wide locks; parallel runs take turns.
+        self._worktree_lock = asyncio.Lock()
 
     # ------------------------------------------------------------- public
     async def run(
@@ -129,9 +137,22 @@ class RunEngine:
     ) -> RunReport:
         mode = get_mode(self.settings, mode_name)
         router = await autoroute.make_router(
-            self.settings, self.providers, self.store, self.strategy
+            self.settings, self.providers, self.store, self.strategy, load=self.load
         )
         roles = self.pick_roles(router, mode)
+        with self._busy(roles):
+            return await self._start(mode, mode_name, task, cwd, roles, dry_run=dry_run)
+
+    async def _start(
+        self,
+        mode: ModeSpec,
+        mode_name: str,
+        task: str,
+        cwd: Path,
+        roles: dict[str, RoleSpec],
+        *,
+        dry_run: bool,
+    ) -> RunReport:
         report = RunReport(
             None,
             mode_name,
@@ -164,7 +185,8 @@ class RunEngine:
             if await has_uncommitted_changes(repo):
                 report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
             root = self.settings.resolved_state_dir() / "worktrees"
-            ctx.workspace = await create_workspace(repo, root, run_id, task)
+            async with self._worktree_lock:
+                ctx.workspace = await create_workspace(repo, root, run_id, task)
             for key, value in (
                 ("worktree", str(ctx.workspace.path)),
                 ("branch", ctx.workspace.branch),
@@ -200,7 +222,14 @@ class RunEngine:
             roles={name: str(role) for name, role in roles.items()},
         )
         report.notes.append(f"resumed run {run_id}")
-        return await self._execute(ctx, report)
+        with self._busy(roles):
+            return await self._execute(ctx, report)
+
+    def _busy(self, roles: Mapping[str, RoleSpec]) -> contextlib.AbstractContextManager[None]:
+        """Count the run's providers as busy; entered right after routing, before any await."""
+        if self.load is None:
+            return contextlib.nullcontext()
+        return self.load.hold({role.provider for role in roles.values()})
 
     # ---------------------------------------------------------- internals
     def pick_roles(self, router: Router, mode: ModeSpec) -> dict[str, RoleSpec]:

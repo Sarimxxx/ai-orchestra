@@ -16,6 +16,7 @@ from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.base import Access
 from orchestra.roles import RoleSpec
 from orchestra.routing.costmodel import CostModel
+from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Ranked, RouteDecision, Router
 
@@ -50,6 +51,8 @@ async def make_router(
     providers: Mapping[ProviderName, Provider],
     store: StateStore,
     strategy: Strategy | None = None,
+    *,
+    load: ProviderLoad | None = None,
 ) -> Router:
     pools = await pool_views(settings, providers, store)
     # Detection costs a few CLI start-ups, so only the strategy that needs it pays for it.
@@ -63,6 +66,7 @@ async def make_router(
         cost=CostModel(store).estimate,
         strategy=strategy,
         plans=plans,
+        load=load,
     )
 
 

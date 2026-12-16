@@ -10,12 +10,24 @@ import json
 import shlex
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, autoroute, estimate, hints, history, i18n, roles, rules, service
+from orchestra import (
+    __version__,
+    autoroute,
+    batch,
+    estimate,
+    hints,
+    history,
+    i18n,
+    roles,
+    rules,
+    service,
+)
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -34,6 +46,7 @@ from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
+from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
@@ -174,34 +187,46 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     commands.add_parser("profiles", help="list built-in and user profiles")
 
     run = commands.add_parser("run", help="verify-first workflow in an isolated git worktree")
-    run.add_argument(
-        "--mode",
-        default="auto",
-        help="auto, fix, refactor, test, docs, plan, research or a custom mode",
-    )
-    run.add_argument(
-        "--dry-run", action="store_true", help="show steps, routed roles and checks; run nothing"
-    )
+    _add_run_options(run)
     run.add_argument(
         "--confirm", action="store_true", help="ask before every edit and before the commit"
     )
     run.add_argument("--resume", type=int, metavar="RUN_ID", help="continue a stopped run")
     run.add_argument(
-        "--verify",
+        "-t",
+        "--task",
+        dest="tasks",
         action="append",
-        metavar="CMD",
-        help='verification command (repeatable), e.g. --verify "python -m pytest -q"',
+        metavar="TEXT",
+        help="one of several tasks (repeatable); each gets its own worktree and branch",
     )
-    run.add_argument("--max-fixes", type=int, help="repair rounds after a failed check")
-    run.add_argument("--critic", choices=["always", "on-failure", "never"])
-    run.add_argument("--cwd", type=Path, default=None)
-    run.add_argument("--json", action="store_true")
+    run.add_argument(
+        "--parallel",
+        type=_positive_int,
+        metavar="N",
+        help=f"run up to N tasks at once (1-{batch.MAX_PARALLEL}); use with --task",
+    )
     run.add_argument(
         "--estimate",
         action="store_true",
         help="show the agents it would call and their likely quota cost; call none",
     )
     run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
+
+    many = commands.add_parser(
+        "batch", help="run every task of a file, each in its own worktree, N at a time"
+    )
+    many.add_argument(
+        "file", type=Path, help="tasks: .toml with [[task]] tables, or one task per line"
+    )
+    _add_run_options(many)
+    many.add_argument(
+        "--parallel",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=f"tasks at once (1-{batch.MAX_PARALLEL}, default 1)",
+    )
 
     commands.add_parser("modes", help="list built-in and custom workflows")
 
@@ -266,6 +291,28 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         help="first-run wizard: config, checks, and what to install or sign in to",
     )
     return parser
+
+
+def _add_run_options(parser: argparse.ArgumentParser) -> None:
+    """Options shared by ``run`` and ``batch``."""
+    parser.add_argument(
+        "--mode",
+        default="auto",
+        help="auto, fix, refactor, test, docs, plan, research or a custom mode",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="show steps, routed roles and checks; run nothing"
+    )
+    parser.add_argument(
+        "--verify",
+        action="append",
+        metavar="CMD",
+        help='verification command (repeatable), e.g. --verify "python -m pytest -q"',
+    )
+    parser.add_argument("--max-fixes", type=int, help="repair rounds after a failed check")
+    parser.add_argument("--critic", choices=["always", "on-failure", "never"])
+    parser.add_argument("--cwd", type=Path, default=None)
+    parser.add_argument("--json", action="store_true")
 
 
 def _loaded(args: argparse.Namespace) -> config.LoadedConfig:
@@ -907,6 +954,8 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
     settings = loaded.settings
+    if args.tasks or args.parallel is not None:
+        return _run_many(args, settings, _run_tasks(args))
     if args.estimate:
         return _estimate_run(args, settings)
     providers = service.build_providers(settings)
@@ -960,6 +1009,118 @@ def _cmd_run(args: argparse.Namespace) -> int:
     else:
         _print_run(report)
     return 0 if report.status in ("done", "dry-run") else 1
+
+
+def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
+    """``run --task A --task B [--parallel N]``: the tasks, each one a separate run."""
+    for flag, used in (
+        ("--resume", args.resume is not None),
+        ("--estimate", args.estimate),
+        ("--confirm", args.confirm),
+    ):
+        if used:
+            raise OrchestraError(f"{flag} works with one task; it cannot be combined with --task")
+    texts = [text.strip() for text in args.tasks or []]
+    if args.task:
+        texts.append(" ".join(args.task).strip())
+    tasks = [batch.BatchTask(text) for text in texts if text]
+    if not tasks:
+        raise OrchestraError('--parallel needs tasks: --task "first" --task "second"')
+    return tasks
+
+
+def _cmd_batch(args: argparse.Namespace) -> int:
+    settings = config.load_config(profile=args.profile, overrides=_run_overrides(args)).settings
+    tasks = batch.load_tasks(args.file, modes=sorted(all_modes(settings)))
+    return _run_many(args, settings, tasks)
+
+
+#: ``#k`` of the batch task the current asyncio task works for (prefixes its output).
+_task_tag: ContextVar[str] = ContextVar("orchestra_task_tag", default="")
+
+
+@contextlib.contextmanager
+def _tagged(index: int) -> Generator[None]:
+    tag = _task_tag.set(f"#{index} ")
+    outer = progress.current()
+    reporter = None if outer is None else (lambda who, text: outer(f"#{index} {who}", text))
+    try:
+        with progress.reporting(reporter):
+            yield
+    finally:
+        _task_tag.reset(tag)
+
+
+def _run_many(
+    args: argparse.Namespace, settings: config.Settings, tasks: list[batch.BatchTask]
+) -> int:
+    parallel = args.parallel or 1
+    for task in tasks:  # unknown modes fail before anything starts
+        get_mode(settings, task.mode or args.mode)
+    providers = service.build_providers(settings)
+    cwd = (args.cwd or Path.cwd()).resolve()
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(_task_tag.get() + line, file=sys.stderr)
+
+    with service.open_store(settings) as store, _live_progress(args):
+        engine = RunEngine(
+            settings, providers, store, emit=emit, strategy=args.strategy, load=ProviderLoad()
+        )
+
+        async def run_one(index: int, task: batch.BatchTask) -> RunReport:
+            with _tagged(index):
+                return await engine.run(
+                    task.mode or args.mode, task.task, cwd, dry_run=args.dry_run
+                )
+
+        found = asyncio.run(batch.run_batch(tasks, run_one, parallel=parallel, emit=emit))
+    if args.json:
+        _print_json([_outcome_json(outcome) for outcome in found.outcomes])
+    else:
+        _print_batch(found)
+    return 0 if found.ok else 1
+
+
+def _outcome_json(outcome: batch.TaskOutcome) -> dict[str, Any]:
+    report = outcome.report
+    return {
+        "index": outcome.index,
+        "task": outcome.task.task,
+        "mode": report.mode if report else outcome.task.mode,
+        "status": outcome.status,
+        "error": outcome.error,
+        "run_id": report.run_id if report else None,
+        "roles": report.roles if report else {},
+        "branch": report.branch if report else None,
+        "commit": report.commit if report else None,
+        "notes": report.notes if report else [],
+    }
+
+
+def _print_batch(found: batch.BatchReport) -> None:
+    total = len(found.outcomes)
+    counts = ", ".join(
+        f"{found.count(status)} {status}"
+        for status in ("done", "failed", "error", "parked", "dry-run")
+        if found.count(status)
+    )
+    print(f"\n=== batch · {total} task(s) · {counts}")
+    for outcome in found.outcomes:
+        report = outcome.report
+        run = f"run {report.run_id}" if report and report.run_id is not None else "—"
+        worker = report.roles.get("worker", "") if report else ""
+        print(f"  #{outcome.index:<3} {outcome.status.upper():<8} {run:<9} {worker}")
+        print(f"       {outcome.task.task.splitlines()[0][:100]}")
+        if report and report.branch and report.status == "done":
+            print(f"       branch {report.branch} (commit {report.commit})")
+        if outcome.error:
+            print(f"       {outcome.error[:200]}")
+    if found.count("parked"):
+        _hint(i18n.t("hint_parked"))
+    if found.count("failed"):
+        print("Continue a failed task:  orchestra run --resume RUN_ID")
 
 
 def _print_run(report: RunReport) -> None:
@@ -1345,7 +1506,7 @@ def _spawns_agents(args: argparse.Namespace) -> bool:
         return False
     if args.command in ("ask", "council", "review"):
         return True
-    if args.command == "run":
+    if args.command in ("run", "batch"):
         return not args.dry_run
     if args.command == "bench":
         return not (args.dry_run or args.self_check or args.report)
@@ -1380,6 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "init": lambda: _cmd_init(args),
         "setup": lambda: _cmd_setup(args),
         "run": lambda: _cmd_run(args),
+        "batch": lambda: _cmd_batch(args),
         "modes": lambda: _cmd_modes(args),
         "history": lambda: _cmd_history(args),
         "rules": lambda: _cmd_rules(args),

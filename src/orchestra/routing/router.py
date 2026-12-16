@@ -10,6 +10,7 @@ why a candidate won or was excluded. Scoring (higher wins):
 * free-first (ADR 0011): free plan +4, local model +2, then as balanced; a pool with an
   unknown plan gets no bonus
 * measured cost (when ≥ 3 samples): minus 20 x the share of a 5-hour window per task
+* parallel tasks (``batch``): minus 1.5 per task the provider is already running
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from orchestra.core.models import ProviderName
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.roles import RoleSpec, parse_role
 from orchestra.routing.costmodel import CostEstimate
+from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolState, PoolView
 from orchestra.routing.weights import CLAUDE_HEADLESS_FACTOR, model_weight
 
@@ -84,6 +86,7 @@ class Router:
         cost: CostLookup | None = None,
         strategy: Strategy | None = None,
         plans: Mapping[ProviderName, PlanKind | None] | None = None,
+        load: ProviderLoad | None = None,
     ) -> None:
         self.settings = settings
         self.pools = pools
@@ -92,6 +95,8 @@ class Router:
         self.strategy: Strategy = strategy or settings.routing.strategy
         #: Which plan each provider's quota comes from; missing = unknown.
         self.plans: Mapping[ProviderName, PlanKind | None] = plans or {}
+        #: Tasks each provider is running now (parallel runs); ``None`` = not tracked.
+        self.load = load
 
     def tier_for(self, role_name: str) -> Tier:
         tier: Tier = getattr(self.settings.routing.role_tiers, role_name, "standard")
@@ -168,6 +173,10 @@ class Router:
             reasons.append(
                 f"measured {learned.mean_fraction:.1%} of 5h per task ({learned.samples} runs)"
             )
+        busy = self.load.count(role.provider) if self.load else 0
+        if busy and self.load is not None:
+            score -= self.load.penalty(role.provider)
+            reasons.append(f"busy: {busy} task(s) running")
         if self.strategy in ("economy", "speed"):
             score -= 2.0 * weight
             reasons.append(f"{self.strategy}: cost weight {weight:.2f}")

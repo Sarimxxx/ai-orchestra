@@ -971,29 +971,30 @@ def _ask_yes(question: str) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
-#: Detail lines shown per plan step at the approval gate.
-_PLAN_DETAIL_LINES = 12
+#: No cut: the person approves exactly what the worker will get, so nothing is hidden.
+_WHOLE = 1_000_000
 
 
 def _render_plan(plan: Plan) -> list[str]:
-    """The plan as the gate shows it. An agent wrote it after reading the repository, so
-    every field is cleaned: no escape sequences, control or bidi characters that could
-    hide a step or fake the prompt."""
-    safe = progress.clean
-    lines = [i18n.t("plan_title", summary=safe(plan.summary, 300))]
+    """The whole plan as the gate shows it. An agent wrote it after reading the
+    repository, so every field is cleaned (no escape sequences, control or bidi
+    characters that could hide a step or fake the prompt) but never shortened: the
+    worker gets the full plan, so the person must see all of it."""
+
+    def safe(text: str) -> str:
+        return progress.clean(text, _WHOLE)
+
+    lines = [i18n.t("plan_title", summary=safe(plan.summary))]
     for number, step in enumerate(plan.steps, 1):
-        files = ", ".join(safe(name, 120) for name in step.files) or "—"
-        lines.append(f"  {number}. {safe(step.title, 200)} ({safe(files, 300)})")
+        files = ", ".join(safe(name) for name in step.files) or "—"
+        lines.append(f"  {number}. {safe(step.title)} ({files})")
         # only real line breaks: a bare \r must not start a fake line
-        details = [safe(line, 200) for line in step.details.strip().split("\n")]
-        details = [line for line in details if line]
-        if len(details) > _PLAN_DETAIL_LINES:
-            details = [*details[: _PLAN_DETAIL_LINES - 1], "…"]
-        lines += [f"     {line}" for line in details]
+        details = [safe(line) for line in step.details.strip().split("\n")]
+        lines += [f"     {line}" for line in details if line]
     if plan.tests:
-        lines.append(i18n.t("plan_tests", items=safe("; ".join(plan.tests), 500)))
+        lines.append(i18n.t("plan_tests", items=safe("; ".join(plan.tests))))
     if plan.risks:
-        lines.append(i18n.t("plan_risks", items=safe("; ".join(plan.risks), 500)))
+        lines.append(i18n.t("plan_risks", items=safe("; ".join(plan.risks))))
     return lines
 
 

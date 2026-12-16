@@ -718,5 +718,7 @@ def test_plan_gate_shows_no_terminal_escapes() -> None:
     )
     shown = "\n".join(cli._render_plan(plan))
     assert not any(ch in shown for ch in "\x1b\r\x07\u202e")
-    assert "edit" in shown and "line 0" in shown and "line 29" not in shown
-    assert shown.count("line ") == cli._PLAN_DETAIL_LINES - 1
+    assert shown.count("line ") == 30, "the gate shows the whole plan, nothing hidden"
+    assert "x" * 5000 in "\n".join(
+        cli._render_plan(plan.model_copy(update={"summary": "x" * 5000}))
+    )

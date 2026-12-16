@@ -91,6 +91,11 @@ _MIGRATIONS: Final[tuple[str, ...]] = (
     """,
 )
 
+#: Runs this process started or resumed: Ctrl+C closes them even where a process start
+#: time cannot be read (no owner token, e.g. macOS; audit R11).
+_RUNS_HERE: set[tuple[str, int]] = set()
+
+
 #: Longest progress line kept in ``run_events``.
 EVENT_MAX_CHARS: Final = 500
 #: ``run_meta`` keys of run control (``orchestra logs`` / ``orchestra cancel``).
@@ -240,6 +245,7 @@ class StateStore:
             if cursor.lastrowid is None:  # pragma: no cover - sqlite always sets it
                 raise RuntimeError("sqlite did not return a row id")
             run_id = cursor.lastrowid
+            _RUNS_HERE.add((self._key, run_id))
             self.set_meta(run_id, OWNER_PID, str(pid))
             if token is not None:
                 self.set_meta(run_id, OWNER_STARTED, token)
@@ -484,6 +490,7 @@ class StateStore:
             self._db.execute(
                 "UPDATE runs SET status = 'running', finished_at = NULL WHERE id = ?", (run_id,)
             )
+            _RUNS_HERE.add((self._key, run_id))
             self.set_meta(run_id, OWNER_PID, str(pid))
             if token is not None:
                 self.set_meta(run_id, OWNER_STARTED, token)
@@ -493,6 +500,22 @@ class StateStore:
                 )
             self.clear_cancel(run_id)
         return None
+
+    @property
+    def _key(self) -> str:
+        return str(self.path.resolve())
+
+    def running_here(self) -> list[int]:
+        """Runs of this database that this process started or resumed, still running."""
+        here = sorted(run_id for key, run_id in _RUNS_HERE if key == self._key)
+        if not here:
+            return []
+        marks = ", ".join("?" * len(here))
+        rows = self._db.execute(
+            f"SELECT id FROM runs WHERE status = 'running' AND id IN ({marks})",  # noqa: S608
+            here,
+        ).fetchall()
+        return [int(r["id"]) for r in rows]
 
     def request_cancel(self, run_id: int) -> None:
         self.set_meta(run_id, CANCEL_KEY, str(datetime.now(UTC).timestamp()))

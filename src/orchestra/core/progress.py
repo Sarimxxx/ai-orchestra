@@ -27,7 +27,10 @@ _current: ContextVar[ProgressFn | None] = ContextVar("orchestra_progress", defau
 #: CSI, OSC and two-byte escape sequences (also used by ``core.terminal``).
 ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
 #: C0/C1 controls, DEL, and bidi overrides that could reorder what the user reads.
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_UNSAFE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff"
+    r"\U000e0000-\U000e007f\ufe00-\ufe0f\U000e0100-\U000e01ef]"  # Unicode tags, selectors
+)
 _SPACES = re.compile(r"\s+")
 DEFAULT_WIDTH = 100
 

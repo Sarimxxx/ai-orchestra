@@ -756,7 +756,6 @@ class RunEngine:
                         return False
                     continue
                 ctx.fixes += 1
-                self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
                 self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
                 note = self.repair_note(ctx.fixes, limit).strip() if self.repair_note else ""
                 if note:
@@ -764,6 +763,8 @@ class RunEngine:
                     # the person's own words: plain text after the untrusted DATA blocks
                     problems += f"\n\nNote from the user for this round:\n{note}"
                 ok, detail = await self._work("implement", ctx, findings=problems)
+                # saved once the round ran: a cancel or crash inside it does not use it up
+                self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
                 report.steps.append(
                     StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail)
                 )

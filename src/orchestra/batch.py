@@ -39,7 +39,7 @@ class BatchTask:
 class TaskOutcome:
     index: int  # 1-based, as shown to the user
     task: BatchTask
-    status: str  # done | failed | dry-run | parked | error
+    status: str  # done | failed | cancelled | dry-run | parked | error
     report: RunReport | None = None
     error: str | None = None
 

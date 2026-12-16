@@ -15,6 +15,14 @@ from orchestra.workspace import _resolve_argv, detect_commands, verify
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shims")
 
 
+@pytest.fixture(autouse=True)
+def _native_build_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Detection tests assume real mvn/gradle executables; R12 has its own test."""
+    from orchestra import workspace
+
+    monkeypatch.setattr(workspace, "_runs_natively", lambda _tool: True)
+
+
 def _detect(root: Path) -> list[list[str]]:
     return asyncio.run(detect_commands(root, root))
 
@@ -216,3 +224,19 @@ def test_toolchain_locations_reach_verification_but_secrets_do_not(
     assert "secret" not in result.log
     expected = f"{tmp_path / 'jdk'} {tmp_path / 'cargo'} None None http://proxy.example:8080"
     assert expected in result.log
+
+
+def test_windows_build_scripts_are_not_autodetected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """audit R12: mvn.cmd/gradle.bat would fail every run; skip them, keep mvn.exe."""
+    from orchestra import workspace
+
+    monkeypatch.undo()  # the real _runs_natively
+    monkeypatch.setattr(sys, "platform", "win32")
+    found = {"mvn": Path("C:/maven/bin/mvn.cmd"), "gradle": Path("C:/gradle/bin/gradle.exe")}
+    monkeypatch.setattr(workspace, "which_on_path", lambda name, _environ=None: found[name])
+    assert not workspace._runs_natively("mvn")
+    assert workspace._runs_natively("gradle")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert workspace._runs_natively("mvn")

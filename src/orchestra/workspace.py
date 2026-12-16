@@ -8,6 +8,7 @@ reviews and merges the branch themselves.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -53,6 +54,8 @@ TOOLCHAIN_VARS = (
     "DENO_DIR",
     "BUN_INSTALL",
 )
+#: Retries of `git worktree add` while another process holds a git lock.
+_LOCK_RETRIES = 3
 _SLUG = re.compile(r"[^a-z0-9]+")
 
 
@@ -143,7 +146,14 @@ async def create_workspace(repo: Path, root: Path, run_id: int, task: str) -> Wo
     if path.exists():
         raise OrchestraError(f"workspace {path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
-    await _git_ok(repo, "worktree", "add", "-b", branch, str(path), base)
+    for attempt in range(_LOCK_RETRIES + 1):
+        added = await git(repo, "worktree", "add", "-b", branch, str(path), base)
+        if added.ok:
+            break
+        # another orchestra process on this repository holds a git lock (audit R13)
+        if attempt == _LOCK_RETRIES or ".lock" not in added.stderr_text:
+            raise OrchestraError(f"git worktree add failed: {added.stderr_text.strip()}")
+        await asyncio.sleep(0.5 * (attempt + 1))
     return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path))
 
 
@@ -236,14 +246,27 @@ async def detect_commands(workspace_path: Path, repo: Path) -> list[list[str]]:
         commands.append(["go", "test", "./..."])
     if _has_dotnet_project(root):
         commands.append(["dotnet", "test"])  # finds the single solution/project itself
-    if (root / "pom.xml").is_file():
-        commands.append(["mvn", "-B", "test"])
-    elif any(
+    maven = (root / "pom.xml").is_file()  # Maven wins over Gradle
+    gradle = not maven and any(
         (root / name).is_file()
         for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
-    ):
+    )
+    if maven and _runs_natively("mvn"):
+        commands.append(["mvn", "-B", "test"])
+    if gradle and _runs_natively("gradle"):
         commands.append(["gradle", "test"])
     return commands
+
+
+def _runs_natively(tool: str) -> bool:
+    """Maven and Gradle ship only ``.cmd``/``.bat`` launchers on Windows, which
+    ``run_process`` refuses: autodetect them only when a real executable is on PATH,
+    so the check is skipped (with a hint to set ``[verify] commands``) instead of
+    failing on every run (audit R12)."""
+    if sys.platform != "win32":
+        return True
+    found = which_on_path(tool)
+    return found is not None and found.suffix.lower() == ".exe"
 
 
 def _js_command(root: Path) -> list[str] | None:

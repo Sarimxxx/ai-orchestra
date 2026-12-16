@@ -13,7 +13,7 @@ import pytest
 
 from orchestra import runctl
 from orchestra.cli import main
-from orchestra.core import owner
+from orchestra.core import owner, state
 from orchestra.core.state import CANCEL_KEY, OWNER_PID, OWNER_STARTED, PARENT_KEY, StateStore
 from orchestra.modes.run import RunEngine
 from orchestra.providers import Antigravity, Codex
@@ -252,6 +252,7 @@ def test_ctrl_c_marks_this_process_runs_cancelled(
     with StateStore(path) as store:
         foreign = store.start_run("run:auto")
         _set_owner(store, foreign, 4242, "1")  # another process: left alone
+        state._RUNS_HERE.discard((str(path.resolve()), foreign))
         mine = store.start_run("run:auto")
         store.set_step(mine, 0, "implement", "running")
 
@@ -497,3 +498,64 @@ def test_a_cancel_between_rungs_stops_the_ladder(tmp_path: Path, repo: Path) -> 
     assert found.status == "cancelled"
     assert [rung.tier for rung in found.rungs] == ["quick"]
     store.close()
+
+
+def test_batch_summary_counts_cancelled_tasks(capsys: pytest.CaptureFixture[str]) -> None:
+    from orchestra import batch, cli
+
+    found = batch.BatchReport(
+        [
+            batch.TaskOutcome(1, batch.BatchTask("a"), "done"),
+            batch.TaskOutcome(2, batch.BatchTask("b"), "cancelled"),
+        ]
+    )
+    cli._print_batch(found)  # audit R15
+    assert "2 task(s) · 1 done, 1 cancelled" in capsys.readouterr().out
+
+
+def test_a_cancelled_repair_round_is_not_used_up(tmp_path: Path, repo: Path) -> None:
+    from tests.unit.test_run import run
+
+    # audit R15: the counter is saved once the round has run, and counts it once
+    report, store = run(tmp_path, repo, "auto", worker="buggy", max_fixes=1, handoff=False)
+    assert store.meta(report.run_id or 0)["fixes"] == "1"
+    store.close()
+
+
+def test_ctrl_c_without_a_start_token_still_closes_its_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestra import cli
+
+    path = tmp_path / "state" / STATE_FILE_NAME
+    with StateStore(path) as store:
+        mine = store.start_run("run:auto")
+
+    def interrupted(_args: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(owner, "me", lambda: (4242, None))  # audit R11: e.g. macOS
+    monkeypatch.setattr(cli, "_cmd_history", interrupted)
+    assert main(["history"]) == 130
+    with StateStore(path) as store:
+        assert store.run_status(mine) == "cancelled"
+
+
+def test_worktree_creation_waits_for_another_process_git_lock(tmp_path: Path, repo: Path) -> None:
+    from orchestra.workspace import create_workspace
+
+    lock = repo / ".git" / "refs" / "heads" / "orchestra" / "1-task.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("", encoding="utf-8")  # audit R13: held by another orchestra process
+
+    async def scenario() -> Path:
+        async def release() -> None:
+            await asyncio.sleep(0.3)
+            lock.unlink()
+
+        created, _ = await asyncio.gather(
+            create_workspace(repo, tmp_path / "wt", 1, "task"), release()
+        )
+        return created.path
+
+    assert (asyncio.run(scenario()) / "app.py").is_file()

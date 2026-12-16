@@ -89,8 +89,19 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "Платный перерасход не используется: возьмите другого агента (--provider) или подождите",
     },
     "hint_timeout": {
-        "en": "the task took too long: raise --timeout or timeout_s in [providers.{section}]",
-        "ru": "задача шла слишком долго: увеличьте --timeout или timeout_s в [providers.{section}]",
+        "en": "the task took too long: raise --timeout or timeout_s in [providers.{section}]; "
+        "a long silence before the answer is idle_timeout_s there",
+        "ru": "задача шла слишком долго: увеличьте --timeout или timeout_s "
+        "в [providers.{section}]; "
+        "долгое молчание перед ответом — это idle_timeout_s там же",
+    },
+    "hint_denied": {
+        "en": "{label} tried an action its access level forbids (shell, MCP tools or edits in "
+        "a read-only task) and was stopped; ask it to only read and search files",
+        "ru": "{label} попытался сделать запрещённое для его уровня доступа "
+        "(shell, MCP-инструменты "
+        "или правки в задаче только для чтения) и был остановлен; попросите его только читать "
+        "и искать по файлам",
     },
     "hint_policy": {
         "en": "the request broke a safety rule; check the model/effort names and access mode",

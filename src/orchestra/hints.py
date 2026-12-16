@@ -12,6 +12,7 @@ from orchestra.providers.registry import PROVIDER_TYPES
 _RESULT_HINTS: dict[str, str] = {
     "quota": "hint_quota",
     "timeout": "hint_timeout",
+    "denied": "hint_denied",
     "policy": "hint_policy",
     "invalid-output": "hint_invalid_output",
 }

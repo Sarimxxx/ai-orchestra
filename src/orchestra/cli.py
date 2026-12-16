@@ -1465,7 +1465,7 @@ def _print_batch(found: batch.BatchReport) -> None:
     total = len(found.outcomes)
     counts = ", ".join(
         f"{found.count(status)} {status}"
-        for status in ("done", "failed", "error", "parked", "dry-run")
+        for status in ("done", "failed", "cancelled", "error", "parked", "dry-run")
         if found.count(status)
     )
     print(f"\n=== batch · {total} task(s) · {counts}")
@@ -1596,11 +1596,10 @@ def _mark_interrupted(args: argparse.Namespace) -> list[int]:
     them ``running`` would only mislead ``history``. Best effort: nothing may mask the
     interrupt itself."""
     pid, token = owner.me()
-    if token is None:
-        return []
     try:
         with service.open_store(_loaded(args).settings) as store:
-            stopped = store.running_owned_by(pid, token)
+            owned = set(store.running_owned_by(pid, token)) if token is not None else set()
+            stopped = sorted(owned | set(store.running_here()))
             for run_id in stopped:
                 store.mark_cancelled(run_id)
             return stopped

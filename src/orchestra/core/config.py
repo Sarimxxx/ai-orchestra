@@ -91,7 +91,9 @@ class Providers(_Section):
 
     claude_code: ClaudeCodeSettings = ClaudeCodeSettings()
     codex: ProviderSettings = ProviderSettings()
-    antigravity: ProviderSettings = ProviderSettings()
+    #: agy prints its answer only when it is done: a long one means minutes of silence,
+    #: which the default idle limit took for a hang (audit C13).
+    antigravity: ProviderSettings = ProviderSettings(idle_timeout_s=1200.0)
     manual: ManualSettings = ManualSettings()
 
     @model_validator(mode="after")

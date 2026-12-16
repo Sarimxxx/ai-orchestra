@@ -22,7 +22,10 @@ from orchestra.core.progress import ESCAPES
 
 #: C0 controls except tab and newline (so also a bare carriage return), DEL, C1, and the
 #: bidi marks and overrides that could reorder a line.
-_UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_UNSAFE = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff"
+    r"\U000e0000-\U000e007f\ufe00-\ufe0f\U000e0100-\U000e01ef]"  # Unicode tags, selectors
+)
 
 
 def block(text: str) -> str:

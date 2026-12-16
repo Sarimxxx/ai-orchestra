@@ -25,6 +25,8 @@ def _posix_started(pid: int) -> str | None:  # pragma: no cover - POSIX
         return None
     # field 22 (starttime); the command name in (...) may itself hold spaces
     fields = text.rsplit(")", 1)[-1].split()
+    if not fields or fields[0] in ("Z", "X"):  # a zombie or dead process is gone
+        return None
     return fields[19] if len(fields) > 19 else None
 
 

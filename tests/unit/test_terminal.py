@@ -50,3 +50,23 @@ def test_cli_output_is_cleaned_whatever_prints_it(
     out = capsys.readouterr().out
     assert "codex" in out and "fix it" in out and "edited" in out
     assert not any(ch in out for ch in "\x1b\x07\r\u202e\x00\x9b")
+
+
+def test_invisible_unicode_tags_are_dropped_everywhere() -> None:
+    from orchestra import prompts
+    from orchestra.core import progress
+
+    # audit R14: "ASCII smuggling" in tag characters, variation selectors, zero-width
+    hidden = "a" + "".join(chr(c) for c in (0xE0041, 0xE0042, 0xFE0F, 0xE0100, 0x200B)) + "b"
+    assert terminal.block(hidden) == "ab"
+    assert progress.clean(hidden) == "a b"
+    assert prompts.data_block("X", hidden).count("ab") == 1
+
+
+def test_a_denied_agent_gets_a_hint() -> None:
+    from orchestra import hints
+    from orchestra.providers import TaskResult
+
+    result = TaskResult(provider="antigravity", ok=False, text="", model=None, error="denied")
+    hint = hints.for_result(result)  # audit C12
+    assert hint is not None and "only read" in hint

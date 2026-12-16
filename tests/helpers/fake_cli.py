@@ -65,6 +65,9 @@ def fake_structured(schema: dict, who: str, scenario: str, prompt: str) -> dict:
             "references": ["app.py:1"],
             "confidence": "high",
         }
+    if "winner" in properties:  # race judge
+        label = {"judge-b": "B", "judge-bad": "Z"}.get(scenario, "A")
+        return {"winner": label, "reason": f"{who} prefers {label}"}
     if "agreements" in properties:
         return {"agreements": ["both say 42"], "disagreements": [], "risks": ["none"],
                 "recommendation": f"{who}: go with 42"}  # fmt: skip

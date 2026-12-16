@@ -128,6 +128,11 @@ async def commit(workspace: Workspace, message: str) -> str | None:
     return await _git_ok(workspace.path, "rev-parse", "--short", "HEAD")
 
 
+async def branch_diff(repo: Path, base: str, branch: str) -> str:
+    """What ``branch`` changed since ``base`` (a finished run's committed work)."""
+    return await _git_ok(repo, "diff", "--no-color", "--no-ext-diff", base, branch, "--")
+
+
 async def remove_workspace(workspace: Workspace) -> None:
     await git(workspace.repo, "worktree", "remove", "--force", str(workspace.path))
 

@@ -47,6 +47,9 @@ from orchestra.workspace import (
 )
 
 Confirm = Callable[[str], bool]
+
+#: Steps in which the worker edits files.
+WORK_STEPS = frozenset({"implement", "repro", "tests", "docs"})
 Emit = Callable[[str], None]
 
 WORKER_RULES = (
@@ -133,15 +136,38 @@ class RunEngine:
 
     # ------------------------------------------------------------- public
     async def run(
-        self, mode_name: str, task: str, cwd: Path, *, dry_run: bool = False
+        self,
+        mode_name: str,
+        task: str,
+        cwd: Path,
+        *,
+        dry_run: bool = False,
+        worker: RoleSpec | None = None,
+        plan: Plan | None = None,
+        review: bool = True,
     ) -> RunReport:
+        """One run. A race passes its racer as ``worker``, the shared ``plan`` and
+        ``review=False`` (the race's tests and blind judge replace the critic)."""
         mode = get_mode(self.settings, mode_name)
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
         )
-        roles = self.pick_roles(router, mode)
+        roles = self.pick_roles(
+            router, mode, worker=worker, planned=plan is not None, review=review
+        )
         with self._busy(roles):
-            return await self._start(mode, mode_name, task, cwd, roles, dry_run=dry_run)
+            return await self._start(mode, mode_name, task, cwd, roles, dry_run=dry_run, plan=plan)
+
+    async def plan_only(
+        self, run_id: int, mode: ModeSpec, task: str, cwd: Path, planner: RoleSpec
+    ) -> tuple[Plan | None, str]:
+        """Run the ``plan`` step alone, read-only in ``cwd`` (a race shares one plan)."""
+        ctx = _Context(run_id, mode, task, cwd, {"planner": planner})
+        try:
+            _ok, detail = await self._plan(ctx)
+        except OrchestraError as exc:
+            return None, str(exc)
+        return ctx.plan, detail
 
     async def _start(
         self,
@@ -152,6 +178,7 @@ class RunEngine:
         roles: dict[str, RoleSpec],
         *,
         dry_run: bool,
+        plan: Plan | None = None,
     ) -> RunReport:
         report = RunReport(
             None,
@@ -180,7 +207,10 @@ class RunEngine:
         }
         for key, value in meta.items():
             self.store.set_meta(run_id, key, value)
-        ctx = _Context(run_id, mode, task, cwd, roles)
+        ctx = _Context(run_id, mode, task, cwd, roles, plan=plan)
+        if plan is not None and "plan" in mode.steps:
+            self.store.set_meta(run_id, "plan", plan.model_dump_json())
+            self.store.set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
         if mode.writes:
             if await has_uncommitted_changes(repo):
                 report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
@@ -232,17 +262,25 @@ class RunEngine:
         return self.load.hold({role.provider for role in roles.values()})
 
     # ---------------------------------------------------------- internals
-    def pick_roles(self, router: Router, mode: ModeSpec) -> dict[str, RoleSpec]:
+    def pick_roles(
+        self,
+        router: Router,
+        mode: ModeSpec,
+        *,
+        worker: RoleSpec | None = None,
+        planned: bool = False,
+        review: bool = True,
+    ) -> dict[str, RoleSpec]:
         """The agent for every role ``mode`` needs (also used by ``--estimate``)."""
         roles: dict[str, RoleSpec] = {}
         needs = set(mode.steps)
-        if "plan" in needs:
+        if "plan" in needs and not planned:
             roles["planner"] = autoroute.pick_one(router, "planner")
         if "research" in needs:
             roles["scout"] = autoroute.pick_one(router, "scout")
-        if needs & {"implement", "repro", "tests", "docs"}:
-            roles["worker"] = autoroute.pick_one(router, "worker")
-        if "review" in needs and self.settings.verify.critic != "never":
+        if needs & WORK_STEPS:
+            roles["worker"] = worker or autoroute.pick_one(router, "worker")
+        if review and "review" in needs and self.settings.verify.critic != "never":
             author = roles.get("worker")
             exclude = {author.vendor} if author else set()
             roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors=exclude)

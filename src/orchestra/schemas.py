@@ -60,6 +60,11 @@ class Research(_Strict):
     confidence: Literal["low", "medium", "high"]
 
 
+class RaceVerdict(_Strict):
+    winner: str = Field(description="Label of the best candidate, e.g. A")
+    reason: str = Field(description="Why it beats the others, in one or two sentences")
+
+
 class Synthesis(_Strict):
     agreements: list[str]
     disagreements: list[str]

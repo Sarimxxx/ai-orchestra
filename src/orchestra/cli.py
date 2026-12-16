@@ -24,6 +24,7 @@ from orchestra import (
     hints,
     history,
     i18n,
+    race,
     roles,
     rules,
     service,
@@ -205,6 +206,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         type=_positive_int,
         metavar="N",
         help=f"run up to N tasks at once (1-{batch.MAX_PARALLEL}); use with --task",
+    )
+    run.add_argument(
+        "--race",
+        metavar="AGENTS",
+        help="agents of different vendors solve the task at once, e.g. codex,claude-code; "
+        "tests pick the winner, a blind judge breaks ties",
     )
     run.add_argument(
         "--estimate",
@@ -954,6 +961,8 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
     settings = loaded.settings
+    if args.race:
+        return _run_race(args, settings)
     if args.tasks or args.parallel is not None:
         return _run_many(args, settings, _run_tasks(args))
     if args.estimate:
@@ -1027,6 +1036,109 @@ def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
     if not tasks:
         raise OrchestraError('--parallel needs tasks: --task "first" --task "second"')
     return tasks
+
+
+def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
+    for flag, used in (
+        ("--resume", args.resume is not None),
+        ("--estimate", args.estimate),
+        ("--confirm", args.confirm),
+        ("--task/--parallel", bool(args.tasks) or args.parallel is not None),
+    ):
+        if used:
+            raise OrchestraError(f"--race cannot be combined with {flag}")
+    racers = roles.parse_roles(args.race)
+    race.check_racers(racers)
+    task = _read_prompt(args.task).strip()
+    if not task:
+        raise OrchestraError("empty task")
+    providers = service.build_providers(settings)
+    cwd = (args.cwd or Path.cwd()).resolve()
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(_task_tag.get() + line, file=sys.stderr)
+
+    with service.open_store(settings) as store, _live_progress(args):
+        engine = RunEngine(
+            settings, providers, store, emit=emit, strategy=args.strategy, load=ProviderLoad()
+        )
+
+        found = asyncio.run(
+            race.run_race(engine, args.mode, task, cwd, racers, dry_run=args.dry_run, emit=emit)
+        )
+    if args.json:
+        _print_json(_race_json(found))
+    else:
+        _print_race(found)
+    return 0 if found.status in ("done", "dry-run") else 1
+
+
+def _race_json(found: race.RaceReport) -> dict[str, Any]:
+    winner = found.entries[found.winner] if found.winner is not None else None
+    return {
+        "race_id": found.race_id,
+        "mode": found.mode,
+        "status": found.status,
+        "winner": winner.report.run_id if winner and winner.report else None,
+        "decided_by": found.decided_by,
+        "reason": found.reason,
+        "judge": found.judge,
+        "notes": found.notes,
+        "racers": [
+            {
+                "racer": str(entry.racer),
+                "run_id": entry.report.run_id if entry.report else None,
+                "status": entry.report.status if entry.report else "error",
+                "error": entry.error,
+                "tested": entry.tested,
+                "repairs": entry.repairs,
+                "diff_lines": entry.diff_lines,
+                "branch": entry.report.branch if entry.report else None,
+                "commit": entry.report.commit if entry.report else None,
+            }
+            for entry in found.entries
+        ],
+    }
+
+
+def _print_race(found: race.RaceReport) -> None:
+    title = f"race {found.race_id}" if found.race_id is not None else "dry race"
+    print(f"\n=== {title} · mode {found.mode} · {found.status.upper()}")
+    for number, entry in enumerate(found.entries):
+        mark = "WIN " if number == found.winner else "    "
+        report = entry.report
+        status = report.status if report else "error"
+        tests = "tests ok" if entry.tested else "—"
+        print(
+            f"  {mark}{entry.racer!s:<24} {status:<8} {tests:<9} "
+            f"repairs {entry.repairs}  ±{entry.diff_lines} lines"
+        )
+        if report and report.branch:
+            print(f"       branch {report.branch}")
+        if entry.error:
+            print(f"       {entry.error[:200]}")
+    for note in found.notes:
+        print(f"  note: {note}")
+    if found.winner is None:
+        if found.race_id is not None:
+            print("\nNo winner.")
+        return
+    won = found.entries[found.winner].report
+    judge = f" ({found.judge})" if found.judge else ""
+    print(f"\nWinner by {found.decided_by}{judge}: {found.reason}")
+    if won is not None and won.branch:
+        print(f"Review and merge it yourself:  git diff HEAD...{won.branch}")
+    losers = [
+        entry.report
+        for number, entry in enumerate(found.entries)
+        if number != found.winner and entry.report and entry.report.worktree
+    ]
+    for lost in losers:
+        print(
+            f"Drop a loser:  git worktree remove --force {lost.worktree}; "
+            f"git branch -D {lost.branch}"
+        )
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:

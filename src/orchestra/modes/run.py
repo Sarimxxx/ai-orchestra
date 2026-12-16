@@ -131,7 +131,7 @@ class RunEngine:
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy
         )
-        roles = self._pick_roles(router, mode)
+        roles = self.pick_roles(router, mode)
         report = RunReport(
             None,
             mode_name,
@@ -203,7 +203,8 @@ class RunEngine:
         return await self._execute(ctx, report)
 
     # ---------------------------------------------------------- internals
-    def _pick_roles(self, router: Router, mode: ModeSpec) -> dict[str, RoleSpec]:
+    def pick_roles(self, router: Router, mode: ModeSpec) -> dict[str, RoleSpec]:
+        """The agent for every role ``mode`` needs (also used by ``--estimate``)."""
         roles: dict[str, RoleSpec] = {}
         needs = set(mode.steps)
         if "plan" in needs:

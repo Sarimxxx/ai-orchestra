@@ -19,7 +19,8 @@ from orchestra.routing.costmodel import CostModel
 _FREE_OUTCOMES = frozenset({"policy"})
 
 
-def _share(value: float) -> str:
+def share_text(value: float) -> str:
+    """A window share as people read it: ``≈8%``, or ``<1%`` where it would round to 0."""
     return f"≈{value:.0%}" if value >= 0.005 else "<1%"  # below 0.5% it would read 0%
 
 
@@ -35,7 +36,7 @@ class RunCost:
     unknown: tuple[str, ...] = ()
 
     def describe(self) -> str:
-        parts = [f"{name} {_share(value)}" for name, value in sorted(self.by_provider.items())]
+        parts = [f"{name} {share_text(value)}" for name, value in sorted(self.by_provider.items())]
         parts += [f"{name} free" for name in self.free]
         parts += [f"{name} ?" for name in self.unknown]
         return ", ".join(parts) or "—"
@@ -57,6 +58,12 @@ class RunDetail:
     attempts: list[AttemptRecord]
 
 
+def is_free_call(provider: str, model: str | None) -> bool:
+    """A call that spends no subscription: a free or local model, or the manual relay."""
+    kind = PROVIDER_TYPES.get(provider)
+    return kind is not None and (kind.human or kind.is_free_model(model))
+
+
 def estimate_cost(store: StateStore, attempts: list[AttemptRecord]) -> RunCost:
     """Sum the learned shares (one sample is enough to show an estimate here)."""
     model = CostModel(store)
@@ -66,8 +73,7 @@ def estimate_cost(store: StateStore, attempts: list[AttemptRecord]) -> RunCost:
     for attempt in attempts:
         if attempt.outcome in _FREE_OUTCOMES:
             continue
-        kind = PROVIDER_TYPES.get(attempt.provider)
-        if kind is not None and (kind.human or kind.is_free_model(attempt.model)):
+        if is_free_call(attempt.provider, attempt.model):
             free.add(attempt.provider)
             continue
         estimate = model.estimate(attempt.provider, attempt.model, attempt.effort, min_samples=1)

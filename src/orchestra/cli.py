@@ -15,7 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, autoroute, hints, history, i18n, roles, rules, service
+from orchestra import __version__, autoroute, estimate, hints, history, i18n, roles, rules, service
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -28,13 +28,14 @@ from orchestra.core.errors import OrchestraError
 from orchestra.core.state import RunSummary as StateRunSummary
 from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
-from orchestra.modes.pipelines import all_modes
+from orchestra.modes.pipelines import all_modes, get_mode
 from orchestra.modes.review import ReviewReport, git_diff
 from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.routing.pools import PoolView
+from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
 from orchestra.workspace import repo_root
 
@@ -105,6 +106,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     ask.add_argument("--cwd", type=Path, default=None, help="working directory (default: .)")
     ask.add_argument("--timeout", type=float, default=None, help="seconds")
     ask.add_argument("--json", action="store_true")
+    ask.add_argument(
+        "--estimate",
+        action="store_true",
+        help="show the agents it would call and their likely quota cost; call none",
+    )
     ask.add_argument("prompt", nargs="*", help="the task; '-' or nothing reads stdin")
 
     council = commands.add_parser(
@@ -121,6 +127,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     council.add_argument("--size", type=int, default=2, help="members when --members auto")
     council.add_argument("--cwd", type=Path, default=None)
     council.add_argument("--json", action="store_true")
+    council.add_argument(
+        "--estimate",
+        action="store_true",
+        help="show the agents it would call and their likely quota cost; call none",
+    )
     council.add_argument("question", nargs="*", help="'-' or nothing reads stdin")
 
     review = commands.add_parser("review", help="blind review of a diff by another vendor")
@@ -185,6 +196,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     run.add_argument("--critic", choices=["always", "on-failure", "never"])
     run.add_argument("--cwd", type=Path, default=None)
     run.add_argument("--json", action="store_true")
+    run.add_argument(
+        "--estimate",
+        action="store_true",
+        help="show the agents it would call and their likely quota cost; call none",
+    )
     run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
 
     commands.add_parser("modes", help="list built-in and custom workflows")
@@ -364,7 +380,49 @@ def _hint(text: str | None, *, file: Any = None) -> None:
         print(i18n.t("hint", text=text), file=file or sys.stdout)
 
 
+def _show_estimate(args: argparse.Namespace, found: estimate.Estimate) -> int:
+    if args.json:
+        _print_json(found.as_json())
+    else:
+        print("\n".join(estimate.render(found)))
+    return 0
+
+
+def _estimate_ask(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    providers = service.build_providers(settings)
+    _say_routing(args)
+    with service.open_store(settings) as store:
+        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+        if args.provider == "auto":
+            if args.model or args.effort:
+                raise OrchestraError("--model/--effort need an explicit --provider")
+            decision = router.decide("worker", args.tier)
+            chosen = decision.chosen
+            if chosen is None:
+                raise autoroute.no_agent(decision)
+            calls = [estimate.Call("worker", chosen.role, 1, 1)]
+            # run_routed fails over once, to the best candidate on another pool
+            backup = next(
+                (
+                    r
+                    for r in decision.ranked
+                    if (r.role.provider, r.pool) != (chosen.role.provider, chosen.pool)
+                ),
+                None,
+            )
+            if backup is not None:
+                calls.append(estimate.Call("fallback", backup.role, 0, 1))
+        else:
+            role = roles.RoleSpec(args.provider, args.model, args.effort).with_defaults()
+            calls = [estimate.Call("worker", role, 1, 1)]
+        found = estimate.build("ask", calls, store, router.pools)
+    return _show_estimate(args, found)
+
+
 def _cmd_ask(args: argparse.Namespace) -> int:
+    if args.estimate:
+        return _estimate_ask(args)
     prompt = _read_prompt(args.prompt).strip()
     if not prompt:
         raise OrchestraError("empty prompt")
@@ -444,7 +502,41 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+def _council_roles(
+    router: Router, args: argparse.Namespace
+) -> tuple[list[roles.RoleSpec], roles.RoleSpec | None]:
+    if args.members.strip().lower() == "auto":
+        members = autoroute.pick_members(router, max(2, args.size))
+    else:
+        members = [member.with_defaults() for member in roles.parse_roles(args.members)]
+    choice = args.synthesizer.strip().lower()
+    if choice == "none":
+        return members, None
+    if choice == "auto":
+        return members, autoroute.pick_one(router, "synthesizer")
+    return members, roles.parse_role(args.synthesizer).with_defaults()
+
+
+def _estimate_council(args: argparse.Namespace) -> int:
+    settings = _loaded(args).settings
+    providers = service.build_providers(settings)
+    _say_routing(args)
+    with service.open_store(settings) as store:
+        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+        members, synthesizer = _council_roles(router, args)
+        calls = [
+            estimate.Call(f"member {number}", member, 1, 1)
+            for number, member in enumerate(members, 1)
+        ]
+        if synthesizer is not None:
+            calls.append(estimate.Call("synthesizer", synthesizer, 1, 1))
+        found = estimate.build("council", calls, store, router.pools)
+    return _show_estimate(args, found)
+
+
 def _cmd_council(args: argparse.Namespace) -> int:
+    if args.estimate:
+        return _estimate_council(args)
     question = _read_prompt(args.question).strip()
     if not question:
         raise OrchestraError("empty question")
@@ -454,17 +546,7 @@ def _cmd_council(args: argparse.Namespace) -> int:
 
     async def go(store: StateStore) -> CouncilResult:
         router = await autoroute.make_router(settings, providers, store, args.strategy)
-        if args.members.strip().lower() == "auto":
-            members = autoroute.pick_members(router, max(2, args.size))
-        else:
-            members = [member.with_defaults() for member in roles.parse_roles(args.members)]
-        choice = args.synthesizer.strip().lower()
-        if choice == "none":
-            synthesizer = None
-        elif choice == "auto":
-            synthesizer = autoroute.pick_one(router, "synthesizer")
-        else:
-            synthesizer = roles.parse_role(args.synthesizer).with_defaults()
+        members, synthesizer = _council_roles(router, args)
         return await service.council(
             providers, store, question, cwd, members=members, synthesizer=synthesizer
         )
@@ -808,9 +890,25 @@ def _ask_yes(question: str) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
+def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
+    if args.resume is not None:
+        raise OrchestraError("--estimate plans a new run; it cannot be combined with --resume")
+    mode = get_mode(settings, args.mode)
+    providers = service.build_providers(settings)
+    _say_routing(args)
+    with service.open_store(settings) as store:
+        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+        engine = RunEngine(settings, providers, store, strategy=args.strategy)
+        calls = estimate.mode_calls(mode, engine.pick_roles(router, mode), settings.verify)
+        found = estimate.build(f"run --mode {args.mode}", calls, store, router.pools)
+    return _show_estimate(args, found)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     loaded = config.load_config(profile=args.profile, overrides=_run_overrides(args))
     settings = loaded.settings
+    if args.estimate:
+        return _estimate_run(args, settings)
     providers = service.build_providers(settings)
     cwd = (args.cwd or Path.cwd()).resolve()
 
@@ -1243,6 +1341,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 def _spawns_agents(args: argparse.Namespace) -> bool:
     """Commands that hand work to an agent CLI (and so spend quota)."""
+    if getattr(args, "estimate", False):
+        return False
     if args.command in ("ask", "council", "review"):
         return True
     if args.command == "run":

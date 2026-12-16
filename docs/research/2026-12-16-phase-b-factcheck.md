@@ -35,9 +35,10 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
   The pricing page (learn.chatgpt.com/docs/pricing) only names the desktop app for
   Free/Go. Free/Go limits are **not published**; credits are offered to Plus/Pro/Business,
   not stated for Free/Go.
-- **Open:** CLI on Free/Go is only provable live. Invariant 5 (one account per vendor)
-  means the live test needs the user to sign the CLI into a free account temporarily, or
-  is skipped and the free path is covered by fixtures only.
+- **Decision (2026-12-16, owner):** no live test on a free account (invariant 5). The
+  free path of Codex and Antigravity is covered by fixtures only: synthetic
+  `planType: free` / `go` responses built from the verified schema above, marked as
+  synthetic in the fixture name. A live free-plan run stays an open item for phase H.
 
 ## Antigravity (step B.1)
 - **Verified:** `agy usage --json` has no plan/tier field (groups `Gemini Models` and

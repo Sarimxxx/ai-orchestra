@@ -1,0 +1,49 @@
+# Audit of phases 10–13 (A–D) before phase 14 (E)
+
+- Date: 2026-12-17 · branch `phase-13-parallel` at `ee56eb7`
+- Baseline: 679 passed, 7 skipped; coverage 94% total; ruff, ruff format, mypy --strict clean.
+- Reviewers: Claude Code (invariants, UX, docs, triage), Antigravity Gemini 4 Carbon
+  (security + engine, independent), Codex (architecture for GUI/MCP, independent),
+  Gemini Deep Research (competitors). Every finding below was checked against the code
+  before it was accepted.
+- Levels: **P0** bug, security hole or data loss · **P1** wrong behaviour in a real case,
+  or blocks extension · **P2** minor.
+
+## Invariants (CLAUDE.md 1–7, ADR 0011) — checked, hold
+| Check | Result |
+|---|---|
+| Every child process goes through `core/process.run_process` | yes: no `subprocess`, `Popen`, `os.system` elsewhere in `src/` |
+| Prompts go through stdin, never argv | yes: every provider returns the prompt as stdin bytes (`providers/*.py`) |
+| Child env from the `core/env.py` allowlist, keys stripped | yes: providers, git, verify commands, ollama all use `build_child_env` |
+| No credential files, keyrings or tokens read | yes: only a docstring names OpenCode's `auth.json` as never read |
+| No daemon/server mode | yes |
+
+## Findings
+| ID | P | Where | Finding | Failure scenario | Fix (step) | Status |
+|---|---|---|---|---|---|---|
+| C1 | P0 | `cli.py:591, 696, 707–710, 788–799, 1362, 1477–1487`; `history.py:113` | Agent-written text printed raw (ask answer, council answers and synthesis, review findings, race reason, run step details, research answer; `history.one_line` only collapses spaces) | an answer with `ESC[2K` / `\r` / bidi overrides rewrites or hides lines on the terminal, e.g. hides a finding | one output layer for untrusted text, multi-line aware, used everywhere; scanner test (A.2) | fixed (A.2): `core/terminal.guarded()` wraps stdout/stderr for every command, so any print, today's or future, loses escape/control/bidi characters; `history.one_line` uses `progress.clean` |
+| C2 | P1 | `modes/run.py` `_execute`; `cli.py` `main` | Ctrl+C during a run leaves it `running` forever and prints a traceback | `orchestra run …`, Ctrl+C → `history` shows the run running until `orchestra cancel` marks it | on outer cancellation mark the run `cancelled`, re-raise; `main` exits 130 quietly (A.3) | fixed (A.3): `main` catches Ctrl+C, marks every run of this process (`running_owned_by`) cancelled, exit 130 |
+| C3 | P1 | `modes/run.py` `plan_only`; `race.py`, `escalate.py` | The shared plan of race/escalate does not watch the cancel flag | `orchestra cancel <race>` while the planner works waits until planning ends | run `plan_only` under the same watcher (A.3) | fixed (A.3): `RunEngine._cancellable` serves both; race/escalate end `cancelled` |
+| C4 | P1 | `README.md`, `README.ru.md`, `CHANGELOG.md`, `docs/` | Phase 12–13 commands undocumented (batch, race, escalate, `--approve-plan`, `--estimate`, history, logs, cancel); `docs/architecture.md` referenced by CLAUDE.md but missing; no ADR for race/escalate/handoff/plan gate/cancel; ADR 0007 predates handoff | a user or contributor cannot find the features; design decisions are not recorded | A.7 | open |
+| C5 | P1 | `cli.py` (1975 lines, 21 commands) | Logic and printing mixed; interactive callbacks (`confirm`, `approve_plan`, `repair_note`) are synchronous `input()` calls | the GUI (E) and MCP server (F) cannot reuse commands without a terminal | split into `orchestra/cli/` + data-returning services (A.4, after Codex review) | open |
+| C6 | P1 | `workspace.py`, `core/state.py` | No cleanup of finished worktrees and `orchestra/*` branches; `run_events` grows without bound | disk and branch list grow with every run | `orchestra clean`, event retention (A.5) | open |
+| C7 | P1 | `.github/workflows/ci.yml`, `pyproject.toml` | Phases 10–13 never ran CI; POSIX paths (`core/owner.py`, POSIX process tree) never executed; core ≥ 85% only enforced on Windows, no `fail_under` | a POSIX regression ships unseen | A.6 | open |
+| C8 | P2 | `cli.py` (`logs`, `cancel`, `history` output) | New command output is English-only, outside the i18n catalog | `--lang ru` user sees mixed languages | move headlines to `i18n.MESSAGES` (A.4) | open |
+| C9 | P2 | `modes/run.py` `resume` | Comment says an emptied role "was dropped by a handoff"; since `9b1ed38` handoffs never empty a role, it only covers old databases | misleading for maintainers | reword (A.3) | fixed |
+| C11 | P1 | `core/process.py` `run_process` | A cancelled run killed the child tree but never reaped the child | `ResourceWarning: unclosed transport`, pipe handles leak per cancelled agent | after `tree.close()`, wait up to 5 s for the killed child (A.3) | fixed |
+| C12 | P2 | `providers/antigravity.py` (read-only) | In read-only mode agy stops for good at its first denied action (an MCP call), so a long review is lost | `orchestra ask --provider antigravity` review ended after 115 s with no answer | expected by policy; say in the prompt or docs that read-only agents must not call MCP or shell; consider a hint | open |
+| C13 | P1 | `core/config.py:55` (`idle_timeout_s = 300`), `providers/antigravity.py` | agy prints its final answer only at the end; a long answer means minutes of silence, and the idle timeout kills it on the last stretch | the agy review read 69 files, then was killed at 536 s with no output | per-provider idle default that fits agy, or count model "thinking" events as activity; hint says so (open) | open |
+| K1 | P1 | `core/state.py` `_migrate` | Schema version read before `BEGIN IMMEDIATE` | two processes open an old DB at once → the second re-runs `CREATE TABLE` and fails | re-read the version under the write lock, migrate in one transaction | fixed |
+| K2 | P1 | `cli.py` `_loaded`, `_cmd_run`, `_cmd_batch` | `.orchestra.toml` was read from the shell's directory, not from `--cwd` | `orchestra run --cwd X` used the settings of the wrong project | `_project_dir(args)` passes `--cwd` to `load_config` | fixed |
+| K3 | P0 | `modes/run.py` `resume`, `core/state.py` | `--resume` did not claim the run: status stayed `cancelled`/`failed`, owner stayed the old process | a resumed run could not be cancelled (`cancel` said "already cancelled") and `history` was wrong; two processes could resume one worktree | `StateStore.claim`: refuse while a live owner runs it, else set `running`, new owner, drop old cancel flag | fixed |
+| K4 | P1 | `modes/run.py` `_execute` | Every run cleared its cancel flag on start | a cancel sent while the worktree was being created was lost | only `claim` (resume) clears it | fixed |
+| K5 | P2 | `modes/run.py` `_execute` | The run became `cancelled` before its "cancelled" log line was written | `logs --follow` could stop before printing it | write the line first | fixed |
+| K6 | P1 (E/F) | `cli.py` callbacks, `modes/run.py` | `confirm`/`approve_plan`/`repair_note` are synchronous: `input()` blocks the event loop, cancel watcher included; a missing callback means "allowed" | GUI needs async answers with request ids; MCP needs an explicit host policy that refuses edits/commits by default | async decision interface + CLI adapter + no-operator policy (A.4) | open |
+| K7 | P1 (E/F) | `cli.py` (`_cmd_run`, race/escalate/batch wiring), `service.py` | Operation assembly (scenario choice, overrides, providers, engine) lives in CLI handlers; nested-run guard only in `cli.main` | GUI/MCP would duplicate it or bypass the recursion guard | `orchestra/application/` with typed requests and async operations; guard moves there (A.4) | open |
+| K8 | P1 (E/F) | `core/state.py`, `runctl.py` | Events are strings; no typed snapshot; SQLite on the loop thread; forced cancel would kill a long-lived GUI/MCP host with unrelated work | `snapshot`/`events_since` API, typed event envelope, per-thread connections, "long-lived owner" flag that disables the forced kill (A.4 / phase E) | open |
+| C10 | P2 | `cli.py` `_cmd_cancel` | `cancel` on a finished run exits 1 | scripts may read it as a failure | document the exit codes (A.7) | open |
+
+## Independent reviews
+- Antigravity: `E:\Projects\ai-orchestra-audit\agy-review.md` — pending
+- Codex: `E:\Projects\ai-orchestra-audit\codex-review.md` — done (274 s); K1–K8 above, each checked in the code
+- Competitors (Gemini Deep Research) — pending

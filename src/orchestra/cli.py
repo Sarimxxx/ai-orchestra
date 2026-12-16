@@ -984,7 +984,8 @@ def _render_plan(plan: Plan) -> list[str]:
     for number, step in enumerate(plan.steps, 1):
         files = ", ".join(safe(name, 120) for name in step.files) or "—"
         lines.append(f"  {number}. {safe(step.title, 200)} ({safe(files, 300)})")
-        details = [safe(line, 200) for line in step.details.strip().splitlines()]
+        # only real line breaks: a bare \r must not start a fake line
+        details = [safe(line, 200) for line in step.details.strip().split("\n")]
         details = [line for line in details if line]
         if len(details) > _PLAN_DETAIL_LINES:
             details = [*details[: _PLAN_DETAIL_LINES - 1], "…"]

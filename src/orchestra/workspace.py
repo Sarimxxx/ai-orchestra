@@ -80,6 +80,40 @@ class Workspace:
     path: Path
     branch: str
     base: str
+    #: The worktree's git admin directory, found from the repository side. The ``.git``
+    #: file inside the worktree is the agent's to rewrite (``gitdir:`` → a fake dir with
+    #: ``core.fsmonitor``), so the controller never follows it (audit R2).
+    gitdir: Path | None = None
+
+
+async def worktree_gitdir(repo: Path, path: Path) -> Path:
+    """The admin directory ``<common>/worktrees/<name>`` whose own ``gitdir`` file (in
+    the repository, out of the agent's reach) points back to ``path``."""
+    common = Path(await _git_ok(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    target = os.path.normcase(str((path / ".git").resolve()))
+    for admin in sorted((common / "worktrees").glob("*")):
+        try:
+            pointer = (admin / "gitdir").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if os.path.normcase(str(Path(pointer).resolve())) == target:
+            return admin
+    raise OrchestraError(f"no git admin directory for worktree {path}")
+
+
+async def _wt_git(workspace: Workspace, *args: str) -> str:
+    """git in the worktree with its admin dir pinned and fsmonitor off."""
+    gitdir = workspace.gitdir or await worktree_gitdir(workspace.repo, workspace.path)
+    pinned = (
+        f"--git-dir={gitdir}",
+        f"--work-tree={workspace.path}",
+        "-c",
+        "core.fsmonitor=false",
+    )
+    result = await git(workspace.path, *pinned, *args)
+    if not result.ok:
+        raise OrchestraError(f"git {' '.join(args[:2])} failed: {result.stderr_text.strip()}")
+    return result.stdout_text.strip()
 
 
 async def repo_root(cwd: Path) -> Path:
@@ -101,7 +135,7 @@ async def create_workspace(repo: Path, root: Path, run_id: int, task: str) -> Wo
         raise OrchestraError(f"workspace {path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
     await _git_ok(repo, "worktree", "add", "-b", branch, str(path), base)
-    return Workspace(repo, path, branch, base)
+    return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path))
 
 
 async def has_uncommitted_changes(repo: Path) -> bool:
@@ -109,23 +143,23 @@ async def has_uncommitted_changes(repo: Path) -> bool:
 
 
 async def _stage(workspace: Workspace) -> None:
-    await _git_ok(workspace.path, "add", "-A", "--", ".", *JUNK_PATHSPECS)
+    await _wt_git(workspace, "add", "-A", "--", ".", *JUNK_PATHSPECS)
 
 
 async def workspace_diff(workspace: Workspace) -> str:
     await _stage(workspace)
-    return await _git_ok(
-        workspace.path, "diff", "--cached", "--no-color", "--no-ext-diff", workspace.base
+    return await _wt_git(
+        workspace, "diff", "--cached", "--no-color", "--no-ext-diff", workspace.base
     )
 
 
 async def commit(workspace: Workspace, message: str) -> str | None:
     """Commit the worktree's changes; ``None`` if there was nothing to commit."""
     await _stage(workspace)
-    if not await _git_ok(workspace.path, "diff", "--cached", "--name-only"):
+    if not await _wt_git(workspace, "diff", "--cached", "--name-only"):
         return None
-    await _git_ok(workspace.path, "commit", "-q", "-m", message)
-    return await _git_ok(workspace.path, "rev-parse", "--short", "HEAD")
+    await _wt_git(workspace, "commit", "-q", "-m", message)
+    return await _wt_git(workspace, "rev-parse", "--short", "HEAD")
 
 
 async def branch_diff(repo: Path, base: str, branch: str) -> str:

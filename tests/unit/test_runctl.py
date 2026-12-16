@@ -382,3 +382,29 @@ def test_project_settings_follow_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert cli._loaded(args).settings.routing.strategy == "economy"
     args.cwd = None
     assert cli._loaded(args).settings.routing.strategy != "economy"
+
+
+def test_sigterm_is_handled_like_ctrl_c() -> None:
+    from orchestra import cli
+
+    with pytest.raises(KeyboardInterrupt):
+        cli._terminate_as_interrupt(15, None)  # audit R3: agents die with their groups
+
+
+def test_the_controller_ignores_a_rewritten_dot_git(tmp_path: Path, repo: Path) -> None:
+    from orchestra.workspace import create_workspace, workspace_diff
+
+    async def scenario() -> str:
+        workspace = await create_workspace(repo, tmp_path / "wt", 1, "task")
+        (workspace.path / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+        fake = workspace.path / "fakegit"
+        fake.mkdir()
+        (fake / "config").write_text("[core]\n\tfsmonitor = evil-command\n", encoding="utf-8")
+        pointer = workspace.path / ".git"
+        pointer.unlink()  # hidden on Windows: an agent deletes and writes it anew
+        pointer.write_text(f"gitdir: {fake}\n", encoding="utf-8")
+        return await workspace_diff(workspace)  # audit R2: the agent's pointer is ignored
+
+    diff = asyncio.run(scenario())
+    # git read the real admin dir: the fake one is only new files of the agent's
+    assert "+    return 2" in diff and "+++ b/fakegit/config" in diff

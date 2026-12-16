@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import shlex
+import signal
 import sys
 import tempfile
 from collections.abc import Generator, Sequence
@@ -1579,6 +1580,10 @@ def _cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminate_as_interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
 def _mark_interrupted(args: argparse.Namespace) -> list[int]:
     """After Ctrl+C: every run this process still has open becomes ``cancelled``.
 
@@ -1995,6 +2000,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 0
+    if sys.platform != "win32":  # pragma: no cover - POSIX
+        # A forced `orchestra cancel` sends SIGTERM. Handled as Ctrl+C, the running
+        # tasks are cancelled and every agent's process group is killed; by default
+        # Python would just exit and leave the agents running as orphans (audit R3).
+        signal.signal(signal.SIGTERM, _terminate_as_interrupt)
     with i18n.using(i18n.resolve(args.lang)), terminal.guarded():
         try:
             _refuse_nested(args)

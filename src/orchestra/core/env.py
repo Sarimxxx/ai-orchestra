@@ -156,3 +156,31 @@ def build_child_env(
 def find_leaks(environ: Mapping[str, str]) -> list[str]:
     """Names in ``environ`` that would be dangerous to hand to a provider CLI."""
     return sorted(name for name in environ if is_denied(name))
+
+
+#: Proxy variables whose value is a URL that may embed ``user:password@``.
+PROXY_URL_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+
+
+def strip_proxy_credentials(environ: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``environ`` with any ``userinfo@`` removed from proxy URLs.
+
+    For children that run untrusted code (verification commands run agent-written
+    tests): they keep the proxy host but never see its login. The official CLIs keep
+    the full value, since an authenticated corporate proxy may be their only way out.
+    Everything up to the last ``@`` goes, so a password with ``/`` or ``@`` cannot
+    survive.
+    """
+    return {
+        name: _without_userinfo(value) if name.upper() in PROXY_URL_VARS else value
+        for name, value in environ.items()
+    }
+
+
+def _without_userinfo(value: str) -> str:
+    scheme, separator, rest = value.partition("://")
+    if not separator:
+        scheme, rest = "", value
+    if "@" not in rest:
+        return value
+    return f"{scheme}{separator}{rest.rpartition('@')[2]}"

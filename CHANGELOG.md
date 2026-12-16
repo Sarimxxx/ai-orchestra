@@ -29,6 +29,10 @@ All notable changes to this project are documented here. The format follows
   (`JAVA_HOME`, `CARGO_HOME`, `GOPATH`, …; local paths only, no proxy URLs) reach
   verification commands.
 
+### Security
+- Verification commands (agent-written code) get `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+  without `user:password@`; the proxy host stays. The official CLIs keep the full value.
+
 ### Fixed
 - `--members codex,manual` (documented for the web-chat relay) no longer fails with
   "unknown provider in role 'manual'". Config still cannot name the relay: `[roles]`

@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestra.core.env import build_child_env
+from orchestra.core.env import build_child_env, strip_proxy_credentials
 from orchestra.core.errors import OrchestraError
 from orchestra.core.process import ProcessResult, ProcessSpec, run_process
 from orchestra.core.resolve import resolve_executable
@@ -348,13 +348,16 @@ async def verify(
     with tempfile.TemporaryDirectory(prefix="orchestra-pyc-") as pycache:
         # A fresh bytecode cache per check: an agent can rewrite a file within the same
         # second at the same size, and Python would then run the stale .pyc (seen in CI).
-        env = build_child_env(
-            extra={
-                "PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}",
-                "PYTHONPYCACHEPREFIX": pycache,
-                "PYTHONDONTWRITEBYTECODE": "1",
-            },
-            passthrough=TOOLCHAIN_VARS,
+        # Agent-written code runs here: no proxy logins (official CLIs keep theirs).
+        env = strip_proxy_credentials(
+            build_child_env(
+                extra={
+                    "PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}",
+                    "PYTHONPYCACHEPREFIX": pycache,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                passthrough=TOOLCHAIN_VARS,
+            )
         )
         return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
 

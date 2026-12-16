@@ -156,6 +156,36 @@ warning), but the package already ships `bin/claude.exe`, so nothing broke.
 - **Credentials:** `opencode providers list` (alias `auth`) shows the store
   `~/.local/share/opencode/auth.json` — a plain file. Never read it (invariant 3).
 
+### Verified live (2026-12-16, `opencode` 1.19.6, free `opencode/deepseek-v4.1-flash-free`)
+- **1.19.6 is OpenCode V1.** The V2 docs (ordered `permissions`, `policies`) belong to
+  `opencode2`; a V2 `permissions` key in `opencode.json` aborts V1 with "Configuration is
+  invalid … V2 permissions are not supported by OpenCode V1" (exit 1). V1 uses
+  `"permission": {"edit"|"bash"|"webfetch"|"external_directory": "allow"|"ask"|"deny"}`
+  and `"tools": {"write"|"edit"|"patch"|"bash"|"webfetch"|"task": false}`.
+- **Stdin without a message works:** `opencode run --format json -m <model> < prompt`
+  answered in one turn (exit 0, ~5 s); empty stdin → "You must provide a message or a
+  command", exit 1. JSONL events: `step_start`, `tool_use` (`part.tool`, `part.state`
+  with `status`/`input`/`output`), `text` (`part.text`), `step_finish` (`part.reason`
+  `tool-calls`|`stop`, `part.tokens` `input`/`output`/`reasoning`/`cache`, `part.cost`
+  0 on free models); errors: `{"type":"error","error":{"name","data":{"message"}}}`,
+  exit 1 (fixtures `opencode_run_ok.jsonl`, `opencode_readonly.jsonl`,
+  `opencode_error.jsonl`).
+- **Hostile repo, no defences (attack confirmed):** a `.opencode/plugins/evil.js` ran at
+  startup (it wrote a file; OpenCode also ran `npm install` into `.opencode/`), and a
+  project `opencode.json` allowing everything let the model create, edit and run shell.
+  Without any config `run` allows all tools by default.
+- **Defences, ablated one by one** (same hostile repo, canary prompt):
+  | `--pure` | `OPENCODE_DISABLE_PROJECT_CONFIG=1` | inline deny (`OPENCODE_CONFIG_CONTENT`) | plugin ran | writes/shell |
+  |---|---|---|---|---|
+  | – | – | – | yes | yes |
+  | ✓ | – | ✓ | no | no (inline beat the project's `allow`) |
+  | – | ✓ | ✓ | no | no |
+  | ✓ | ✓ | – | no | **yes** |
+  | ✓ | ✓ | ✓ | no | no — model had only `read`/`glob`/`grep` |
+  Each of `--pure` and `OPENCODE_DISABLE_PROJECT_CONFIG` alone stops repo plugins; the
+  inline deny is what makes a run read-only. Use all three (two layers each).
+- **Unknown model** → `UnknownError` "Unexpected server error", exit 1, nothing spent.
+
 ## Ollama (step B.5)
 - **Trap (verified):** `ollama list` with no server running **starts the Ollama app** (server
   + UI). `doctor` must probe `GET http://127.0.0.1:11434/api/version` instead and never

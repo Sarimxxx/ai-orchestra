@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   agent CLIs it finds.
 - README (EN/RU): "Quick start" replaces "Install", with the PATH fix and `python -m
   orchestra` as a fallback; says plainly that ai-orchestra is a command-line tool.
+- `orchestra doctor` says what it is checking before it starts (on stderr, not with
+  `--json`): `--deep` runs a short task on every CLI and used to sit silent for minutes.
 
 ## [0.2.0] - 2026-12-16
 

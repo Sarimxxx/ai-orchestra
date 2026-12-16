@@ -448,6 +448,19 @@ class StateStore:
             for r in rows
         ]
 
+    def prune_events(self, run_ids: Sequence[int]) -> int:
+        """Drop the progress lines of these runs (``orchestra clean``); returns the count."""
+        removed = 0
+        for start in range(0, len(run_ids), 500):
+            chunk = list(run_ids[start : start + 500])
+            marks = ", ".join("?" * len(chunk))
+            cursor = self._db.execute(
+                f"DELETE FROM run_events WHERE run_id IN ({marks})",  # noqa: S608 - only "?"
+                chunk,
+            )
+            removed += cursor.rowcount
+        return removed
+
     def running_owned_by(self, pid: int, token: str) -> list[int]:
         """Runs still marked running whose owner is this exact process."""
         rows = self._db.execute(

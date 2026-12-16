@@ -26,7 +26,7 @@
 | C3 | P1 | `modes/run.py` `plan_only`; `race.py`, `escalate.py` | The shared plan of race/escalate does not watch the cancel flag | `orchestra cancel <race>` while the planner works waits until planning ends | run `plan_only` under the same watcher (A.3) | fixed (A.3): `RunEngine._cancellable` serves both; race/escalate end `cancelled` |
 | C4 | P1 | `README.md`, `README.ru.md`, `CHANGELOG.md`, `docs/` | Phase 12–13 commands undocumented (batch, race, escalate, `--approve-plan`, `--estimate`, history, logs, cancel); `docs/architecture.md` referenced by CLAUDE.md but missing; no ADR for race/escalate/handoff/plan gate/cancel; ADR 0007 predates handoff | a user or contributor cannot find the features; design decisions are not recorded | A.7 | fixed: README EN/RU, CHANGELOG (phases 11–13 and the audit), `docs/architecture.md`, ADR 0012, ADR 0007 addendum |
 | C5 | P1 | `cli.py` (1975 lines, 21 commands) | Logic and printing mixed; interactive callbacks (`confirm`, `approve_plan`, `repair_note`) are synchronous `input()` calls | the GUI (E) and MCP server (F) cannot reuse commands without a terminal | split into `orchestra/cli/` + data-returning services (A.4, after Codex review) | open |
-| C6 | P1 | `workspace.py`, `core/state.py` | No cleanup of finished worktrees and `orchestra/*` branches; `run_events` grows without bound | disk and branch list grow with every run | `orchestra clean`, event retention (A.5) | open |
+| C6 | P1 | `workspace.py`, `core/state.py` | No cleanup of finished worktrees and `orchestra/*` branches; `run_events` grows without bound | disk and branch list grow with every run | `orchestra clean`, event retention (A.5) | fixed: `orchestra clean` (list by default, `--yes` removes; own folder and `orchestra/*` branches only; successful branches only with `--branches`) |
 | C7 | P1 | `.github/workflows/ci.yml` | Phases 10–13 never ran CI (branches not pushed), so POSIX paths (`core/owner.py` POSIX, SIGTERM handler, POSIX process groups) never executed. (Corrected: the 85% coverage gate already runs on Windows and POSIX.) | a POSIX regression ships unseen | push the phase branch so CI runs on ubuntu + windows | blocked: needs the owner's OK to push |
 | C8 | P2 | `cli.py` (`logs`, `cancel`, `history` output) | New command output is English-only, outside the i18n catalog | `--lang ru` user sees mixed languages | move headlines to `i18n.MESSAGES` (A.4) | open |
 | C9 | P2 | `modes/run.py` `resume` | Comment says an emptied role "was dropped by a handoff"; since `9b1ed38` handoffs never empty a role, it only covers old databases | misleading for maintainers | reword (A.3) | fixed |
@@ -67,4 +67,30 @@
 ## Independent reviews
 - Antigravity (Gemini 4 Carbon): `E:\Projects\ai-orchestra-audit\agy-review.md` — done on the 3rd try (577 s; see C12, C13); R1–R15 above. R1, R5 checked and fixed; the rest checked by reading the code cited, fixes pending
 - Codex: `E:\Projects\ai-orchestra-audit\codex-review.md` — done (274 s); K1–K8 above, each checked in the code
-- Competitors (Gemini Deep Research) — running in Gemini (chat "Анализ конкурентов ai-orchestra"); to be copied into this report
+- Competitors (Gemini Deep Research, 20 products): full text in
+  `E:\Projects\ai-orchestra-audit\gemini-competitors.md`. AI-generated research: the
+  items below are leads; each must be checked at its primary source before it drives code.
+
+## Competitors (Gemini Deep Research, 2026-12-17) — leads, not yet verified
+
+**Unique to ai-orchestra (no competitor documents them together):** routing by the
+remaining quota of each subscription with a cost estimate before the start; escalation
+to a stronger model only when the tests fail; a fully automatic race of different
+vendors' CLIs decided by tests and a blind judge; one local verify-first loop with a
+cross-vendor critic and handoff of a stuck task, without API keys. Each piece alone exists
+somewhere (plan gates, best-of-n with a human judge, quota meters, cross-model review).
+
+**Common elsewhere, missing here:** a GUI with session board and diff inspector (phase E);
+MCP (phase F); worktree environment setup (`.env`, ports, dependencies — e.g.
+`.worktreeinclude`, setup hooks); issue tracker / PR / CI integration; remote or mobile
+control; browser preview for UI checks; macOS/Linux as first-class targets; transcript
+search; multi-repository tasks.
+
+| ID | P | Lead | Why it matters | Next step |
+|---|---|---|---|---|
+| G1 | P1 | OpenAI: since December 2026 ChatGPT and Codex share one quota pool | Codex runs from ai-orchestra spend the same allowance as the user's own ChatGPT chats | verify at help.openai.com; then default a Codex reserve like `claude_reserve` (user decision) |
+| G2 | P1 | Antigravity: Pro/Ultra can spend purchased AI credits ($0.01 each) when the quota runs out | silent paid overflow, against invariant 2 | verify; make a credit balance block the pool (today `doctor` only warns) |
+| G3 | P1 | Anthropic: plan (May 2026) to bill `claude -p`/Agent SDK from a separate credit pool, paused on 2026-06-15 | if re-enabled, headless runs stop using the subscription | verify; `doctor` should detect and say so |
+| G4 | P1 | Worktrees lack untracked files (`.env`) and share ports/test databases | parallel verification fails for infrastructure reasons, which triggers needless escalation | declarative worktree setup (copy list, setup hook) — candidate for phase G |
+| G5 | P2 | Parallel branches all start from the same `main` | the second merged branch may conflict or break the build | rebase + re-verify queue before merge — candidate for phase G/H |
+| G6 | P2 | Public benchmark against single agents on standard suites | the only external proof of value | phase H |

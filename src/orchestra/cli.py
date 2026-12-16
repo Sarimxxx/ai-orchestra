@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Generator, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from orchestra import (
     __version__,
     autoroute,
     batch,
+    cleanup,
     escalate,
     estimate,
     hints,
@@ -284,6 +286,24 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         "-f", "--follow", action="store_true", help="keep printing new lines until the run ends"
     )
     logs.add_argument("--json", action="store_true", help="the log as JSON (not with --follow)")
+
+    tidy = commands.add_parser(
+        "clean", help="remove worktrees and branches of runs that finished long ago"
+    )
+    tidy.add_argument(
+        "--older-than",
+        type=float,
+        default=7.0,
+        metavar="DAYS",
+        help="only runs that finished at least this many days ago (default 7)",
+    )
+    tidy.add_argument(
+        "--branches",
+        action="store_true",
+        help="also delete branches of successful runs (they hold results you may still merge)",
+    )
+    tidy.add_argument("--yes", action="store_true", help="remove them; without it, only list")
+    tidy.add_argument("--json", action="store_true")
 
     stop = commands.add_parser(
         "cancel", help="stop a running run and its agents; the worktree stays for --resume"
@@ -1650,6 +1670,43 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_clean(args: argparse.Namespace) -> int:
+    if args.older_than < 0:
+        raise OrchestraError("--older-than must be 0 or more days")
+    settings = _loaded(args).settings
+    root = settings.resolved_state_dir() / "worktrees"
+    with service.open_store(settings) as store:
+        found = cleanup.find(
+            store, root, older_than=timedelta(days=args.older_than), branches=args.branches
+        )
+        if args.yes:
+            found = asyncio.run(cleanup.apply(store, found))
+    if args.json:
+        payload = asdict(found)
+        payload["applied"] = args.yes
+        _print_json(payload)
+        return 0 if not found.errors else 1
+    for item in found.leftovers:
+        what = [f"worktree {item.worktree}" if item.worktree else "", item.branch or ""]
+        print(
+            f"  run {item.run_id:<5} {item.status:<9} {history.local_time(item.finished_at)}  "
+            + "  ".join(part for part in what if part)
+        )
+    if not args.yes:
+        print(
+            f"{len(found.leftovers)} run(s) to clean, progress logs of {len(found.event_runs)}; "
+            "nothing removed. Add --yes to remove them."
+        )
+        return 0
+    print(
+        f"removed {found.removed_worktrees} worktree(s), {found.deleted_branches} branch(es), "
+        f"{found.pruned_events} log line(s)"
+    )
+    for error in found.errors:
+        print(f"  error: {error}", file=sys.stderr)
+    return 0 if not found.errors else 1
+
+
 def _cmd_cancel(args: argparse.Namespace) -> int:
     if args.wait < 0:
         raise OrchestraError("--wait must be 0 or more seconds")
@@ -1997,6 +2054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "history": lambda: _cmd_history(args),
         "logs": lambda: _cmd_logs(args),
         "cancel": lambda: _cmd_cancel(args),
+        "clean": lambda: _cmd_clean(args),
         "rules": lambda: _cmd_rules(args),
         "bench": lambda: _cmd_bench(args),
     }

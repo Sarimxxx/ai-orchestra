@@ -25,6 +25,7 @@ orchestra run --escalate "fix the flaky timeout"            # cheap tier first, 
 orchestra batch tasks.toml --parallel 3                     # many tasks, one worktree each
 orchestra logs 12 --follow           # watch a run; orchestra cancel 12 stops it
 orchestra history                    # past runs: status, agents, cost, branches
+orchestra clean                      # list old worktrees/branches of finished runs; --yes removes
 orchestra bench --smoke              # orchestrator vs single agents, hidden tests
 ```
 

@@ -26,6 +26,7 @@ orchestra run --escalate "почини плавающий таймаут"       
 orchestra batch tasks.toml --parallel 3                      # много задач, у каждой свой worktree
 orchestra logs 12 --follow           # следить за запуском; orchestra cancel 12 его остановит
 orchestra history                    # прошлые запуски: статус, агенты, расход, ветки
+orchestra clean                      # старые worktree и ветки завершённых запусков; --yes удаляет
 orchestra bench --smoke              # оркестр против одиночных агентов, скрытые тесты
 ```
 

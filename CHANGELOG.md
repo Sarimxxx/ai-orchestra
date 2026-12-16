@@ -27,6 +27,12 @@ All notable changes to this project are documented here. The format follows
   that process also runs other tasks unless `--force`. Exit 0 when it stopped, 1 when the
   run had already finished or is still running.
 
+- `orchestra clean [--older-than DAYS] [--branches] [--yes]`: lists, and with `--yes`
+  removes, the worktrees and `orchestra/*` branches of runs that finished at least DAYS
+  (default 7) ago, plus their progress logs. Only worktrees inside ai-orchestra's own folder
+  are touched; branches of successful runs (results you may still merge) only with
+  `--branches`; running runs never.
+
 ### Added — phase 12: convenience
 - Live progress in `ask`, `council` and `run` (see below).
 - `--lang ru|en` (or `ORCHESTRA_LANG`) and a "what to do" hint after errors.

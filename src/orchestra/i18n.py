@@ -45,6 +45,25 @@ MESSAGES: dict[str, dict[Lang, str]] = {
     "member_failed": {"en": "  failed: {kind}: {message}", "ru": "  сбой: {kind}: {message}"},
     "yes_no": {"en": "{question} [y/N] ", "ru": "{question} [д/Н] "},
     "no_terminal": {"en": "(no terminal: treating as 'no')", "ru": "(нет терминала: считаю 'нет')"},
+    "plan_title": {"en": "Plan for approval: {summary}", "ru": "План на одобрение: {summary}"},
+    "plan_tests": {"en": "  tests: {items}", "ru": "  тесты: {items}"},
+    "plan_risks": {"en": "  risks: {items}", "ru": "  риски: {items}"},
+    "plan_ask": {
+        "en": "Approve the plan? [y]es / [e]dit / [n]o, cancel: ",
+        "ru": "Одобрить план? [д]а / [п]равка / [н]ет, отмена: ",
+    },
+    "plan_edit": {
+        "en": "What should change in the plan? ",
+        "ru": "Что изменить в плане? ",
+    },
+    "plan_no_terminal": {
+        "en": "(no terminal: the plan is not approved)",
+        "ru": "(нет терминала: план не одобрен)",
+    },
+    "repair_note": {
+        "en": "Repair round {round}/{limit}: a note for the worker (Enter to skip): ",
+        "ru": "Раунд исправлений {round}/{limit}: заметка для исполнителя (Enter — без неё): ",
+    },
     "history_empty": {
         "en": "no runs yet; 'orchestra ask' or 'orchestra run' records them here",
         "ru": "запусков пока нет; их запишут 'orchestra ask' и 'orchestra run'",

@@ -18,7 +18,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from orchestra import autoroute, service
 from orchestra.core.config import ModeSpec, Settings, Strategy
@@ -49,6 +49,23 @@ from orchestra.workspace import (
 )
 
 Confirm = Callable[[str], bool]
+
+
+@dataclass(frozen=True)
+class PlanDecision:
+    """The person's answer at the plan gate (``--approve-plan``)."""
+
+    action: Literal["approve", "revise", "cancel"]
+    #: For ``revise``: what the planner should change, in the person's own words.
+    note: str = ""
+
+
+#: Shown a plan, returns the person's decision; called after every (re)plan.
+ApprovePlan = Callable[[Plan], PlanDecision]
+#: Asked before repair round N (``max`` is the current limit); returns a note or "".
+RepairNote = Callable[[int, int], str]
+#: Re-plans one run may ask for before the gate gives up.
+MAX_PLAN_REVISIONS = 5
 
 #: Steps in which the worker edits files.
 WORK_STEPS = frozenset({"implement", "repro", "tests", "docs"})
@@ -132,12 +149,18 @@ class RunEngine:
         confirm: Confirm | None = None,
         strategy: Strategy | None = None,
         load: ProviderLoad | None = None,
+        approve_plan: ApprovePlan | None = None,
+        repair_note: RepairNote | None = None,
     ) -> None:
         self.settings = settings
         self.providers = providers
         self.store = store
         self.emit = emit
         self.confirm = confirm
+        #: The plan gate: nothing is edited until the person approves the plan.
+        self.approve_plan = approve_plan
+        #: A person's note for the worker before each repair round.
+        self.repair_note = repair_note
         self.strategy = strategy
         #: Shared by parallel runs: busy providers rank lower, see ``routing.load``.
         self.load = load
@@ -399,18 +422,46 @@ class RunEngine:
         return result
 
     async def _plan(self, ctx: _Context) -> tuple[bool, str]:
-        prompt = compose(
+        parts = [
             "You are the planner. Read the repository and plan the change; modify nothing. "
             f"{ctx.mode.instructions}",
             f"Task:\n{ctx.task}",
-        )
-        result = await self._agent("planner", ctx, prompt, schema=strict_json_schema(Plan))
-        plan, result = checked(Plan, result)
-        if plan is None:
-            return False, result.error_message or "no plan"
-        ctx.plan = plan
-        self.store.set_meta(ctx.run_id, "plan", plan.model_dump_json())
-        return True, f"{len(plan.steps)} steps: {plan.summary}"
+        ]
+        revisions = 0
+        while True:
+            result = await self._agent(
+                "planner", ctx, compose(*parts), schema=strict_json_schema(Plan)
+            )
+            plan, result = checked(Plan, result)
+            if plan is None:
+                return False, result.error_message or "no plan"
+            ctx.plan = plan
+            self.store.set_meta(ctx.run_id, "plan", plan.model_dump_json())
+            summary = f"{len(plan.steps)} steps: {plan.summary}"
+            if self.approve_plan is None:
+                return True, summary
+            decision = self.approve_plan(plan)
+            if decision.action == "approve":
+                self.store.set_meta(ctx.run_id, "plan.approved", "1")
+                return True, f"approved; {summary}"
+            if decision.action == "cancel":
+                ctx.plan = None
+                return False, "plan rejected by the user"
+            note = decision.note.strip()
+            if not note:
+                raise OrchestraError("a plan revision needs a note: what should change?")
+            revisions += 1
+            if revisions > MAX_PLAN_REVISIONS:
+                return False, f"plan not approved after {MAX_PLAN_REVISIONS} revisions"
+            self.store.set_meta(ctx.run_id, f"plan.revision.{revisions}", note)
+            self.emit(f"    re-planning ({revisions}/{MAX_PLAN_REVISIONS}) …")
+            # the person's own words, not untrusted data: plain text, not a DATA block
+            parts = [
+                *parts[:2],
+                data_block("PREVIOUS-PLAN", plan.model_dump_json(indent=2)),
+                f"The user reviewed this plan and asks for changes:\n{note}\n"
+                "Produce the whole revised plan.",
+            ]
 
     async def _research(self, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         prompt = compose(
@@ -566,6 +617,11 @@ class RunEngine:
                 ctx.fixes += 1
                 self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
                 self.emit(f"[repair {ctx.fixes}/{limit}] …")
+                note = self.repair_note(ctx.fixes, limit).strip() if self.repair_note else ""
+                if note:
+                    self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
+                    # the person's own words: plain text after the untrusted DATA blocks
+                    problems += f"\n\nNote from the user for this round:\n{note}"
                 ok, detail = await self._work("implement", ctx, findings=problems)
                 report.steps.append(
                     StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail)

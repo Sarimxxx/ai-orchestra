@@ -18,7 +18,7 @@ from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Roles, S
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.modes.pipelines import BUILTIN_MODES, get_mode
-from orchestra.modes.run import RunEngine, RunReport
+from orchestra.modes.run import PlanDecision, RunEngine, RunReport
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
 from orchestra.workspace import detect_commands, slugify, verify
 
@@ -529,3 +529,171 @@ def test_rewrites_within_the_same_second_are_seen(tmp_path: Path) -> None:
     assert not first.passed
     assert second.passed
     assert not (tmp_path / "__pycache__").exists()
+
+
+# ------------------------------------------------------------------ plan gate (D.5)
+def gated(
+    tmp_path: Path,
+    repo: Path,
+    answers: list[Any],
+    *,
+    worker: str = "solve",
+    notes: list[str] | None = None,
+    mode: str = "auto",
+    **verify: Any,
+) -> tuple[RunReport, StateStore, list[str], list[tuple[int, int]]]:
+    """A run whose plan gate answers from ``answers``; repair notes from ``notes``."""
+    shown: list[str] = []
+    asked: list[tuple[int, int]] = []
+
+    def approve(plan: Any) -> PlanDecision:
+        shown.append(plan.summary)
+        return answers.pop(0)  # type: ignore[no-any-return]
+
+    def note(round_no: int, limit: int) -> str:
+        asked.append((round_no, limit))
+        return (notes or [""]).pop(0) if notes else ""
+
+    providers = {"codex": make(Codex, worker), "antigravity": make(Antigravity)}
+    store = StateStore(tmp_path / "s.sqlite3")
+    engine = RunEngine(
+        settings(tmp_path, **verify),
+        providers,
+        store,
+        approve_plan=approve,
+        repair_note=note if notes is not None else None,
+    )
+    report = asyncio.run(engine.run(mode, "make f return 2", repo))
+    return report, store, shown, asked
+
+
+def test_approved_plan_lets_the_run_go_on(tmp_path: Path, repo: Path) -> None:
+    report, store, shown, _ = gated(tmp_path, repo, [PlanDecision("approve")])
+    assert report.status == "done", report.steps
+    assert shown == ["agy plan"]
+    assert report.steps[0].detail.startswith("approved;")
+    assert store.meta(report.run_id or 0)["plan.approved"] == "1"
+    store.close()
+
+
+def test_a_revision_replans_with_the_users_note(tmp_path: Path, repo: Path) -> None:
+    answers = [PlanDecision("revise", "also cover f() with a test"), PlanDecision("approve")]
+    report, store, shown, _ = gated(tmp_path, repo, answers)
+    assert report.status == "done", report.steps
+    assert len(shown) == 2
+    planners = [a for a in store.attempts(report.run_id or 0) if a.role == "planner"]
+    assert len(planners) == 2
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "BEGIN-DATA PREVIOUS-PLAN" in log
+    assert "asks for changes:\nalso cover f() with a test" in log
+    assert store.meta(report.run_id or 0)["plan.revision.1"] == "also cover f() with a test"
+    store.close()
+
+
+def test_a_cancelled_plan_edits_nothing(tmp_path: Path, repo: Path) -> None:
+    report, store, _, _ = gated(tmp_path, repo, [PlanDecision("cancel")])
+    assert report.status == "failed"
+    assert report.commit is None and report.plan is None
+    assert [(s.kind, s.status) for s in report.steps] == [("plan", "failed")]
+    assert report.steps[0].detail == "plan rejected by the user"
+    assert {a.role for a in store.attempts(report.run_id or 0)} == {"planner"}
+    store.close()
+
+
+def test_a_revision_needs_a_note(tmp_path: Path, repo: Path) -> None:
+    report, store, _, _ = gated(tmp_path, repo, [PlanDecision("revise", "  ")])
+    assert report.status == "failed"
+    assert "needs a note" in report.steps[0].detail
+    store.close()
+
+
+def test_endless_revisions_give_up(tmp_path: Path, repo: Path) -> None:
+    from orchestra.modes.run import MAX_PLAN_REVISIONS
+
+    answers = [PlanDecision("revise", "again")] * (MAX_PLAN_REVISIONS + 1)
+    report, store, shown, _ = gated(tmp_path, repo, list(answers))
+    assert report.status == "failed"
+    assert len(shown) == MAX_PLAN_REVISIONS + 1
+    assert f"after {MAX_PLAN_REVISIONS} revisions" in report.steps[0].detail
+    store.close()
+
+
+def test_a_note_before_a_repair_round_reaches_the_worker(tmp_path: Path, repo: Path) -> None:
+    report, store, _, asked = gated(
+        tmp_path, repo, [PlanDecision("approve")], worker="buggy", notes=["f must return 2"]
+    )
+    assert report.status == "done", report.notes
+    assert asked == [(1, 2)]
+    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+    assert "Note from the user for this round:\nf must return 2" in log
+    assert store.meta(report.run_id or 0)["repair.note.1"] == "f must return 2"
+    store.close()
+
+
+def test_resume_does_not_ask_again_for_an_approved_plan(tmp_path: Path, repo: Path) -> None:
+    report, store, shown, _ = gated(tmp_path, repo, [PlanDecision("approve")], worker="quota")
+    assert report.status == "failed" and shown == ["agy plan"]
+    providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+
+    def never(_plan: Any) -> PlanDecision:
+        raise AssertionError("the approved plan was asked again")
+
+    engine = RunEngine(settings(tmp_path), providers, store, approve_plan=never)
+    resumed = asyncio.run(engine.resume(report.run_id or 0))
+    assert resumed.status == "done"
+    store.close()
+
+
+def test_cli_plan_prompt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from orchestra import cli
+    from orchestra.schemas import Plan, PlanStep
+
+    plan = Plan(
+        summary="make f return 2",
+        steps=[PlanStep(title="edit f", files=["app.py"], details="return 2")],
+        tests=["test_f"],
+        risks=["none"],
+    )
+
+    class Tty:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, "stdin", Tty())
+    replies = iter(["what?", "e", "", "e", "add a test", "д"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(replies))
+    assert cli._ask_plan(plan) == PlanDecision("revise", "add a test")
+    assert cli._ask_plan(plan) == PlanDecision("approve")
+    err = capsys.readouterr().err
+    assert "1. edit f (app.py)" in err and "test_f" in err and "none" in err
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    assert cli._ask_plan(plan) == PlanDecision("cancel")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": " keep it small ")
+    assert cli._ask_repair_note(1, 2) == "keep it small"
+
+    class Pipe:
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr(sys, "stdin", Pipe())
+    assert cli._ask_plan(plan) == PlanDecision("cancel")
+    assert cli._ask_repair_note(1, 2) == ""
+
+
+def test_cli_approve_plan_checks(capsys: pytest.CaptureFixture[str]) -> None:
+    from orchestra import cli
+
+    args = argparse.Namespace(approve_plan=False)
+    assert cli._plan_gate(args) == {}
+    args.approve_plan = True
+    assert set(cli._plan_gate(args)) == {"approve_plan", "repair_note"}
+    assert set(cli._plan_gate(args, notes=False)) == {"approve_plan"}
+    with pytest.raises(OrchestraError, match="needs a mode with a plan step"):
+        cli._check_plan_step(Settings(), "fix")
+    cli._check_plan_step(Settings(), "auto")
+    assert main(["run", "--approve-plan", "--task", "a", "--task", "b"]) != 0
+    assert "--approve-plan works with one task" in capsys.readouterr().err
+    assert main(["run", "--approve-plan", "--mode", "docs", "write docs"]) != 0
+    assert "needs a mode with a plan step" in capsys.readouterr().err

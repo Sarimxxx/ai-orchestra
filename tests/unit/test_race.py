@@ -196,3 +196,26 @@ def test_a_failed_plan_stops_the_race_before_any_racer(tmp_path: Path, repo: Pat
         assert found.status == "failed" and not found.entries
         assert found.notes[0].startswith("no shared plan")
         assert [run.mode for run in store.list_runs()] == ["race:auto"]
+
+
+def test_a_rejected_plan_stops_the_race_before_any_racer(tmp_path: Path, repo: Path) -> None:
+    from orchestra.modes.run import PlanDecision
+
+    providers: dict[str, Provider] = {
+        "codex": make(Codex),
+        "claude-code": make(ClaudeCode),
+        "antigravity": make(Antigravity),
+    }
+    shown: list[str] = []
+
+    def reject(plan: Any) -> PlanDecision:
+        shown.append(plan.summary)
+        return PlanDecision("cancel")
+
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        engine = RunEngine(settings(tmp_path), providers, store, approve_plan=reject)  # type: ignore[arg-type]
+        found = asyncio.run(
+            race.run_race(engine, "auto", "make f return 2", repo, RACERS, shuffle=_InOrder())
+        )
+        assert shown and found.status == "failed" and not found.entries
+        assert found.notes[0] == "no shared plan: plan rejected by the user"

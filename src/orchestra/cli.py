@@ -44,7 +44,7 @@ from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
 from orchestra.modes.pipelines import all_modes, get_mode
 from orchestra.modes.review import ReviewReport, git_diff
-from orchestra.modes.run import RunEngine, RunReport
+from orchestra.modes.run import PlanDecision, RunEngine, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
@@ -52,6 +52,7 @@ from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
+from orchestra.schemas import Plan
 from orchestra.workspace import repo_root
 
 _STATUS_MARK = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
@@ -192,6 +193,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     _add_run_options(run)
     run.add_argument(
         "--confirm", action="store_true", help="ask before every edit and before the commit"
+    )
+    run.add_argument(
+        "--approve-plan",
+        action="store_true",
+        help="show the plan and wait for yes, an edit or cancel before any file is changed; "
+        "before each repair round you may add a note for the worker",
     )
     run.add_argument("--resume", type=int, metavar="RUN_ID", help="continue a stopped run")
     run.add_argument(
@@ -964,6 +971,62 @@ def _ask_yes(question: str) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
+def _render_plan(plan: Plan) -> list[str]:
+    lines = [i18n.t("plan_title", summary=plan.summary)]
+    for number, step in enumerate(plan.steps, 1):
+        lines.append(f"  {number}. {step.title} ({', '.join(step.files) or '—'})")
+        lines += [f"     {line}" for line in step.details.strip().splitlines()]
+    if plan.tests:
+        lines.append(i18n.t("plan_tests", items="; ".join(plan.tests)))
+    if plan.risks:
+        lines.append(i18n.t("plan_risks", items="; ".join(plan.risks)))
+    return lines
+
+
+def _ask_plan(plan: Plan) -> PlanDecision:
+    """The ``--approve-plan`` gate on the terminal; no terminal means no approval."""
+    print("\n" + "\n".join(_render_plan(plan)), file=sys.stderr)
+    if sys.stdin is None or not sys.stdin.isatty():
+        print(i18n.t("plan_no_terminal"), file=sys.stderr)
+        return PlanDecision("cancel")
+    while True:
+        answer = input(i18n.t("plan_ask")).strip().lower()
+        if answer in ("y", "yes", "д", "да"):
+            return PlanDecision("approve")
+        if answer in ("n", "no", "н", "нет", "c", "cancel", "отмена"):
+            return PlanDecision("cancel")
+        note = input(i18n.t("plan_edit")).strip() if answer in ("e", "edit", "п", "правка") else ""
+        if note:
+            return PlanDecision("revise", note)
+
+
+def _ask_repair_note(round_no: int, limit: int) -> str:
+    if sys.stdin is None or not sys.stdin.isatty():
+        return ""
+    return input(i18n.t("repair_note", round=round_no, limit=limit)).strip()
+
+
+def _plan_gate(args: argparse.Namespace, *, notes: bool = True) -> dict[str, Any]:
+    """``RunEngine`` keyword arguments for ``--approve-plan`` (none without it).
+
+    ``notes=False`` for a race: its racers repair at the same time, so one terminal
+    cannot ask each of them for a note."""
+    if not args.approve_plan:
+        return {}
+    gate: dict[str, Any] = {"approve_plan": _ask_plan}
+    if notes:
+        gate["repair_note"] = _ask_repair_note
+    return gate
+
+
+def _check_plan_step(settings: config.Settings, mode_name: str) -> None:
+    if "plan" not in get_mode(settings, mode_name).steps:
+        raise OrchestraError(
+            f"--approve-plan needs a mode with a plan step; mode {mode_name!r} has none "
+            "(try --mode auto or --mode refactor)"
+        )
+
+
 def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
     if args.resume is not None:
         raise OrchestraError("--estimate plans a new run; it cannot be combined with --resume")
@@ -993,6 +1056,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return _run_many(args, settings, _run_tasks(args))
     if args.estimate:
         return _estimate_run(args, settings)
+    if args.approve_plan and args.resume is None:
+        _check_plan_step(settings, args.mode)
     providers = service.build_providers(settings)
     cwd = (args.cwd or Path.cwd()).resolve()
 
@@ -1008,6 +1073,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             emit=emit,
             confirm=_ask_yes if args.confirm else None,
             strategy=args.strategy,
+            **_plan_gate(args),
         )
         if args.resume is not None:
             report = asyncio.run(engine.resume(args.resume))
@@ -1052,6 +1118,7 @@ def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
         ("--resume", args.resume is not None),
         ("--estimate", args.estimate),
         ("--confirm", args.confirm),
+        ("--approve-plan", args.approve_plan),
     ):
         if used:
             raise OrchestraError(f"{flag} works with one task; it cannot be combined with --task")
@@ -1075,6 +1142,8 @@ def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
             raise OrchestraError(f"--race cannot be combined with {flag}")
     racers = roles.parse_roles(args.race)
     race.check_racers(racers)
+    if args.approve_plan:
+        _check_plan_step(settings, args.mode)
     task = _read_prompt(args.task).strip()
     if not task:
         raise OrchestraError("empty task")
@@ -1087,7 +1156,13 @@ def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
 
     with service.open_store(settings) as store, _live_progress(args):
         engine = RunEngine(
-            settings, providers, store, emit=emit, strategy=args.strategy, load=ProviderLoad()
+            settings,
+            providers,
+            store,
+            emit=emit,
+            strategy=args.strategy,
+            load=ProviderLoad(),
+            **_plan_gate(args, notes=False),
         )
 
         found = asyncio.run(
@@ -1109,6 +1184,8 @@ def _run_escalate(args: argparse.Namespace, settings: config.Settings) -> int:
     ):
         if used:
             raise OrchestraError(f"--escalate cannot be combined with {flag}")
+    if args.approve_plan:
+        _check_plan_step(settings, args.mode)
     task = _read_prompt(args.task).strip()
     if not task:
         raise OrchestraError("empty task")
@@ -1120,7 +1197,9 @@ def _run_escalate(args: argparse.Namespace, settings: config.Settings) -> int:
             print(line, file=sys.stderr)
 
     with service.open_store(settings) as store, _live_progress(args):
-        engine = RunEngine(settings, providers, store, emit=emit, strategy=args.strategy)
+        engine = RunEngine(
+            settings, providers, store, emit=emit, strategy=args.strategy, **_plan_gate(args)
+        )
         found = asyncio.run(
             escalate.run_escalation(
                 engine,

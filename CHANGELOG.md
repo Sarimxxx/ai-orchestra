@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added — phase 9b: pinned-worker arms
 - Bench arm `orchestra:<role>` pins the orchestrator's worker (e.g. `orchestra:agy`); the
   paired table compares every orchestrator arm with every solo arm.
@@ -165,5 +167,6 @@ First public release (pre-alpha). Everything below, phases 1–7, ships in it.
   or `state_dir` (only the user config can), so a cloned repository cannot make
   ai-orchestra launch an arbitrary program.
 
-[Unreleased]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Sarimxxx/ai-orchestra/releases/tag/v0.1.0

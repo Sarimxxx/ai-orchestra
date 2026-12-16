@@ -15,7 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from orchestra import __version__, autoroute, hints, history, i18n, roles, service
+from orchestra import __version__, autoroute, hints, history, i18n, roles, rules, service
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -36,6 +36,7 @@ from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.routing.pools import PoolView
 from orchestra.routing.weights import model_weight
+from orchestra.workspace import repo_root
 
 _STATUS_MARK = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}
 
@@ -187,6 +188,19 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     run.add_argument("task", nargs="*", help="what to do; '-' or nothing reads stdin")
 
     commands.add_parser("modes", help="list built-in and custom workflows")
+
+    shared = commands.add_parser("rules", help="one set of project rules for every agent")
+    rule_commands = shared.add_subparsers(dest="rules_command", metavar="<action>", required=True)
+    sync = rule_commands.add_parser(
+        "sync", help="keep AGENTS.md the source and make CLAUDE.md import it"
+    )
+    sync.add_argument("--cwd", type=Path, default=None, help="project (default: its git root)")
+    sync.add_argument(
+        "--check", action="store_true", help="change nothing; exit 1 if a sync is needed"
+    )
+    sync.add_argument(
+        "--adopt", action="store_true", help="no AGENTS.md yet: move CLAUDE.md's text into it"
+    )
 
     past = commands.add_parser("history", help="past runs: status, agents, cost and branches")
     past.add_argument("run_id", nargs="?", type=_positive_int, help="show one run in detail")
@@ -879,6 +893,34 @@ def _print_run(report: RunReport) -> None:
         print(f"Review and merge it yourself:  git diff HEAD...{report.branch}")
 
 
+def _project_root(cwd: Path | None) -> Path:
+    start = (cwd or Path.cwd()).resolve()
+    try:
+        return asyncio.run(repo_root(start)).resolve()
+    except OrchestraError:
+        return start
+
+
+def _cmd_rules(args: argparse.Namespace) -> int:
+    root = _project_root(args.cwd)
+    found = rules.plan(root, adopt=args.adopt)
+    pending = found.pending
+    verb = {"create": "will create", "update": "will update"} if args.check else {}
+    print(f"project {root}")
+    for change in found.changes:
+        mark = {"ok": "OK  ", "skip": "SKIP", "create": "NEW ", "update": "EDIT"}[change.action]
+        action = verb.get(change.action, "")
+        print(f"  [{mark}] {change.name:<10} {action + ': ' if action else ''}{change.detail}")
+    for note in found.notes:
+        print(f"  note: {note}")
+    if args.check:
+        return 1 if pending else 0
+    rules.apply(found)
+    if pending:
+        print(f"\nwrote {', '.join(c.name for c in pending)}; review with: git diff")
+    return 0
+
+
 def _run_json(run: StateRunSummary, cost: history.RunCost) -> dict[str, Any]:
     return {
         "id": run.id,
@@ -1240,6 +1282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "run": lambda: _cmd_run(args),
         "modes": lambda: _cmd_modes(args),
         "history": lambda: _cmd_history(args),
+        "rules": lambda: _cmd_rules(args),
         "bench": lambda: _cmd_bench(args),
     }
     handler = handlers.get(args.command)

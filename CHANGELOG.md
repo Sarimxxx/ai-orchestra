@@ -23,7 +23,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 - `--members codex,manual` (documented for the web-chat relay) no longer fails with
-  "unknown provider in role 'manual'".
+  "unknown provider in role 'manual'". Config still cannot name the relay: `[roles]`
+  rejects `manual` like the routing tiers do, so a project file cannot park a run on it.
 
 ## [0.2.0] - 2026-12-16
 

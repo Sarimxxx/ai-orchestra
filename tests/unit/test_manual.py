@@ -143,7 +143,7 @@ def test_enabled_relay_lives_in_the_state_dir(tmp_path: Path) -> None:
 
 
 def test_relay_is_never_a_routing_candidate() -> None:
-    with pytest.raises(ValueError, match="routing candidate"):
+    with pytest.raises(ValueError, match="manual relay cannot be set in config"):
         Settings.model_validate({"routing": {"tiers": {"quick": ["manual"]}}})
 
 

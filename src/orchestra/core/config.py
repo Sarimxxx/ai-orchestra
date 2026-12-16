@@ -106,10 +106,14 @@ def _check_role_specs(values: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _no_manual(values: tuple[str, ...]) -> tuple[str, ...]:
-    """Tiers feed the automatic router, which must never block on a person."""
+    """Tiers and roles feed the automatic router, which must never block on a person; a
+    project file could otherwise park a run on the relay (ADR 0008)."""
     for value in values:
         if value.strip().partition(":")[0].partition("@")[0] == "manual":
-            raise ValueError("the manual relay cannot be a routing candidate; name it explicitly")
+            raise ValueError(
+                "the manual relay cannot be set in config; name it on the command line "
+                "(e.g. --members codex,manual)"
+            )
     return values
 
 
@@ -150,7 +154,7 @@ class Roles(_Section):
     @field_validator("planner", "worker", "critic", "scout", "synthesizer")
     @classmethod
     def _valid(cls, value: str) -> str:
-        return _check_role_specs((value,))[0]
+        return _no_manual(_check_role_specs((value,)))[0]
 
 
 class RoleTiers(_Section):

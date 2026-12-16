@@ -133,6 +133,15 @@ def test_manual_relay_can_be_named_as_a_council_member() -> None:
     assert parse_role("manual").vendor == "human"
 
 
+@pytest.mark.parametrize("role", ["planner", "worker", "critic", "scout", "synthesizer"])
+def test_config_cannot_pin_a_role_to_the_manual_relay(role: str) -> None:
+    """Only the command line may name the relay; a project file must not park a run on it."""
+    with pytest.raises(ValidationError, match="manual relay cannot be set in config"):
+        Settings.model_validate({"roles": {role: "manual"}})
+    with pytest.raises(ValidationError, match="manual relay cannot be set in config"):
+        Settings.model_validate({"roles": {role: "manual:web-chat"}})
+
+
 def test_provider_names_are_validated_in_records() -> None:
     with pytest.raises(ValidationError):
         QuotaSnapshot(provider="Not Valid", pool="p", windows=(), source="x")

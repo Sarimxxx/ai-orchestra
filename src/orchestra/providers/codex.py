@@ -8,7 +8,9 @@ Verified on codex-cli 0.177.4 (2026-12-13):
   Windows are classified by ``windowDurationMins`` (300 / 10080), never by name — on some
   plans ``primary`` is the weekly window. The server exits on stdin EOF, so it is driven
   through a :class:`~orchestra.core.process.ProcessSession`.
-* ``codex login status`` prints "Logged in using ChatGPT" on stderr.
+* ``codex login status`` prints "Logged in using ChatGPT" on stderr, without the plan;
+  ``account/rateLimits/read`` carries it as ``rateLimits.planType`` (``team`` on
+  Business; re-checked 2026-12-16).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from orchestra import __version__
+from orchestra.core.config import PlanKind
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
 from orchestra.core.process import ProcessResult, ProcessSession, ProcessSpec
 from orchestra.providers.base import (
@@ -28,10 +31,12 @@ from orchestra.providers.base import (
     TaskRequest,
     TaskResult,
     as_dict,
+    as_str,
     clamp_fraction,
     classify_failure,
     epoch_to_datetime,
     iter_json_lines,
+    plan_kind,
 )
 
 POOL = "codex"
@@ -63,11 +68,24 @@ class Codex(Provider):
         text = f"{result.stdout_text}\n{result.stderr_text}".strip()
         signed_in = result.ok and "logged in" in text.lower()
         chatgpt = "chatgpt" in text.lower()
+        name = ""
+        if signed_in and chatgpt:
+            # `login status` names no plan; the zero-cost rate-limit read does.
+            try:
+                limits = as_dict((await self.rpc_rate_limits()).get("rateLimits"))
+                name = as_str(limits.get("planType"))
+            except ProviderError:
+                name = ""
+        plan: PlanKind | None = None
+        if signed_in:
+            plan = plan_kind(name) if chatgpt else "key"
         return AuthStatus(
             signed_in=signed_in,
             subscription=signed_in and chatgpt,
             method="chatgpt" if chatgpt else ("api-key" if signed_in else "none"),
             detail="" if signed_in else text[:200],
+            plan=plan,
+            plan_name=name,
         )
 
     async def catalog(self) -> list[ModelInfo]:

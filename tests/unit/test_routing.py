@@ -224,6 +224,39 @@ def test_claude_carries_the_headless_factor() -> None:
     assert "cost weight 0.03" not in reasons
 
 
+def test_free_first_puts_free_plans_ahead() -> None:
+    plans: dict[Any, Any] = {"antigravity": "free", "codex": "paid"}
+    balanced = Router(Settings(), {}, available=("codex", "antigravity"), plans=plans)
+    first = balanced.decide("worker")
+    assert first.chosen is not None and first.chosen.role.provider == "codex"
+    assert "plan free" in next(r for r in first.ranked if r.role.provider == "antigravity").reasons
+    free = Router(
+        Settings(), {}, available=("codex", "antigravity"), plans=plans, strategy="free-first"
+    ).decide("worker")
+    assert free.chosen is not None and free.chosen.role.provider == "antigravity"
+    assert "free-first: +4" in free.chosen.reasons
+    codex = next(r for r in free.ranked if r.role.provider == "codex")
+    assert not any(reason.startswith("free-first") for reason in codex.reasons)
+
+
+def test_free_first_ranks_local_between_free_and_paid() -> None:
+    plans: dict[Any, Any] = {"codex": "paid", "antigravity": "local", "claude-code": "free"}
+    decision = router(strategy="free-first").decide("worker")  # no plans: tier order
+    assert decision.chosen is not None and decision.chosen.role.provider == "codex"
+    ranked = Router(Settings(), {}, available=tuple(plans), plans=plans, strategy="free-first")
+    order = [r.role.provider for r in ranked.decide("worker").ranked]
+    assert order == ["claude-code", "antigravity", "codex"]
+
+
+def test_free_first_does_not_lift_a_blocked_free_pool() -> None:
+    pools = {("antigravity", "Gemini Models"): view("antigravity", "Gemini Models", "blocked")}
+    plans: dict[Any, Any] = {"antigravity": "free"}
+    decision = Router(
+        Settings(), pools, available=("codex", "antigravity"), plans=plans, strategy="free-first"
+    ).decide("worker")
+    assert [r.role.provider for r in decision.ranked] == ["codex"]
+
+
 def test_pool_of() -> None:
     assert pool_of(RoleSpec("antigravity", "claude-opus-5-5-high")) == "Claude and GPT models"
     assert pool_of(RoleSpec("antigravity", "gemini-4-neon-high")) == "Gemini Models"
@@ -362,6 +395,17 @@ def test_pick_members_distinct_vendors(tmp_path: Path) -> None:
     only = Router(Settings(), {}, available=("codex",))
     with pytest.raises(OrchestraError, match="fewer than two"):
         autoroute.pick_members(only, 2)
+
+
+def test_provider_plans_detect_only_when_asked(tmp_path: Path) -> None:
+    providers = {kind.name: make(kind, "free") for kind in (Codex, Antigravity, ClaudeCode)}
+    configured = asyncio.run(autoroute.provider_plans(providers, detect=False))
+    assert configured == {"codex": None, "antigravity": None, "claude-code": None}
+    detected = asyncio.run(autoroute.provider_plans(providers, detect=True))
+    assert detected == {"codex": "free", "antigravity": None, "claude-code": "free"}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        r = asyncio.run(autoroute.make_router(Settings(), providers, store, "free-first"))
+    assert r.plans == detected
 
 
 # --------------------------------------------------------------------------- CLI

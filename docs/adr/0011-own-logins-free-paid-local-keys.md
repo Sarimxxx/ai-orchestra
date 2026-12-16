@@ -1,0 +1,45 @@
+# ADR 0011 — Own logins: paid, free, local, and keys kept inside the CLI
+
+- Status: accepted (2026-12-16)
+- Amends: [ADR 0001](0001-subscription-only.md), [ADR 0002](0002-no-paid-overflow.md)
+
+## Context
+ADR 0001 allowed exactly one kind of login: a paid consumer subscription. The v1.0 plan
+adds agents that cost nothing: Codex on ChatGPT Free, Antigravity on a free Google
+account, GitHub Copilot CLI, OpenCode with a local Ollama model or a free-tier API key
+(OpenRouter `:free`, Groq, Gemini API free, GitHub Models). A free pool used first spares
+the paid subscriptions, but the router could not tell the pools apart.
+
+What the CLIs report (checked live on 2026-12-16):
+
+| CLI | Plan source | Example |
+|---|---|---|
+| `claude auth status` | `subscriptionType` | `pro` |
+| `codex` app-server `account/rateLimits/read` | `rateLimits.planType` | `team` (Business) |
+| `agy login --status`, `agy usage --json` | none | — |
+
+## Decision
+- **Four plan kinds** (`PlanKind`): `free`, `paid`, `local`, `key`. `AuthStatus` carries
+  `plan` (or `None` when unknown) and the vendor's `plan_name`. Only the name `free`
+  maps to `free`; every other reported name is `paid`, because a wrong "paid" only
+  loses a bonus while a wrong "free" would spend a subscription first.
+- **Configured plan wins.** `[providers.<name>] plan = "…"` in the *user* file overrides
+  detection (Antigravity reports nothing). A project file may not set it: a cloned
+  repository must not describe the user's account.
+- **`free-first` strategy.** Free pools +4, local +2 (above the whole preference spread
+  of a tier and the burn bonus), then scored as `balanced`. Blocked pools stay excluded:
+  an exhausted free pool parks or fails over, it is never topped up with paid usage.
+  Plans are detected (zero-cost status calls) only when this strategy is active.
+- **Keys stay inside the CLI.** A `key` login is allowed only for providers built for it
+  (OpenCode, phase B), and only when the key lives in that CLI's own store. ai-orchestra
+  never reads, stores or passes a key: `core/env.py` still strips `*_API_KEY` and every
+  other credential variable. `claude --bare`, `codex --oss` and API-key logins of the
+  three subscription CLIs remain forbidden; `doctor` still fails them.
+- **No paid overflow still holds.** A free-tier key must have billing disabled; models
+  outside the free tier are blocked by `blocked_models` and an allowlist (phase B).
+
+## Consequences
+- `orchestra doctor` shows each plan (`plan pro → paid`, `plan unknown`, `plan free (from
+  config)`); `orchestra route --strategy free-first` shows `plan …` and the bonus.
+- Plan names are vendor strings that may change; an unknown one degrades to `paid`.
+- Codex `auth_status` now also starts the app-server once (about a second).

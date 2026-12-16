@@ -7,6 +7,8 @@ why a candidate won or was excluded. Scoring (higher wins):
 * pool state: burn +3, normal 0, unknown -0.5, save -2 (blocked is excluded)
 * strategy: economy/speed prefer cheap models, quality prefers strong ones,
   burn doubles the burn bonus, balanced lightly prefers cheap
+* free-first (ADR 0011): free plan +4, local model +2, then as balanced; a pool with an
+  unknown plan gets no bonus
 * measured cost (when ≥ 3 samples): minus 20 x the share of a 5-hour window per task
 """
 
@@ -15,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 
-from orchestra.core.config import Settings, Strategy, Tier
+from orchestra.core.config import PlanKind, Settings, Strategy, Tier
 from orchestra.core.models import ProviderName
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.roles import RoleSpec, parse_role
@@ -31,6 +33,8 @@ _STATE_BONUS: Mapping[PoolState, float] = {
     "blocked": 0.0,
 }
 _LEARNED_SCALE = 20.0
+#: Above the whole preference spread of a tier (3) and the burn bonus: free goes first.
+_FREE_FIRST_BONUS: Mapping[PlanKind, float] = {"free": 4.0, "local": 2.0, "paid": 0.0, "key": 0.0}
 
 CostLookup = Callable[[ProviderName, str | None, str | None], CostEstimate | None]
 
@@ -72,12 +76,15 @@ class Router:
         available: Collection[ProviderName],
         cost: CostLookup | None = None,
         strategy: Strategy | None = None,
+        plans: Mapping[ProviderName, PlanKind | None] | None = None,
     ) -> None:
         self.settings = settings
         self.pools = pools
         self.available = set(available)
         self.cost = cost
         self.strategy: Strategy = strategy or settings.routing.strategy
+        #: Which plan each provider's quota comes from; missing = unknown.
+        self.plans: Mapping[ProviderName, PlanKind | None] = plans or {}
 
     def tier_for(self, role_name: str) -> Tier:
         tier: Tier = getattr(self.settings.routing.role_tiers, role_name, "standard")
@@ -139,6 +146,12 @@ class Router:
         bonus = _STATE_BONUS[state] * (2.0 if self.strategy == "burn" and state == "burn" else 1.0)
         score += bonus
         reasons.append(f"pool {state}" + (f" ({view.reason})" if view else ""))
+        plan = self.plans.get(role.provider)
+        if plan is not None:
+            reasons.append(f"plan {plan}")
+            if self.strategy == "free-first" and _FREE_FIRST_BONUS[plan]:
+                score += _FREE_FIRST_BONUS[plan]
+                reasons.append(f"free-first: +{_FREE_FIRST_BONUS[plan]:g}")
         weight = model_weight(role.model, role.effort, self.settings.routing.weights)
         if role.provider == "claude-code":
             weight *= CLAUDE_HEADLESS_FACTOR
@@ -154,6 +167,6 @@ class Router:
         elif self.strategy == "quality":
             score += min(weight, 4.0)
             reasons.append(f"quality: strength proxy {weight:.2f}")
-        elif self.strategy == "balanced":
+        elif self.strategy in ("balanced", "free-first"):
             score -= 0.5 * weight
         return round(score, 3), reasons

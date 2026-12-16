@@ -183,7 +183,12 @@ async def _provider_checks(provider: Provider) -> list[Check]:
                 Check(name, "login", "fail", f"signed in with {auth.method}, not a subscription")
             )
         else:
-            checks.append(Check(name, "login", "ok", f"subscription ({auth.method})"))
+            plan = provider.settings.plan or auth.plan
+            shown = f"{auth.plan_name} → {plan}" if auth.plan_name else (plan or "unknown")
+            source = " (from config)" if provider.settings.plan else ""
+            checks.append(
+                Check(name, "login", "ok", f"subscription ({auth.method}), plan {shown}{source}")
+            )
         if provider.direct_quota:
             snapshots, warnings = await provider.quota_report()
             checks.append(Check(name, "quota", "ok", "; ".join(map(describe, snapshots))))

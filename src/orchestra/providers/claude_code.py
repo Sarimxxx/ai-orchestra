@@ -8,7 +8,8 @@ Verified on claude 2.1.346 (2026-12-13):
 * ``--permission-mode plan`` silently swaps the requested model; read-only is enforced
   with ``--tools Read,Grep,Glob`` + ``--permission-mode dontAsk`` instead.
 * ``init.apiKeySource == "none"`` and ``auth status → authMethod == "claude.ai"`` prove
-  the subscription is used.
+  the subscription is used. ``auth status`` also reports ``subscriptionType`` (``pro``,
+  ``max``, …; re-checked 2026-12-16), which gives :attr:`AuthStatus.plan`.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from orchestra.providers.base import (
     classify_failure,
     epoch_to_datetime,
     iter_json_lines,
+    plan_kind,
 )
 
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -70,12 +72,17 @@ class ClaudeCode(Provider):
                 method="unknown",
                 detail=result.stderr_text.strip()[:200],
             )
+        data = as_dict(data)
         method = str(data.get("authMethod", "unknown"))
         first_party = data.get("apiProvider", "firstParty") == "firstParty"
+        subscription = method == "claude.ai" and first_party
+        name = as_str(data.get("subscriptionType")) if subscription else ""
         return AuthStatus(
             signed_in=bool(data.get("loggedIn")),
-            subscription=method == "claude.ai" and first_party,
+            subscription=subscription,
             method=method,
+            plan=plan_kind(name) if subscription else ("key" if "key" in method.lower() else None),
+            plan_name=name,
         )
 
     async def catalog(self) -> list[ModelInfo]:

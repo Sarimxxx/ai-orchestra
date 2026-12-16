@@ -2,7 +2,8 @@
 
 Usage (as an executable override): ``python fake_cli.py <provider> <scenario> <real args...>``
 
-Scenarios: ``ok`` (normal), ``quota`` (limit reached), ``auth`` (signed out / API key),
+Scenarios: ``ok`` (normal, paid plan), ``free`` (as ``ok`` on a free plan), ``quota``
+(limit reached), ``auth`` (signed out / API key),
 ``leaky`` (ignores read-only and writes the canary file), ``garbage`` (unparseable output),
 ``hang`` (never answers). Successful runs answer with a JSON object holding the argv and
 the prompt so tests can assert exactly what the provider sent.
@@ -123,7 +124,10 @@ def claude(scenario: str, args: list[str]) -> int:
         return 0
     if args[:2] == ["auth", "status"]:
         method = "api_key" if scenario == "auth" else "claude.ai"
-        print(json.dumps({"loggedIn": True, "authMethod": method, "apiProvider": "firstParty"}))
+        status = {"loggedIn": True, "authMethod": method, "apiProvider": "firstParty"}
+        if method == "claude.ai":
+            status["subscriptionType"] = "free" if scenario == "free" else "pro"
+        print(json.dumps(status))
         return 0
     prompt = sys.stdin.read()
     if writes(args) and scenario not in ("quota", "hang", "garbage"):
@@ -200,6 +204,8 @@ def codex(scenario: str, args: list[str]) -> int:
         return 0
     if args[:1] == ["app-server"]:
         rate = json.loads((FIXTURES / "codex_rate_limits.json").read_text(encoding="utf-8"))
+        if scenario == "free":
+            rate["rateLimits"]["planType"] = "free"
         for line in sys.stdin:
             message = json.loads(line)
             if scenario == "hang":

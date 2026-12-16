@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from orchestra import service
-from orchestra.core.config import Settings, Strategy, Tier
+from orchestra.core.config import PlanKind, Settings, Strategy, Tier
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName, QuotaSnapshot
 from orchestra.core.state import StateStore
@@ -37,6 +38,17 @@ async def pool_views(
     return views
 
 
+async def provider_plans(
+    providers: Mapping[ProviderName, Provider], *, detect: bool
+) -> dict[ProviderName, PlanKind | None]:
+    """Configured plans; with ``detect``, also ask each CLI (a zero-cost status call)."""
+    machines = {name: p for name, p in providers.items() if not p.human}
+    if not detect:
+        return {name: p.settings.plan for name, p in machines.items()}
+    found = await asyncio.gather(*(p.plan() for p in machines.values()))
+    return dict(zip(machines, found, strict=True))
+
+
 async def make_router(
     settings: Settings,
     providers: Mapping[ProviderName, Provider],
@@ -44,8 +56,17 @@ async def make_router(
     strategy: Strategy | None = None,
 ) -> Router:
     pools = await pool_views(settings, providers, store)
+    # Detection costs a few CLI start-ups, so only the strategy that needs it pays for it.
+    plans = await provider_plans(
+        providers, detect=(strategy or settings.routing.strategy) == "free-first"
+    )
     return Router(
-        settings, pools, available=providers, cost=CostModel(store).estimate, strategy=strategy
+        settings,
+        pools,
+        available=providers,
+        cost=CostModel(store).estimate,
+        strategy=strategy,
+        plans=plans,
     )
 
 

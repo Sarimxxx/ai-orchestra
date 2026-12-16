@@ -32,10 +32,13 @@ from orchestra.core.errors import ConfigError
 USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
 #: Keys a repository must not control: which programs run and which paid models unlock.
-_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models")
+_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models", "plan")
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:-]*)?(@[A-Za-z0-9._-]+)?)$")
 
-Strategy = Literal["balanced", "quality", "economy", "speed", "burn"]
+Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
+#: Where a login's quota comes from (ADR 0011): a free plan, a paid subscription, a model
+#: on this machine, or an API key kept inside the CLI's own store.
+PlanKind = Literal["free", "paid", "local", "key"]
 Tier = Literal["quick", "standard", "deep"]
 ROLE_NAMES = ("planner", "worker", "critic", "scout", "synthesizer")
 
@@ -53,6 +56,8 @@ class ProviderSettings(_Section):
     #: Model ids (case-insensitive substrings) that are never run — e.g. models billed
     #: outside the subscription (ADR 0002).
     blocked_models: tuple[str, ...] = ()
+    #: The account's plan when the CLI cannot report it (Antigravity); wins over detection.
+    plan: PlanKind | None = None
 
 
 class ClaudeCodeSettings(ProviderSettings):

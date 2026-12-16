@@ -14,7 +14,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from orchestra.core.config import ProviderSettings
+from orchestra.core.config import PlanKind, ProviderSettings
 from orchestra.core.env import build_child_env
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName, QuotaSnapshot
@@ -64,6 +64,22 @@ class AuthStatus(_Record):
     subscription: bool
     method: str
     detail: str = ""
+    #: ``None`` when the CLI does not say (see :func:`plan_kind`, ADR 0011).
+    plan: PlanKind | None = None
+    #: The vendor's own plan name (``pro``, ``team``, ``free``…), for display only.
+    plan_name: str = ""
+
+
+#: Plan names that cost nothing. Any other reported name counts as paid: a wrong "paid"
+#: only loses the free-first bonus, a wrong "free" would spend a subscription first.
+_FREE_PLANS = frozenset({"free"})
+
+
+def plan_kind(name: object) -> PlanKind | None:
+    """Map a vendor plan name (Claude ``subscriptionType``, Codex ``planType``) to a kind."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return "free" if name.strip().lower() in _FREE_PLANS else "paid"
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +299,15 @@ class Provider(ABC):
 
     @abstractmethod
     async def auth_status(self) -> AuthStatus: ...
+
+    async def plan(self) -> PlanKind | None:
+        """The configured plan, else the detected one; ``None`` when unknown."""
+        if self.settings.plan is not None:
+            return self.settings.plan
+        try:
+            return (await self.auth_status()).plan
+        except OrchestraError:
+            return None
 
     @abstractmethod
     async def catalog(self) -> list[ModelInfo]: ...

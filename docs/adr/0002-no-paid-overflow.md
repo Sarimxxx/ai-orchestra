@@ -1,6 +1,6 @@
 # ADR 0002 — No paid overflow
 
-- Status: accepted (2026-12-13)
+- Status: accepted (2026-12-13); amended by [ADR 0011](0011-own-logins-free-paid-local-keys.md)
 
 ## Context
 Every vendor offers a way to keep working after the included allowance runs out, and

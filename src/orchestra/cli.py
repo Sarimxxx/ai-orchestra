@@ -67,7 +67,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     )
     parser.add_argument(
         "--strategy",
-        choices=["balanced", "quality", "economy", "speed", "burn"],
+        choices=["balanced", "quality", "economy", "speed", "burn", "free-first"],
         help="routing strategy for this command",
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>")
@@ -664,7 +664,7 @@ INIT_TEMPLATE = """\
 # profile = "cheap"            # default profile: cheap | fast | max-quality | night-burn | yours
 
 [routing]
-strategy = "balanced"          # balanced | quality | economy | speed | burn
+strategy = "balanced"          # balanced | quality | economy | speed | burn | free-first
 claude_reserve = 0.40          # share of Claude's 5-hour window kept for you
 # block_at = 0.95              # pool counts as exhausted at this used fraction
 # save_at = 0.75               # ... and is spared from this fraction on
@@ -695,6 +695,9 @@ synthesizer = "auto"
 
 # [providers.claude_code]
 # blocked_models = ["fable"]   # models billed outside your plan (user file only)
+
+# [providers.antigravity]
+# plan = "free"                # free | paid | local | key — agy cannot report it (user file only)
 """
 
 

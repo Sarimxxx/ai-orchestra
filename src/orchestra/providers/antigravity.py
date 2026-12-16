@@ -9,7 +9,8 @@ Verified on agy 1.5.30 (2026-12-13):
   ``window`` (``5h``/``weekly``), ``remaining_fraction`` and ``reset_time``.
 * ``agy models`` prints ``slug<TAB>label``; the effort is part of the slug.
 * ``agy login --status`` prints ``Signed in as <account> (Google OAuth).``; the account
-  is never stored.
+  is never stored. Neither it nor ``agy usage`` names the plan (2026-12-16), so the plan
+  comes from ``[providers.antigravity] plan`` or stays unknown.
 * Read-only needs explicit ``permissions.deny`` rules (see ``READ_ONLY_SETTINGS``).
 """
 

@@ -138,6 +138,33 @@ def test_auth_status(tmp_path: Path) -> None:
     assert asyncio.run(make(ClaudeCode, "auth").auth_status()).method == "api_key"
 
 
+def test_auth_status_reports_the_plan() -> None:
+    def status(kind: type[Provider], scenario: str = "ok") -> tuple[Any, str]:
+        auth = asyncio.run(make(kind, scenario).auth_status())
+        return auth.plan, auth.plan_name
+
+    assert status(ClaudeCode) == ("paid", "pro")
+    assert status(ClaudeCode, "free") == ("free", "free")
+    assert status(ClaudeCode, "auth") == ("key", "")
+    assert status(Codex) == ("paid", "team")
+    assert status(Codex, "free") == ("free", "free")
+    assert status(Codex, "auth") == (None, "")  # signed out: no plan at all
+    assert status(Antigravity) == (None, "")  # agy never names its plan
+
+
+def test_codex_plan_survives_a_failing_rate_limit_read() -> None:
+    auth = asyncio.run(make(Codex, "quota").auth_status())
+    assert auth.signed_in and auth.subscription
+    assert auth.plan is None
+
+
+def test_configured_plan_wins_over_detection() -> None:
+    assert asyncio.run(make(Antigravity, plan="free").plan()) == "free"
+    assert asyncio.run(make(ClaudeCode, "free", plan="paid").plan()) == "paid"
+    assert asyncio.run(make(Codex, "free").plan()) == "free"
+    assert asyncio.run(make(Antigravity, "auth").plan()) is None
+
+
 def test_direct_quota_and_catalogs() -> None:
     codex = make(Codex)
     snapshots, warnings = asyncio.run(codex.quota_report())
@@ -182,6 +209,17 @@ def test_doctor_all_green_with_canary() -> None:
         "claude-code", "codex", "antigravity"
     }  # fmt: skip
     assert any(c.name == "overage" for c in checks)
+    logins = {c.provider: c.detail for c in checks if c.name == "login"}
+    assert logins["claude-code"].endswith("plan pro → paid")
+    assert logins["codex"].endswith("plan team → paid")
+    assert logins["antigravity"].endswith("plan unknown")
+
+
+def test_doctor_shows_a_configured_plan() -> None:
+    checks = asyncio.run(service.doctor({"antigravity": make(Antigravity, plan="free")}))
+    [login] = [c for c in checks if c.name == "login"]
+    assert login.status == "ok"
+    assert login.detail.endswith("plan free (from config)")
 
 
 def test_doctor_catches_a_leaky_read_only_mode() -> None:
@@ -219,6 +257,7 @@ def test_doctor_reports_missing_binary(tmp_path: Path) -> None:
     provider = Codex(ProviderSettings(executable=(str(tmp_path / "missing.exe"),)))
     checks = asyncio.run(service.doctor({"codex": provider}))
     assert [c.status for c in checks if c.name == "binary"] == ["fail"]
+    assert asyncio.run(provider.plan()) is None  # unknown, not an error
 
 
 def test_ask_records_attempt_and_quota(tmp_path: Path) -> None:

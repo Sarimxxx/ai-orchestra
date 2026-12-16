@@ -250,6 +250,12 @@ def _cmd_paths(args: argparse.Namespace) -> int:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     providers = service.build_providers(_loaded(args).settings, only=args.provider)
+    if not args.json:
+        # The checks print only at the end; --deep runs a small task on every CLI and can
+        # take minutes, so say that something is happening (stderr keeps stdout clean).
+        names = ", ".join(providers) or "no providers"
+        extra = " and a short read-only task on each (1-3 minutes)" if args.deep else ""
+        print(f"checking {names}: binaries, versions, logins{extra}...", file=sys.stderr)
     checks = asyncio.run(service.doctor(providers, deep=args.deep))
     if args.json:
         _print_json([asdict(check) for check in checks])

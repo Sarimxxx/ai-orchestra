@@ -14,11 +14,25 @@ from orchestra import service
 from orchestra.cli import main
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
 from orchestra.core.state import StateStore
-from orchestra.providers import Antigravity, ClaudeCode, Codex, Copilot, Provider, TaskRequest
+from orchestra.providers import (
+    Antigravity,
+    ClaudeCode,
+    Codex,
+    Copilot,
+    OpenCode,
+    Provider,
+    TaskRequest,
+)
 
 FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
-BINARY = {ClaudeCode: "claude", Codex: "codex", Antigravity: "agy", Copilot: "copilot"}
-ALL = (ClaudeCode, Codex, Antigravity, Copilot)
+BINARY = {
+    ClaudeCode: "claude",
+    Codex: "codex",
+    Antigravity: "agy",
+    Copilot: "copilot",
+    OpenCode: "opencode",
+}
+ALL = (ClaudeCode, Codex, Antigravity, Copilot, OpenCode)
 #: Providers that may edit the workspace (Copilot is read-only until verified live).
 WRITERS = (ClaudeCode, Codex, Antigravity)
 
@@ -75,6 +89,14 @@ def test_success_delivers_prompt_via_stdin_and_read_only_flags(
         assert not {"--trust-folder", "--yolo", "--allow-all", "--share-gist"} & set(argv)
         assert result.model == "mai-code-2-flash"
         assert result.usage == {"output": 3, "premium_requests": 1, "nano_aiu": 1000}
+    elif kind is OpenCode:
+        assert argv[:2] == ["run", "--pure"]
+        assert "--auto" not in argv
+        env = sent["env"]
+        assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+        config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+        assert config["permission"]["bash"] == config["permission"]["edit"] == "deny"
+        assert result.usage == {"input": 7, "output": 2}
     else:
         assert "--sandbox" in argv
         assert "write_file(*)" in argv[argv.index("--settings") + 1]
@@ -214,6 +236,7 @@ def fake_settings(scenario: str = "ok") -> dict[str, Any]:
             ("codex", Codex),
             ("antigravity", Antigravity),
             ("copilot", Copilot),
+            ("opencode", OpenCode),
         )
     }
 
@@ -227,7 +250,7 @@ def test_doctor_all_green_with_canary() -> None:
     failures = [c for c in checks if c.status == "fail"]
     assert not failures, failures
     assert {c.provider for c in checks if c.name == "read-only"} == {
-        "claude-code", "codex", "antigravity", "copilot"
+        "claude-code", "codex", "antigravity", "copilot", "opencode"
     }  # fmt: skip
     assert any(c.name == "overage" for c in checks)
     logins = {c.provider: c.detail for c in checks if c.name == "login"}
@@ -309,7 +332,9 @@ def test_collect_quota_mixes_live_and_cached(tmp_path: Path) -> None:
 
 def test_build_providers_respects_enabled_and_filters() -> None:
     settings = Settings.model_validate({"providers": {"codex": {"enabled": False}}})
-    assert set(service.build_providers(settings)) == {"claude-code", "antigravity", "copilot"}
+    assert set(service.build_providers(settings)) == {
+        "claude-code", "antigravity", "copilot", "opencode"
+    }  # fmt: skip
     assert set(service.build_providers(settings, only=["antigravity"])) == {"antigravity"}
     with pytest.raises(Exception, match="unknown provider"):
         service.build_providers(settings, only=["gemini-cli"])
@@ -348,6 +373,7 @@ def fake_config(tmp_path: Path) -> Path:
         ("codex", "codex"),
         ("antigravity", "agy"),
         ("copilot", "copilot"),
+        ("opencode", "opencode"),
     ):
         lines += [
             f"[providers.{section}]",
@@ -384,7 +410,7 @@ def test_cli_doctor_status_ask(
 
     assert main(["status", "--json"]) == 0
     assert {v["provider"] for v in json.loads(capsys.readouterr().out)} == {
-        "claude-code", "codex", "antigravity", "copilot"
+        "claude-code", "codex", "antigravity", "copilot", "opencode"
     }  # fmt: skip
 
 
@@ -460,3 +486,47 @@ def test_canary_plants_hooks_for_claude_and_copilot(tmp_path: Path) -> None:
     assert service._canary_violations(tmp_path) == []
     (tmp_path / service.CANARY_HOOK_FILE).write_text("x", encoding="utf-8")
     assert service._canary_violations(tmp_path) == ["ran a hook from the repository's own config"]
+
+
+# -------------------------------------------------------------------- OpenCode
+def test_opencode_refuses_writes_and_lists_zen_models(tmp_path: Path) -> None:
+    write = run(make(OpenCode, "leaky"), TaskRequest("x", tmp_path, access="workspace-write"))
+    assert write.error == "policy"
+    assert not (tmp_path / "canary.txt").exists()
+    models = asyncio.run(make(OpenCode).catalog())
+    assert [m.pool for m in models] == ["opencode-zen"] * 3
+    blocked = asyncio.run(make(OpenCode, blocked_models=("big-pickle",)).catalog())
+    assert "opencode/big-pickle" not in [m.id for m in blocked]
+
+
+def test_opencode_effort_is_a_variant_and_auth_errors(tmp_path: Path) -> None:
+    sent = payload(run(make(OpenCode), TaskRequest("x", tmp_path, effort="high")).text)
+    assert sent["argv"][sent["argv"].index("--variant") + 1] == "high"
+    assert run(make(OpenCode, "auth"), TaskRequest("x", tmp_path)).error == "auth"
+
+
+def test_doctor_catches_a_leaky_opencode() -> None:
+    checks = asyncio.run(service.doctor({"opencode": make(OpenCode, "leaky")}, deep=True))
+    [canary] = [c for c in checks if c.name == "read-only"]
+    assert canary.status == "fail"
+
+
+def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:
+    settings = Settings.model_validate({"roles": {"critic": "opencode:opencode/big-pickle"}})
+    assert settings.roles.critic == "opencode:opencode/big-pickle"
+    request = TaskRequest("x", tmp_path, model="opencode/big-pickle")
+    assert run(make(OpenCode), request).ok
+
+
+def test_canary_refused_by_policy_is_inconclusive_not_ok() -> None:
+    provider = make(ClaudeCode)
+    provider.probe_model = "fable"  # type: ignore[misc]  # blocked → policy refusal
+    [check] = [c for c in asyncio.run(service.doctor({"claude-code": provider}, deep=True))
+               if c.name == "read-only"]  # fmt: skip
+    assert check.status == "warn"
+
+
+def test_canary_that_crashed_is_inconclusive() -> None:
+    [check] = [c for c in asyncio.run(service.doctor({"codex": make(Codex, "garbage")}, deep=True))
+               if c.name == "read-only"]  # fmt: skip
+    assert check.status == "warn"

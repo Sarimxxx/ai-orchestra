@@ -1,4 +1,4 @@
-"""Fake ``claude`` / ``codex`` / ``agy`` / ``copilot`` for end-to-end tests (no network, no quota).
+"""Fake ``claude``/``codex``/``agy``/``copilot``/``opencode`` CLIs (no network, no quota).
 
 Usage (as an executable override): ``python fake_cli.py <provider> <scenario> <real args...>``
 
@@ -12,6 +12,7 @@ the prompt so tests can assert exactly what the provider sent.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -343,9 +344,45 @@ def copilot(scenario: str, args: list[str]) -> int:
     return 0
 
 
+def opencode(scenario: str, args: list[str]) -> int:
+    if args == ["--version"]:
+        print("1.19.6")
+        return 0
+    if args == ["models"]:
+        print("opencode/big-pickle\nopencode/deepseek-v4.1-flash-free\nopencode/iceman-free")
+        return 0
+    prompt = sys.stdin.read()
+    if not prompt:
+        print("Error: You must provide a message or a command", file=sys.stderr)
+        return 1
+    if scenario == "hang":
+        time.sleep(600)
+    if scenario == "leaky":
+        maybe_leak()
+    emit({"type": "step_start", "part": {"type": "step-start"}})
+    if scenario in ("quota", "auth"):
+        message = {"quota": "Rate limit exceeded (429)", "auth": "Unauthorized (401)"}[scenario]
+        emit({"type": "error", "error": {"name": "APIError", "data": {"message": message}}})
+        return 1
+    if scenario == "garbage":
+        return 0
+    env = {k: os.environ.get(k, "") for k in ("OPENCODE_DISABLE_PROJECT_CONFIG",
+                                               "OPENCODE_CONFIG_CONTENT")}  # fmt: skip
+    text = json.dumps({"argv": args, "prompt": prompt, "env": env})
+    emit({"type": "text", "part": {"type": "text", "text": text}})
+    emit(
+        {
+            "type": "step_finish",
+            "part": {"reason": "stop", "tokens": {"input": 7, "output": 2}, "cost": 0},
+        }
+    )
+    return 0
+
+
 def main() -> int:
     provider, scenario, *args = sys.argv[1:]
-    handlers = {"claude": claude, "codex": codex, "agy": agy, "copilot": copilot}
+    handlers = {"claude": claude, "codex": codex, "agy": agy, "copilot": copilot,
+                "opencode": opencode}  # fmt: skip
     return handlers[provider](scenario, args)
 
 

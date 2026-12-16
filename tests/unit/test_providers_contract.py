@@ -15,6 +15,7 @@ from orchestra.providers import (
     ClaudeCode,
     Codex,
     Copilot,
+    OpenCode,
     ProviderError,
     TaskRequest,
 )
@@ -28,6 +29,7 @@ from orchestra.providers.base import classify_failure, iter_json_lines, plan_kin
 from orchestra.providers.claude_code import quota_from_rate_info
 from orchestra.providers.codex import overage_warnings, parse_catalog, quota_from_rate_limits
 from orchestra.providers.copilot import classify as copilot_classify
+from orchestra.providers.opencode import parse_models as opencode_models
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "cli"
 REQUEST = TaskRequest(prompt="Reply OK", cwd=Path())
@@ -166,12 +168,14 @@ def test_iter_json_lines_skips_noise() -> None:
     assert list(iter_json_lines(text)) == [{"a": 1}, {"b": 2}]
 
 
-@pytest.mark.parametrize("value", ["gpt-6.2-sol", "gemini-4-neon-high", "opus", "claude:v1"])
+@pytest.mark.parametrize(
+    "value", ["gpt-6.2-sol", "gemini-4-neon-high", "opus", "claude:v1", "opencode/big-pickle"]
+)
 def test_safe_tokens(value: str) -> None:
     assert safe_token(value, "model") == value
 
 
-@pytest.mark.parametrize("value", ['x" --oss', "a b", "", "-flag", "x;y", "ü"])
+@pytest.mark.parametrize("value", ['x" --oss', "a b", "", "-flag", "x;y", "ü", "/etc/x"])
 def test_unsafe_tokens(value: str) -> None:
     with pytest.raises(ProviderError) as info:
         safe_token(value, "model")
@@ -357,3 +361,43 @@ def test_copilot_plan_gate_is_an_auth_error() -> None:
 )
 def test_copilot_error_messages(message: str, kind: str) -> None:
     assert copilot_classify(message) == kind
+
+
+# -------------------------------------------------------------------- OpenCode
+def test_opencode_run_success() -> None:
+    request = TaskRequest(prompt="x", cwd=Path(), model="opencode/deepseek-v4.1-flash-free")
+    result = OpenCode(ProviderSettings()).parse_run(captured("opencode_run_ok.jsonl"), request)
+    assert result.ok, result.error_message
+    assert result.text == "PONG"
+    assert result.usage == {"input": 12558, "output": 4}
+
+
+def test_opencode_read_only_answer_is_the_final_step() -> None:
+    result = OpenCode(ProviderSettings()).parse_run(captured("opencode_readonly.jsonl"), REQUEST)
+    assert result.ok
+    assert result.text.startswith("All three failed")
+    assert result.usage["input"] > 0
+
+
+def test_opencode_error_event() -> None:
+    result = OpenCode(ProviderSettings()).parse_run(
+        captured("opencode_error.jsonl", returncode=1), REQUEST
+    )
+    assert not result.ok
+    assert result.error == "failed"
+    assert "Unexpected server error" in (result.error_message or "")
+
+
+def test_opencode_without_a_final_step_is_invalid() -> None:
+    result = OpenCode(ProviderSettings()).parse_run(
+        ProcessResult(("x.exe",), 0, b'{"type":"step_start","part":{}}\n', b"", 1.0), REQUEST
+    )
+    assert result.error == "invalid-output"
+
+
+def test_opencode_models_parser() -> None:
+    models = opencode_models("opencode/big-pickle\nbanner text\nollama/study\n")
+    assert [(m.id, m.pool) for m in models] == [
+        ("opencode/big-pickle", "opencode-zen"),
+        ("ollama/study", "opencode-ollama"),
+    ]

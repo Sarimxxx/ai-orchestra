@@ -283,6 +283,7 @@ def test_cli_run(tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str])
         ("codex", "codex"),
         ("antigravity", "agy"),
         ("copilot", "copilot"),
+        ("opencode", "opencode"),
     ):
         lines += [
             f"[providers.{section}]",

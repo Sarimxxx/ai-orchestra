@@ -471,6 +471,7 @@ def fake_config(tmp_path: Path) -> Path:
         ("codex", "codex"),
         ("antigravity", "agy"),
         ("copilot", "copilot"),
+        ("opencode", "opencode"),
     ):
         lines += [
             f"[providers.{section}]",
@@ -492,7 +493,9 @@ def test_cli_route_models_config_profiles(
     assert "strategy economy" in capsys.readouterr().out
     assert main(["models", "--json"]) == 0
     models = json.loads(capsys.readouterr().out)
-    assert {m["provider"] for m in models} == {"claude-code", "codex", "antigravity", "copilot"}
+    assert {m["provider"] for m in models} == {
+        "claude-code", "codex", "antigravity", "copilot", "opencode"
+    }  # fmt: skip
     assert main(["--profile", "cheap", "config", "--sources"]) == 0
     out = capsys.readouterr().out
     assert 'routing.strategy = "economy"   [profile:cheap]' in out

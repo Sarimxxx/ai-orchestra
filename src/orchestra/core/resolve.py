@@ -68,6 +68,19 @@ NPM_LAYOUTS: Mapping[str, NpmLayout] = {
             ("..", "copilot-win32-arm64", "copilot.exe"),
         ),
     ),
+    # opencode 1.19.6: the platform package, never opencode-ai/bin (a stub if npm skipped
+    # the postinstall script).
+    "opencode": NpmLayout(
+        package=("opencode-ai",),
+        binaries=(
+            ("node_modules", "opencode-windows-x64", "bin", "opencode.exe"),
+            ("node_modules", "opencode-windows-x64-baseline", "bin", "opencode.exe"),
+            ("node_modules", "opencode-windows-arm64", "bin", "opencode.exe"),
+            ("..", "opencode-windows-x64", "bin", "opencode.exe"),
+            ("..", "opencode-windows-x64-baseline", "bin", "opencode.exe"),
+            ("..", "opencode-windows-arm64", "bin", "opencode.exe"),
+        ),
+    ),
 }  # fmt: skip
 
 

@@ -33,7 +33,7 @@ USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
 #: Keys a repository must not control: which programs run and which paid models unlock.
 _USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models", "plan", "budget")
-_ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:-]*)?(@[A-Za-z0-9._-]+)?)$")
+_ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
 #: Where a login's quota comes from (ADR 0011): a free plan, a paid subscription, a model

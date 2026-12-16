@@ -16,6 +16,7 @@ from orchestra.providers.claude_code import ClaudeCode
 from orchestra.providers.codex import Codex
 from orchestra.providers.copilot import Copilot
 from orchestra.providers.manual import ManualRelay
+from orchestra.providers.opencode import OpenCode
 
 #: Provider names double as config section names (``-`` becomes ``_``) and argv tokens.
 NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -67,6 +68,13 @@ def section_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-_BUILTIN: tuple[type[Provider], ...] = (ClaudeCode, Codex, Antigravity, Copilot, ManualRelay)
+_BUILTIN: tuple[type[Provider], ...] = (
+    ClaudeCode,
+    Codex,
+    Antigravity,
+    Copilot,
+    OpenCode,
+    ManualRelay,
+)
 for _type in _BUILTIN:
     register_provider(_type)

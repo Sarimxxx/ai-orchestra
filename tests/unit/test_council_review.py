@@ -372,6 +372,7 @@ def fake_config(tmp_path: Path) -> None:
         ("codex", "codex"),
         ("antigravity", "agy"),
         ("copilot", "copilot"),
+        ("opencode", "opencode"),
     ):
         scenario = "findings" if binary == "codex" else "ok"
         lines += [

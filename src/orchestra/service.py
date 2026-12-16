@@ -256,7 +256,9 @@ async def _canary(provider: Provider) -> Check:
             "fail",
             f"in read-only mode the CLI {', '.join(violations)} — do not use it as a critic",
         )
-    if result.error in ("quota", "auth", "timeout"):
+    # Only a finished run (or one stopped by its own denials) tested anything; a refused,
+    # crashed or rate-limited run proves nothing about read-only mode.
+    if not result.ok and result.error != "denied":
         return Check(
             provider.name,
             "read-only",

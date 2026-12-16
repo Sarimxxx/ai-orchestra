@@ -151,3 +151,18 @@ def test_npm_shim_maps_to_native_copilot(tmp_path: Path) -> None:
     assert exe.path.name == "copilot.exe"
     assert exe.via == "npm-shim"
     assert "copilot-win32-x64" in exe.path.parts
+
+
+def test_npm_shim_maps_to_native_opencode_not_the_stub(tmp_path: Path) -> None:
+    """opencode-ai 1.19.6: bin/opencode.exe is a stub until postinstall copies the binary."""
+    npm = tmp_path / "npm"
+    touch(npm / "opencode.cmd")
+    touch(npm / "node_modules" / "opencode-ai" / "bin" / "opencode.exe")
+    touch(
+        npm.joinpath(
+            "node_modules", "opencode-ai", "node_modules", "opencode-windows-x64-baseline",
+            "bin", "opencode.exe",
+        )
+    )  # fmt: skip
+    exe = resolve_executable("opencode", environ={"PATH": str(npm)}, windows=True)
+    assert "opencode-windows-x64-baseline" in exe.path.parts

@@ -24,7 +24,8 @@ from orchestra.core.resolve import Executable, resolve_executable
 Access = Literal["read-only", "workspace-write"]
 ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
 
-_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
+#: ``/`` is for OpenCode's ``provider/model`` ids; never first, so never an option or root.
+_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
 _QUOTA_TEXT = re.compile(
     r"usage limit|rate[ _-]?limit(?:ed| reached| exceeded)|RESOURCE_EXHAUSTED|"
     r"quota (?:reached|exceeded|exhausted)|individual quota|limit reached|\b429\b",

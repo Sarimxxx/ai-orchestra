@@ -26,7 +26,8 @@ All notable changes to this project are documented here. The format follows
   Project launchers (`gradlew`, `mvnw`, `node_modules/.bin`) are never run. On Windows an
   `npm.cmd`/`pnpm.cmd`/`yarn.cmd` shim runs as `node.exe` plus the package's entry script;
   other `.cmd`/`.bat` tools stop with a hint to set `[verify] commands`. Toolchain paths
-  (`JAVA_HOME`, `CARGO_HOME`, `GOPATH`, …) reach verification commands.
+  (`JAVA_HOME`, `CARGO_HOME`, `GOPATH`, …; local paths only, no proxy URLs) reach
+  verification commands.
 
 ### Fixed
 - `--members codex,manual` (documented for the web-chat relay) no longer fails with

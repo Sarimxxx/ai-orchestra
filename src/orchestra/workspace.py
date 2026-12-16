@@ -33,7 +33,9 @@ JUNK_PATHSPECS = (
     ":(exclude,glob)**/node_modules/**",
 )
 #: Where the user's toolchains live (no credentials): kept for verification commands so a
-#: custom JAVA_HOME or CARGO_HOME still works. The env deny pass applies on top.
+#: custom JAVA_HOME or CARGO_HOME still works. The env deny pass applies on top. Only
+#: local paths belong here: a URL variable such as GOPROXY may carry ``user:token@`` and
+#: verification runs agent-written code.
 TOOLCHAIN_VARS = (
     "JAVA_HOME",
     "MAVEN_HOME",
@@ -44,7 +46,6 @@ TOOLCHAIN_VARS = (
     "GOROOT",
     "GOMODCACHE",
     "GOCACHE",
-    "GOPROXY",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "DOTNET_ROOT",

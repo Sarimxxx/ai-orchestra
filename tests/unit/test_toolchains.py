@@ -207,8 +207,9 @@ def test_toolchain_locations_reach_verification_but_secrets_do_not(
     monkeypatch.setenv("JAVA_HOME", str(tmp_path / "jdk"))
     monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo"))
     monkeypatch.setenv("GOPROXY_TOKEN", "do-not-leak")  # denied by name even if similar
-    names = ("JAVA_HOME", "CARGO_HOME", "GOPROXY_TOKEN")
+    monkeypatch.setenv("GOPROXY", "https://user:secret@proxy.example")  # URL with userinfo
+    names = ("JAVA_HOME", "CARGO_HOME", "GOPROXY_TOKEN", "GOPROXY")
     probe = f"import os; print(*(os.environ.get(n) for n in {names!r}))"
     result = asyncio.run(verify(tmp_path, [[sys.executable, "-c", probe]], timeout_s=30))
     assert result.passed
-    assert f"{tmp_path / 'jdk'} {tmp_path / 'cargo'} None" in result.log
+    assert f"{tmp_path / 'jdk'} {tmp_path / 'cargo'} None None" in result.log

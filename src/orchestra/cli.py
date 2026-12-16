@@ -971,15 +971,28 @@ def _ask_yes(question: str) -> bool:
     return answer in ("y", "yes", "д", "да")
 
 
+#: Detail lines shown per plan step at the approval gate.
+_PLAN_DETAIL_LINES = 12
+
+
 def _render_plan(plan: Plan) -> list[str]:
-    lines = [i18n.t("plan_title", summary=plan.summary)]
+    """The plan as the gate shows it. An agent wrote it after reading the repository, so
+    every field is cleaned: no escape sequences, control or bidi characters that could
+    hide a step or fake the prompt."""
+    safe = progress.clean
+    lines = [i18n.t("plan_title", summary=safe(plan.summary, 300))]
     for number, step in enumerate(plan.steps, 1):
-        lines.append(f"  {number}. {step.title} ({', '.join(step.files) or '—'})")
-        lines += [f"     {line}" for line in step.details.strip().splitlines()]
+        files = ", ".join(safe(name, 120) for name in step.files) or "—"
+        lines.append(f"  {number}. {safe(step.title, 200)} ({safe(files, 300)})")
+        details = [safe(line, 200) for line in step.details.strip().splitlines()]
+        details = [line for line in details if line]
+        if len(details) > _PLAN_DETAIL_LINES:
+            details = [*details[: _PLAN_DETAIL_LINES - 1], "…"]
+        lines += [f"     {line}" for line in details]
     if plan.tests:
-        lines.append(i18n.t("plan_tests", items="; ".join(plan.tests)))
+        lines.append(i18n.t("plan_tests", items=safe("; ".join(plan.tests), 500)))
     if plan.risks:
-        lines.append(i18n.t("plan_risks", items="; ".join(plan.risks)))
+        lines.append(i18n.t("plan_risks", items=safe("; ".join(plan.risks), 500)))
     return lines
 
 
@@ -1443,9 +1456,7 @@ def _print_run(report: RunReport) -> None:
         for ref in report.research.references:
             print(f"   • {ref}")
     if report.plan is not None and report.mode == "plan":
-        print(f"\nPlan: {report.plan.summary}")
-        for number, plan_step in enumerate(report.plan.steps, 1):
-            print(f"  {number}. {plan_step.title} ({', '.join(plan_step.files) or '—'})")
+        print("\n" + "\n".join(_render_plan(report.plan)))
     if report.review is not None:
         for item in report.review.findings:
             finding = item.finding

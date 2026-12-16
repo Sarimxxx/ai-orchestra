@@ -697,3 +697,26 @@ def test_cli_approve_plan_checks(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--approve-plan works with one task" in capsys.readouterr().err
     assert main(["run", "--approve-plan", "--mode", "docs", "write docs"]) != 0
     assert "needs a mode with a plan step" in capsys.readouterr().err
+
+
+def test_plan_gate_shows_no_terminal_escapes() -> None:
+    from orchestra import cli
+    from orchestra.schemas import Plan, PlanStep
+
+    evil = "\x1b[2K\r\x1b[1Aok\u202e\x07"
+    plan = Plan(
+        summary=f"fix f{evil}",
+        steps=[
+            PlanStep(
+                title=f"edit{evil}",
+                files=[f"app{evil}.py"],
+                details="\n".join(f"line {n}{evil}" for n in range(30)),
+            )
+        ],
+        tests=[evil],
+        risks=[evil],
+    )
+    shown = "\n".join(cli._render_plan(plan))
+    assert not any(ch in shown for ch in "\x1b\r\x07\u202e")
+    assert "edit" in shown and "line 0" in shown and "line 29" not in shown
+    assert shown.count("line ") == cli._PLAN_DETAIL_LINES - 1

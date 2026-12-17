@@ -26,6 +26,13 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
 - **No nesting:** every child gets `ORCHESTRA_DEPTH` = parent + 1; an agent launched by
   ai-orchestra cannot start `ask`, `council`, `review`, `run` or `doctor --deep` through
   an installed plugin (ADR 0008).
+- **`orchestra mcp`** (ADR 0014) speaks MCP over stdio only: the client starts it, it has
+  no port and ends with the client's session. Its tools never edit files, commit or merge;
+  agents run read-only, in the folder the client started it in or in a `cwd` that must be
+  an existing folder. Agent text reaches the caller without escape or control characters,
+  and every agent-starting tool refuses to run inside an agent that ai-orchestra launched,
+  by `ORCHESTRA_DEPTH` and, since a client may filter the environment of its servers, by
+  its own parent processes (one owning a running run means it was launched by us).
 - The **plugin** (`plugin/`) is instructions only — no hooks, MCP servers or code — and
   acts solely by calling the local `orchestra` CLI under the host's own permissions.
 - Writing runs happen in a **separate git worktree** on a fresh branch; your working tree

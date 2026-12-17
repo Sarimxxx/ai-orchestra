@@ -230,8 +230,28 @@ codex plugin marketplace add E:\path\to\ai-orchestra; codex plugin add orchestra
 agy plugin install E:\path\to\ai-orchestra\plugin
 ```
 
-Агент, запущенный самим ai-orchestra, не может вызвать его снова, поэтому плагин можно
-спокойно ставить везде. Веб-чаты подключаются через ручной relay, который нужно включить
+### Как MCP-сервер
+
+`orchestra mcp` отдаёт тех же агентов любому MCP-клиенту в виде инструментов с типами
+аргументов и структурным ответом: `ask`, `council`, `review` (запускают агентов, только
+чтение) и `status`, `route` (агентов не запускают). Клиент сам запускает сервер через stdio
+на время своей сессии; порта нет, после сессии ничего не остаётся работать (ADR 0014).
+
+```powershell
+pip install "ai-orchestra[mcp]"
+claude mcp add --scope user orchestra -- orchestra mcp
+codex mcp add orchestra -- orchestra mcp
+agy mcp add orchestra orchestra mcp
+```
+
+Для Claude Desktop или Cursor добавьте в их MCP-конфиг сервер с `"command": "orchestra"` и
+`"args": ["mcp"]`. Инструменты работают в папке, где клиент запустил сервер, или в
+переданной `cwd`; правила лимитов, бюджеты и `allow_paid` действуют как в командной строке,
+каждый вызов виден в `orchestra history`. Файлы ничто не правит: запуски, которые меняют
+код, остаются в CLI и окне, где на вопросы отвечает человек.
+
+Агент, запущенный самим ai-orchestra, не может вызвать его снова (ни через плагин, ни через
+MCP-инструмент), поэтому и то и другое можно спокойно ставить везде. Веб-чаты подключаются через ручной relay, который нужно включить
 (`[providers.manual] enabled = true`, затем например `--members codex,manual`): вы
 вставляете промпт в чат и сохраняете ответ в файл.
 

@@ -3,7 +3,8 @@
 Skills for Claude Code, Codex and Antigravity that call the local
 [`orchestra`](../README.md) CLI. The plugin contains instructions only: no hooks, no MCP
 server, no code. Every action goes through `orchestra`, which launches the official CLIs
-on your own subscriptions.
+on your own subscriptions. For typed tools instead of skills, register `orchestra mcp`
+as an MCP server (see the main README, "As an MCP server").
 
 | Skill | What it does | Spends quota |
 |---|---|---|

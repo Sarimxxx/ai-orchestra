@@ -76,3 +76,16 @@ def guarded() -> Generator[None]:
         yield
     finally:
         sys.stdout, sys.stderr = saved
+
+
+@contextlib.contextmanager
+def unguarded() -> Generator[None]:
+    """The process's own stdout and stderr inside the block, for a protocol that owns
+    them (``orchestra mcp``: stdout is the wire and carries only JSON it encodes)."""
+    saved = sys.stdout, sys.stderr
+    sys.stdout = saved[0].raw if isinstance(saved[0], SafeStream) else saved[0]
+    sys.stderr = saved[1].raw if isinstance(saved[1], SafeStream) else saved[1]
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = saved

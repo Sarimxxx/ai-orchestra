@@ -9,6 +9,7 @@ controller decides **who** works, **where** and **when it is done**; the agents 
 flowchart TB
     CLI[cli.py<br/>argparse, terminal I/O, exit codes] --> APP[application/<br/>runs, queries, status, monitoring, branches]
     GUI[gui/<br/>pywebview window, js_api bridge, host loop] --> APP
+    MCP[mcp/<br/>stdio MCP server: ask, council, review, status, route] --> APP
     APP --> SVC[service.py / autoroute.py<br/>ask, council, review]
     APP --> ENG
     CLI --> SVC
@@ -31,6 +32,7 @@ flowchart TB
 |---|---|---|
 | Entry | `cli.py`, `__main__.py` | Parse flags, read stdin, print, exit codes. All output goes through `core/terminal.guarded()`, which strips escape, control, bidi and invisible characters. |
 | Window | `gui/window.py`, `gui/bridge.py`, `gui/host.py`, `gui/page.py`, `gui/views.py`, `gui/assets/` | `orchestra app` (ADR 0013): a pywebview window with one inline page, a strict CSP and a `js_api` bridge; no server, no port. Long work runs as operations on a background asyncio loop; the page polls for events and question cards. |
+| MCP server | `mcp/server.py`, `mcp/tools.py` | `orchestra mcp` (ADR 0014): the official MCP SDK over stdio, started by the client for one session. `tools` are plain async functions on the application layer (folder → `Project` → settings; `gui.views` cleans agent text); `server` registers them with read-only annotations, turns `OrchestraError` into tool errors and agent steps into progress notifications. Only `server` imports `mcp`. |
 | Application | `application/projects.py`, `application/runs.py`, `application/queries.py`, `application/status.py`, `application/branches.py`, `application/interaction.py`, `application/monitoring.py` | The shared entry for the CLI, the window (E) and the MCP server (F): a `Project` (folder + profile → its settings, independent of the process directory) and the run-like operations (`run`, `resume`, `estimate_run`, `run_race`, `run_escalation`, `run_batch`). They take plain values and `Hooks` (progress, confirm, plan gate, repair note), refuse nested calls themselves, return the engines' reports and never print. `monitoring` serves any run in the shared state, also one another process started: `snapshot` (status, steps, parent, children, branch, worktree, commit), `events_since` (pages with a cursor; the status is read before the events, so a final status with no more pages means the log is complete), `recent` and `request_cancel` (sets the flag and returns at once; never kills a process). `queries` runs read-only `ask`, `council` and `review` with automatic routing, `status.pools` judges every quota pool as routing does, and `branches` shows a run's diff and merges its branch under guards (done, clean checkout, agreed target, conflicts undone, never pushed). |
 | Operations | `service.py`, `autoroute.py`, `modes/council.py`, `modes/review.py` | One-shot operations: `ask`, `council` (independent answers + synthesis), `review` (blind critic of another vendor). |
 | Run engine | `modes/run.py`, `modes/pipelines.py` | `RunEngine` executes a mode (data: ordered step kinds) in an isolated worktree: plan, implement, verify, review, repair rounds, handoff, commit. Checkpoints every step for `--resume`. |
@@ -69,7 +71,7 @@ later, and a late answer to an older plan can be told apart. Three flags (`confi
 | Decider | Used by | Behaviour |
 |---|---|---|
 | `CallbackDecider` | CLI (`--confirm`, `--approve-plan`) | Wraps the blocking terminal prompts and runs them on a daemon thread (`ask_person`), so the cancel watcher and parallel runs keep going; a `None` callback turns its point off. |
-| `NoOperator(allow)` | MCP server (phase F) | Nobody to ask: read-only work runs; edits, running agent code and the commit are refused unless the host allows them per project; no plan gate, no notes; never waits. |
+| `NoOperator(allow)` | MCP write runs (not exposed yet, ADR 0014) | Nobody to ask: read-only work runs; edits, running agent code and the commit are refused unless the host allows them per project; no plan gate, no notes; never waits. |
 | `Restricted(inner)` | race (no notes), batch (no gate, no notes) | Turns the plan gate or notes off, never confirmations, so batching cannot skip a host policy. |
 
 A cancel (`orchestra cancel`) ends a wait for any decision at once.
@@ -101,7 +103,7 @@ applied under the write lock (`PRAGMA user_version`).
 
 ## The window
 
-`orchestra app` (ADR 0013) is a host like the MCP server will be: one process, one
+`orchestra app` (ADR 0013) is a long-lived host: one process, one
 background asyncio loop, many operations.
 
 ```mermaid

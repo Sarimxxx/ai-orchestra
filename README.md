@@ -217,8 +217,28 @@ codex plugin marketplace add E:\path\to\ai-orchestra; codex plugin add orchestra
 agy plugin install E:\path\to\ai-orchestra\plugin
 ```
 
-An agent that ai-orchestra launched cannot call it again, so the plugin is safe to install
-everywhere. Web chats can join through the opt-in manual relay
+### As an MCP server
+
+`orchestra mcp` gives the same agents to any MCP client as tools with typed arguments and
+structured results: `ask`, `council`, `review` (they start agents, read-only) and `status`,
+`route` (they start none). The client starts the server over stdio for its session; there
+is no port and nothing keeps running afterwards (ADR 0014).
+
+```powershell
+pip install "ai-orchestra[mcp]"
+claude mcp add --scope user orchestra -- orchestra mcp
+codex mcp add orchestra -- orchestra mcp
+agy mcp add orchestra orchestra mcp
+```
+
+For Claude Desktop or Cursor, add a server with `"command": "orchestra"` and
+`"args": ["mcp"]` to their MCP config. The tools work in the folder the client started the
+server in, or in the `cwd` you pass; quota rules, budgets and `allow_paid` apply as on the
+command line, and every call is in `orchestra history`. Nothing edits files: runs that
+change code stay in the CLI and the window, where a person answers the questions.
+
+An agent that ai-orchestra launched cannot call it again (plugin or MCP tool), so both are
+safe to install everywhere. Web chats can join through the opt-in manual relay
 (`[providers.manual] enabled = true`, then e.g. `--members codex,manual`): you paste the
 prompt into the chat and save the reply to a file.
 

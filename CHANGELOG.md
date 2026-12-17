@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 15: the MCP server
+- `orchestra mcp`: a Model Context Protocol server over stdio for Claude Code, Codex,
+  Antigravity, Claude Desktop or Cursor (`pip install "ai-orchestra[mcp]"`, then e.g.
+  `claude mcp add --scope user orchestra -- orchestra mcp`). Tools: `ask`, `council`,
+  `review` (read-only agents, routed by quota) and `status`, `route` (no agent). Results
+  are structured; agent steps arrive as progress notifications; errors are tool errors
+  the calling model can read (ADR 0014).
+- The tools refuse to start agents inside an agent ai-orchestra launched, like the CLI,
+  and also when the client dropped `ORCHESTRA_DEPTH` from the server's environment: one
+  of the server's parent processes owning a running run is enough (PID and start time).
+- The server is a long-lived host: `orchestra cancel` on one of its runs stops that run,
+  never the server.
+
 ### Added — phase 14: the window
 - `orchestra app` (and the `orchestra-app` launcher with no console window): choose a
   project folder, type a task and press Ask, Council, Review, Fix or Build feature. Steps

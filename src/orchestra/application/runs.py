@@ -15,6 +15,7 @@ from pathlib import Path
 
 from orchestra import autoroute, batch, escalate, estimate, events, race, service
 from orchestra.application.interaction import Restricted
+from orchestra.core import owner
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
@@ -83,6 +84,19 @@ def refuse_nested(command: str) -> None:
             f"launched ({DEPTH_VAR}={depth}); nested runs are refused so a plugin cannot "
             "recurse or spend quota twice. Run it from your own terminal or host session."
         )
+
+
+def refuse_inside_run(store: StateStore, command: str) -> None:
+    """The same refusal when ``ORCHESTRA_DEPTH`` did not arrive: a client may start its
+    MCP servers with a filtered environment. One of this process's ancestors owning a
+    run that is still running means an agent ai-orchestra launched called us."""
+    for pid, token in owner.ancestors():
+        if running := store.running_owned_by(pid, token):
+            raise OrchestraError(
+                f"'{command}' was called from inside an agent that ai-orchestra run "
+                f"#{running[0]} launched (process {pid}); nested runs are refused so a "
+                "plugin cannot recurse or spend quota twice."
+            )
 
 
 def check_plan_step(settings: Settings, mode_name: str) -> None:

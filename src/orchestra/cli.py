@@ -286,6 +286,14 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     )
     window.add_argument("--debug", action="store_true", help="allow the browser dev tools")
 
+    server = commands.add_parser(
+        "mcp",
+        help='serve the MCP tools over stdio for a client (needs: pip install "ai-orchestra[mcp]")',
+    )
+    server.add_argument(
+        "--cwd", type=Path, default=None, help="default project folder (default: current)"
+    )
+
     past = commands.add_parser("history", help="past runs: status, agents, cost and branches")
     past.add_argument("run_id", nargs="?", type=_positive_int, help="show one run in detail")
     past.add_argument("--limit", type=_positive_int, default=20, help="runs to list")
@@ -1666,6 +1674,20 @@ def _cmd_app(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    try:
+        from orchestra.mcp import server  # noqa: PLC0415 - the MCP SDK is optional
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] not in ("mcp", "mcp_types"):
+            raise
+        raise OrchestraError(
+            'the MCP server needs the extra: pip install "ai-orchestra[mcp]"'
+        ) from exc
+    with terminal.unguarded():
+        server.serve((args.cwd or Path.cwd()).resolve(), args.profile)
+    return 0
+
+
 def _cmd_clean(args: argparse.Namespace) -> int:
     if args.older_than < 0:
         raise OrchestraError("--older-than must be 0 or more days")
@@ -2029,6 +2051,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     handlers = {
         "paths": lambda: _cmd_paths(args),
         "app": lambda: _cmd_app(args),
+        "mcp": lambda: _cmd_mcp(args),
         "doctor": lambda: _cmd_doctor(args),
         "status": lambda: _cmd_status(args),
         "ask": lambda: _cmd_ask(args),

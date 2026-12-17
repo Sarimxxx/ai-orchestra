@@ -12,6 +12,7 @@ import functools
 import os
 import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -46,6 +47,52 @@ def started(pid: int) -> str | None:
         return _posix_started(pid)
     ticks = winjob.process_started(pid)
     return None if ticks is None else str(ticks)
+
+
+def _posix_parent(pid: int) -> int | None:  # pragma: no cover - POSIX
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[-1].split()
+    return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else None
+
+
+def _parents() -> Callable[[int], int | None]:
+    if sys.platform != "win32":  # pragma: no cover - POSIX
+        return _posix_parent
+    return winjob.parent_pids().get
+
+
+def ancestors(limit: int = 32) -> list[tuple[int, str]]:
+    """This process's parent, grandparent and so on, each as (PID, start token).
+
+    A recorded parent PID may have been reused by a newer process: the walk stops at a
+    "parent" that started after its child, or whose start is unknown. Empty where start
+    times are unknown (macOS), so callers fall back to the ``ORCHESTRA_DEPTH`` guard."""
+    parent_of = _parents()
+    chain: list[tuple[int, str]] = []
+    pid, token = me()
+    seen = {pid}
+    while len(chain) < limit and token is not None:
+        parent = parent_of(pid)
+        if parent is None or parent <= 0 or parent in seen:
+            break
+        parent_token = started(parent)
+        if parent_token is None or _later(parent_token, token):
+            break
+        chain.append((parent, parent_token))
+        seen.add(parent)
+        pid, token = parent, parent_token
+    return chain
+
+
+def _later(first: str, second: str) -> bool:
+    """Whether start token ``first`` is after ``second`` (tokens are tick counts)."""
+    try:
+        return int(first) > int(second)
+    except ValueError:
+        return True
 
 
 #: Set once by a long-lived host (the window, the MCP server); see :func:`become_host`.

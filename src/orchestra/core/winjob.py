@@ -27,6 +27,7 @@ _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _THREAD_SUSPEND_RESUME = 0x0002
 _TH32CS_SNAPTHREAD = 0x0000_0004
+_TH32CS_SNAPPROCESS = 0x0000_0002
 _STILL_ACTIVE = 259
 _ERROR_ACCESS_DENIED = 5
 _RESUME_FAILED = 0xFFFF_FFFF
@@ -94,6 +95,21 @@ class _ThreadEntry32(ctypes.Structure):
     ]
 
 
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
@@ -128,6 +144,8 @@ _ResumeThread = _bind("ResumeThread", wintypes.DWORD, _H)
 _CreateToolhelp32Snapshot = _bind("CreateToolhelp32Snapshot", _H, wintypes.DWORD, wintypes.DWORD)
 _Thread32First = _bind("Thread32First", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
 _Thread32Next = _bind("Thread32Next", wintypes.BOOL, _H, ctypes.POINTER(_ThreadEntry32))
+_Process32FirstW = _bind("Process32FirstW", wintypes.BOOL, _H, ctypes.POINTER(_ProcessEntry32W))
+_Process32NextW = _bind("Process32NextW", wintypes.BOOL, _H, ctypes.POINTER(_ProcessEntry32W))
 _CloseHandle = _bind("CloseHandle", wintypes.BOOL, _H)
 _GetProcessTimes = _bind(
     "GetProcessTimes",
@@ -316,3 +334,24 @@ def terminate_if_started(pid: int, started: int, exit_code: int = 1) -> bool:
         return bool(_TerminateProcess(process, exit_code))
     finally:
         _CloseHandle(process)
+
+
+def parent_pids() -> dict[int, int]:
+    """Every running process's parent PID (``{pid: parent}``), from one snapshot.
+
+    A parent PID may name a process that has exited and whose PID was reused; callers
+    compare start times before trusting it."""
+    snapshot: int | None = _CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == _INVALID_HANDLE_VALUE:
+        return {}
+    parents: dict[int, int] = {}
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        found = _Process32FirstW(snapshot, ctypes.byref(entry))
+        while found:
+            parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            found = _Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        _CloseHandle(snapshot)
+    return parents

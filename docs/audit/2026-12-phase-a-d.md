@@ -89,6 +89,7 @@ Gemini window per run.
 | L1 | P2 | After a 5-hour reset, Claude's window shows 0% until a new call refreshes it (it was ~35% used), and Claude has no cost samples yet (`cost … ?`) | open: the router may over-rate Claude right after a reset |
 | L2 | P1 | agy ends its turn with no answer at its first refused action; a user plugin whose rule says "use my MCP tools" made every read-only agy step fail | fixed: read-only agy prompts start with the tools it may use (`READ_ONLY_NOTE`) |
 | L3 | P1 | A verification command whose test runner is missing ("No module named pytest") counted as failing tests: repair rounds were wasted, and in `fix` mode it would pass for a reproduced bug | fixed: `VerifyResult.broken` stops the run with a hint |
+| L4 | P2 | One full suite run (A.4 step 8) failed `test_terminal.py::test_invisible_unicode_tags_are_dropped_everywhere`, which is pure string code; the test passed alone, in its file range and in the next full run (742 passed). Most likely an unraisable warning (an SQLite connection or thread finalised by GC) that pytest pinned on whichever test was running | open: on the next occurrence keep the full output (`pytest -q -rfE`) to find the leaking test |
 
 ## Competitors (Gemini Deep Research, 2026-12-17) — leads, not yet verified
 

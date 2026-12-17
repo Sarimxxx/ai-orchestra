@@ -101,6 +101,8 @@ EVENT_MAX_CHARS: Final = 500
 #: ``run_meta`` keys of run control (``orchestra logs`` / ``orchestra cancel``).
 OWNER_PID: Final = "owner.pid"
 OWNER_STARTED: Final = "owner.started"
+#: "1" when the owner is a long-lived host (window, MCP server): never killed by cancel.
+OWNER_HOST: Final = "owner.host"
 CANCEL_KEY: Final = "cancel.requested"
 PARENT_KEY: Final = "parent"
 
@@ -249,6 +251,8 @@ class StateStore:
             self.set_meta(run_id, OWNER_PID, str(pid))
             if token is not None:
                 self.set_meta(run_id, OWNER_STARTED, token)
+            if owner.is_host():
+                self.set_meta(run_id, OWNER_HOST, "1")
         return run_id
 
     def finish_run(self, run_id: int, status: str) -> None:
@@ -513,6 +517,12 @@ class StateStore:
             else:
                 self._db.execute(
                     "DELETE FROM run_meta WHERE run_id = ? AND key = ?", (run_id, OWNER_STARTED)
+                )
+            if owner.is_host():
+                self.set_meta(run_id, OWNER_HOST, "1")
+            else:
+                self._db.execute(
+                    "DELETE FROM run_meta WHERE run_id = ? AND key = ?", (run_id, OWNER_HOST)
                 )
             self.clear_cancel(run_id)
         return None

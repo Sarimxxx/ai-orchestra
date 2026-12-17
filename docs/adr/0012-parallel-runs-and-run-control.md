@@ -43,7 +43,10 @@ so the limits below are part of the decision. The audit of phases 10–13
   its task within a second, which closes the agent's Job Object; the run becomes `cancelled`
   and keeps its worktree. Only if it does not stop within `--wait` seconds is the owner
   process killed, and only if PID and start time still match on one handle (a reused PID is
-  never hit) and the process runs no other task, unless `--force`. Ctrl+C and, on POSIX,
+  never hit) and the process runs no other task, unless `--force`. A long-lived host (the
+  window, the MCP server) calls `application.host.become_host()`; its runs record
+  `owner.host`, and `cancel` then only sets the flag and reports `timeout`, even with
+  `--force`: killing the host would end its other runs too. Ctrl+C and, on POSIX,
   SIGTERM mark this process's runs `cancelled`.
 - `--resume` claims a run: refused while a live owner runs it, for race/escalate parents and
   for finished runs; it verifies and reviews again before committing, because those results

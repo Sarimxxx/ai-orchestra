@@ -30,7 +30,7 @@ flowchart TB
 | Operations | `service.py`, `autoroute.py`, `modes/council.py`, `modes/review.py` | One-shot operations: `ask`, `council` (independent answers + synthesis), `review` (blind critic of another vendor). |
 | Run engine | `modes/run.py`, `modes/pipelines.py` | `RunEngine` executes a mode (data: ordered step kinds) in an isolated worktree: plan, implement, verify, review, repair rounds, handoff, commit. Checkpoints every step for `--resume`. |
 | Run strategies | `race.py`, `escalate.py`, `batch.py` | Several engine runs around one task (race, escalation ladder) or many tasks (batch), linked to a parent run. |
-| Control | `runctl.py`, `core/owner.py`, `history.py` | `logs` (run events), `cancel` (cooperative flag, then a forced stop only of the verified owner process), `history`. |
+| Control | `runctl.py`, `core/owner.py`, `history.py` | `logs` (run events), `cancel` (cooperative flag, then a forced stop only of the verified owner process, never of a long-lived host marked by `application/host.py`), `history`. |
 | Routing | `routing/*`, `roles.py`, `estimate.py` | Quota pools per vendor plan, tier lists, strategies, scoring with explanations, load of parallel runs, cost estimates. Never routes outside the user's plan (ADR 0002). |
 | Providers | `providers/*` | One `Provider` subclass per CLI: argv, access levels (read-only / workspace-write), output parsing, quota and auth status. Registered in `providers/registry.py`. |
 | Core | `core/process.py`, `core/winjob.py`, `core/env.py`, `core/config.py`, `core/state.py`, `core/progress.py`, `core/terminal.py` | Safe process launch, child environment allowlist, layered config, SQLite state, progress reporting, terminal safety. |

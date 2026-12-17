@@ -48,6 +48,22 @@ def started(pid: int) -> str | None:
     return None if ticks is None else str(ticks)
 
 
+#: Set once by a long-lived host (the window, the MCP server); see :func:`become_host`.
+_host = False
+
+
+def become_host() -> None:
+    """Mark this process as a long-lived host that runs work for several callers. Its
+    runs record it, and ``orchestra cancel`` then only asks such a run to stop and never
+    kills the process, which would end the host's other work too (audit K8)."""
+    global _host  # noqa: PLW0603 - one flag for the whole process, like its PID
+    _host = True
+
+
+def is_host() -> bool:
+    return _host
+
+
 @functools.cache
 def me() -> tuple[int, str | None]:
     """This process: its PID and start token."""

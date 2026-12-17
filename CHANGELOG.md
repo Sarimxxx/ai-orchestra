@@ -33,6 +33,16 @@ All notable changes to this project are documented here. The format follows
   are touched; branches of successful runs (results you may still merge) only with
   `--branches`; running runs never.
 
+### Changed — a shared Python API for the window and the MCP server (audit A.4)
+- `orchestra.application`: `Project` (settings come from the chosen folder), the run
+  operations (`run`, `resume`, `estimate_run`, `run_race`, `run_escalation`, `run_batch`),
+  each refusing nested calls itself; the CLI calls the same code, its output is unchanged.
+- Decisions: the engine awaits a `Decider` (edit, verify, commit, plan gate, repair note)
+  with typed requests; `NoOperator` refuses edits, checks and commits unless allowed.
+- Monitoring: `snapshot`, `events_since` (pages with a cursor), `recent`, `request_cancel`.
+- Typed events with an envelope (`orchestra.events`) for live views.
+- `orchestra cancel` never kills a long-lived host (window, MCP server), even with `--force`.
+
 ### Added — phase 12: convenience
 - Live progress in `ask`, `council` and `run` (see below).
 - `--lang ru|en` (or `ORCHESTRA_LANG`) and a "what to do" hint after errors.

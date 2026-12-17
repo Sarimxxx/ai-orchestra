@@ -16,6 +16,7 @@ from orchestra.core.errors import OrchestraError
 from orchestra.core.models import AttemptRecord, Outcome, ProviderName, QuotaSnapshot
 from orchestra.core.scratch import agent_dir
 from orchestra.core.state import StateStore
+from orchestra.gui import runtime
 from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
@@ -177,6 +178,9 @@ def open_store(settings: Settings) -> StateStore:
 # --------------------------------------------------------------------------- doctor
 async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = False) -> list[Check]:
     checks = [_env_check()]
+    window = runtime.check()
+    if window is not None:  # only once the window extra is installed
+        checks.append(Check("window", "runtime", window[0], window[1]))
     results = await asyncio.gather(*(_provider_checks(p) for p in providers.values()))
     for provider_checks in results:
         checks += provider_checks

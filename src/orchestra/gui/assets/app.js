@@ -26,6 +26,7 @@ const I18N = {
     confirm_commit: "Commit the result to the run's branch?", tried: "via {who}",
     status_running: "running", status_done: "done", status_failed: "failed",
     status_cancelled: "cancelled", status_error: "error", paid: "paid credits possible",
+    cancel_word: "Cancel",
   },
   ru: {
     no_project: "Папка проекта не выбрана", choose_folder: "Выбрать папку…", task_label: "Задача или вопрос",
@@ -49,6 +50,7 @@ const I18N = {
     confirm_commit: "Закоммитить результат в ветку запуска?", tried: "через {who}",
     status_running: "идёт", status_done: "готово", status_failed: "не удалось",
     status_cancelled: "отменено", status_error: "ошибка", paid: "возможны платные кредиты",
+    cancel_word: "Отмена",
   },
 };
 
@@ -442,8 +444,29 @@ async function showDiff(runId) {
     pre.append(el("span", { class: cls, text: line + "\n" }));
   }
   body.append(pre);
-  const actions = runActions(runId, result.branch, null, true);
-  if (actions) body.append(actions);
+}
+
+// An in-page dialog: the answer is a click inside our own page, not a browser prompt.
+function ask(text, yesLabel) {
+  return new Promise((resolve) => {
+    const box = byId("confirm");
+    byId("confirm-text").textContent = text;
+    const yes = byId("confirm-yes");
+    const no = byId("confirm-no");
+    yes.textContent = yesLabel;
+    const done = (answer) => {
+      box.classList.add("hidden");
+      yes.removeEventListener("click", onYes);
+      no.removeEventListener("click", onNo);
+      resolve(answer);
+    };
+    const onYes = () => done(true);
+    const onNo = () => done(false);
+    yes.addEventListener("click", onYes);
+    no.addEventListener("click", onNo);
+    box.classList.remove("hidden");
+    no.focus();
+  });
 }
 
 async function mergeRun(runId) {
@@ -451,7 +474,7 @@ async function mergeRun(runId) {
   if (!check.ok) return;
   if (!check.clean) { toast(t("merge_dirty")); return; }
   // the person agrees to this exact target; Python refuses if HEAD moved since
-  if (!window.confirm(t("merge_q", { branch: check.branch, into: check.into, repo: check.repo }))) return;
+  if (!(await ask(t("merge_q", { branch: check.branch, into: check.into, repo: check.repo }), t("merge")))) return;
   const result = await call("merge", runId, check.into);
   if (result.ok) {
     toast(t("merged", { commit: result.commit }), "info");

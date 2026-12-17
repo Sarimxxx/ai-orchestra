@@ -342,8 +342,9 @@ class Host:
         def begin() -> None:
             op.task = loop.create_task(self._drive(op, work, context))
 
-        loop.call_soon_threadsafe(begin)
+        # announced before it starts, so the page never sees its events first
         self.events.add({"op": op.id, "kind": "op", "status": "running", "text": title})
+        loop.call_soon_threadsafe(begin)
         return op.id
 
     async def _drive(self, op: Operation, work: Work, context: Context) -> Json:

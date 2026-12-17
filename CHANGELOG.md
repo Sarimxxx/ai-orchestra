@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 14: the window
+- `orchestra app` (and the `orchestra-app` launcher with no console window): choose a
+  project folder, type a task and press Ask, Council, Review, Fix or Build feature. Steps
+  and agents' actions appear live; questions (allow edits, checks, the commit; approve,
+  revise or cancel the plan) are cards with buttons; quota bars show every pool, history
+  lists past runs with their steps and log.
+- Diff of a run's branch, and "Merge branch": only for a finished run with a commit, into
+  the branch you confirm, with a clean checkout; a conflict is undone; nothing is pushed.
+- No server and no port: one inline page with a strict Content Security Policy, talking
+  to Python through pywebview's `js_api` (ADR 0013). `orchestra app --self-check` proves
+  the window works on this machine; `orchestra doctor` reports pywebview and WebView2.
+- `pip install "ai-orchestra[app]"`; `install.ps1` installs it and adds desktop and Start
+  menu shortcuts (`-NoApp` skips both).
+- Application layer: `queries` (read-only ask, council, review with automatic routing),
+  `status.pools` and `branches` (diff, guarded merge), shared with the CLI and the coming
+  MCP server.
+
+### Fixed
+- An `ask` interrupted mid-way is recorded as `cancelled` (or `failed`), not left `running`.
+
 ### Added — phase 13: parallel runs, quality and control
 - `orchestra batch FILE` and `run --task A --task B --parallel N`: many tasks, each in its
   own worktree and branch, up to N at a time; busy providers rank lower while others run.

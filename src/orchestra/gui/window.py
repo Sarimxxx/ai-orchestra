@@ -11,13 +11,14 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+import sys
 import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from orchestra import service
+from orchestra import i18n, service
 from orchestra.application import host as app_host
 from orchestra.application import monitoring
 from orchestra.application.projects import Project
@@ -114,3 +115,25 @@ def _close_leftovers(bridge: Bridge) -> None:
         for run_id in store.running_here():
             store.mark_cancelled(run_id)
             log.info("run %s was still open when the window closed: cancelled", run_id)
+
+
+def _show_error(text: str) -> None:
+    """A message box: the ``orchestra-app`` launcher has no console to print to."""
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415 - Windows only
+
+        ctypes.windll.user32.MessageBoxW(None, text, "ai-orchestra", 0x10)
+    elif sys.stderr is not None:
+        print(text, file=sys.stderr)
+
+
+def main() -> int:
+    """``orchestra-app``: the shortcut's target, a launcher without a console window."""
+    lang = i18n.resolve(None)
+    try:
+        with i18n.using(lang):
+            open_window(project=None, lang=lang)
+    except OrchestraError as exc:
+        _show_error(str(exc))
+        return 2
+    return 0

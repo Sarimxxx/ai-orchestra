@@ -462,7 +462,8 @@ def test_cli_doctor_status_ask(
     captured = capsys.readouterr()
     assert captured.err == ""  # --json stays machine-readable, no progress line
     checks = json.loads(captured.out)
-    assert {c["provider"] for c in checks} == {"*", "codex"}
+    # "window" shows only where the [app] extra is installed
+    assert {c["provider"] for c in checks} - {"window"} == {"*", "codex"}
 
     assert main(["ask", "--provider", "codex", "--cwd", str(tmp_path), "--json", "hello"]) == 0
     captured = capsys.readouterr()

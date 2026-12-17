@@ -42,6 +42,10 @@ dev = [
 [project.scripts]
 orchestra = "orchestra.cli:main"
 
+[project.gui-scripts]
+# The window without a console (the target of the shortcuts install.ps1 creates).
+orchestra-app = "orchestra.gui.window:main"
+
 [tool.hatch.version]
 path = "src/orchestra/__init__.py"
 

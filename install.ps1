@@ -2,15 +2,19 @@
 #
 #   irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 #
-# or, after reading it:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Ref v0.2.0]
+# or, after reading it:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Ref v0.2.0] [-NoApp]
 #
 # What it does: checks Python 3.11+ and git, installs ai-orchestra for the current user
 # with pip, puts pip's user Scripts folder on the user PATH (only if it is missing) and
-# tells you which agent CLIs it found. It needs no admin rights and reads no credentials.
+# tells you which agent CLIs it found. Unless -NoApp is given it also installs the window
+# (pywebview) and adds "ai-orchestra" shortcuts to the desktop and the Start menu.
+# It needs no admin rights and reads no credentials.
 # Keep this file ASCII: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 
 param(
-    [string]$Ref = "v0.2.0"
+    [string]$Ref = "v0.2.0",
+    # Skip the window: no pywebview, no shortcuts.
+    [switch]$NoApp
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,7 +64,9 @@ Write-Ok ((git --version) -join " ")
 Write-Step "Installing ai-orchestra ($Ref) for the current user"
 # -P (3.11+): never import modules from the current folder. Not -I: pip must still
 # see the user site to upgrade an existing install cleanly.
-& $pyExe @pyArgs -P -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location "git+$Repo@$Ref"
+$package = "git+$Repo@$Ref"
+if (-not $NoApp) { $package = "ai-orchestra[app] @ git+$Repo@$Ref" }
+& $pyExe @pyArgs -P -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location $package
 if ($LASTEXITCODE -ne 0) { Stop-Install "pip failed; the lines above say why." }
 Write-Ok "installed"
 
@@ -82,6 +88,23 @@ if ($entries -contains $scripts) {
 if (($env:Path.Split(";")) -notcontains $scripts) { $env:Path = "$env:Path;$scripts" }
 
 $orchestra = "$scripts\orchestra.exe"
+$app = "$scripts\orchestra-app.exe"
+if (-not $NoApp) {
+    Write-Step "Adding shortcuts to the window"
+    if (Test-Path $app) {
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($folder in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs"))) {
+            $link = $shell.CreateShortcut((Join-Path $folder "ai-orchestra.lnk"))
+            $link.TargetPath = $app
+            $link.WorkingDirectory = $env:USERPROFILE
+            $link.Description = "ai-orchestra: your AI subscriptions in one window"
+            $link.Save()
+            Write-Ok "shortcut in $folder"
+        }
+    } else {
+        Write-Note "this version has no window yet ($app not found); no shortcuts added"
+    }
+}
 Write-Host ""
 & $orchestra --version
 # Older refs have no wizard; fall back to a plain search for the agent CLIs there.
@@ -114,4 +137,5 @@ if ($hasSetup) { Write-Host "    orchestra setup         # again, after installi
 Write-Host "    orchestra doctor        # checks binaries and logins, spends no quota"
 Write-Host "    orchestra status        # quota left in each subscription"
 Write-Host "    orchestra ask --tier quick `"Explain this repository in one paragraph`""
+if ((-not $NoApp) -and (Test-Path $app)) { Write-Host "    orchestra app           # the window (also on your desktop and in Start)" }
 Write-Host "If 'orchestra' is still not found, 'python -m orchestra ...' always works."

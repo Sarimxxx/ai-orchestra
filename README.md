@@ -34,9 +34,9 @@ quota cost without calling any. `--lang ru` switches the CLI's own messages to R
 
 ## Quick start (Windows)
 
-ai-orchestra is a command-line tool: there is no window or web app. You use it from
-PowerShell, or from inside Claude Code, Codex and Antigravity through the
-[plugin](#use-it-from-claude-code-codex-or-antigravity).
+ai-orchestra runs from PowerShell, from a [desktop window](#the-window) or from inside
+Claude Code, Codex and Antigravity through the
+[plugin](#use-it-from-claude-code-codex-or-antigravity). There is no web app and no server.
 
 **1. Prerequisites.** [Python 3.11+](https://www.python.org/downloads/) (tick "Add
 python.exe to PATH"), [git](https://git-scm.com/download/win), and at least one of
@@ -73,6 +73,34 @@ If PowerShell then says `orchestra` is not recognized, pip put it in a folder th
 your PATH (pip's warning names it). Either run the installer above, which fixes PATH, or use
 `python -m orchestra ...` instead of `orchestra ...`: it always works.
 </details>
+
+## The window
+
+```powershell
+orchestra app                  # or the "ai-orchestra" shortcut the installer adds
+orchestra app --self-check     # opens it hidden, checks it works here, closes it
+```
+
+Choose a project folder, write a task and press a button:
+
+| Button | What runs | Changes files? |
+|---|---|---|
+| Ask | one agent answers (best pool your quota allows) | no |
+| Council | agents of different vendors answer, one sums up | no |
+| Review | a critic of another vendor reviews your uncommitted changes | no |
+| Fix | `fix` mode: failing test first, then the fix, checks, review | in its own worktree and branch |
+| Build feature | `auto` mode: plan (you approve it), code, checks, review | in its own worktree and branch |
+
+Steps and the agents' actions appear live. Before an edit, a check run or a commit the
+window asks with a card (a checkbox turns these off). The side panel shows how much of
+every quota pool is left and the history of runs. A finished run shows its diff, and
+"Merge branch" merges it into your current branch after you confirm: only with a clean
+checkout, conflicts are undone, and nothing is pushed. Closing the window stops its runs.
+
+The window is a [pywebview](https://pywebview.flowrl.com/) page drawn by WebView2 (part
+of Windows 11). It opens no port: Python and the page talk in-process, the page may run
+only its own script, and agent text is always shown as plain text ([ADR 0013](docs/adr/0013-window-without-a-server.md)).
+Installed by the installer, or with `pip install "ai-orchestra[app]"`.
 
 ## How a run works
 

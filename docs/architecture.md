@@ -7,7 +7,11 @@ controller decides **who** works, **where** and **when it is done**; the agents 
 
 ```mermaid
 flowchart TB
-    CLI[cli.py<br/>argparse, terminal I/O, exit codes] --> SVC[service.py / autoroute.py<br/>ask, council, review]
+    CLI[cli.py<br/>argparse, terminal I/O, exit codes] --> APP[application/<br/>runs, queries, status, monitoring, branches]
+    GUI[gui/<br/>pywebview window, js_api bridge, host loop] --> APP
+    APP --> SVC[service.py / autoroute.py<br/>ask, council, review]
+    APP --> ENG
+    CLI --> SVC
     CLI --> ENG[modes/run.py RunEngine<br/>verify-first runs]
     CLI --> CTL[runctl.py<br/>logs, cancel]
     ENG --> RACE[race.py / escalate.py / batch.py]
@@ -26,7 +30,8 @@ flowchart TB
 | Layer | Modules | Responsibility |
 |---|---|---|
 | Entry | `cli.py`, `__main__.py` | Parse flags, read stdin, print, exit codes. All output goes through `core/terminal.guarded()`, which strips escape, control, bidi and invisible characters. |
-| Application | `application/projects.py`, `application/runs.py`, `application/interaction.py`, `application/monitoring.py` | The shared entry for the CLI, the window (E) and the MCP server (F): a `Project` (folder + profile → its settings, independent of the process directory) and the run-like operations (`run`, `resume`, `estimate_run`, `run_race`, `run_escalation`, `run_batch`). They take plain values and `Hooks` (progress, confirm, plan gate, repair note), refuse nested calls themselves, return the engines' reports and never print. `monitoring` serves any run in the shared state, also one another process started: `snapshot` (status, steps, parent, children, branch, worktree, commit), `events_since` (pages with a cursor; the status is read before the events, so a final status with no more pages means the log is complete), `recent` and `request_cancel` (sets the flag and returns at once; never kills a process). |
+| Window | `gui/window.py`, `gui/bridge.py`, `gui/host.py`, `gui/page.py`, `gui/views.py`, `gui/assets/` | `orchestra app` (ADR 0013): a pywebview window with one inline page, a strict CSP and a `js_api` bridge; no server, no port. Long work runs as operations on a background asyncio loop; the page polls for events and question cards. |
+| Application | `application/projects.py`, `application/runs.py`, `application/queries.py`, `application/status.py`, `application/branches.py`, `application/interaction.py`, `application/monitoring.py` | The shared entry for the CLI, the window (E) and the MCP server (F): a `Project` (folder + profile → its settings, independent of the process directory) and the run-like operations (`run`, `resume`, `estimate_run`, `run_race`, `run_escalation`, `run_batch`). They take plain values and `Hooks` (progress, confirm, plan gate, repair note), refuse nested calls themselves, return the engines' reports and never print. `monitoring` serves any run in the shared state, also one another process started: `snapshot` (status, steps, parent, children, branch, worktree, commit), `events_since` (pages with a cursor; the status is read before the events, so a final status with no more pages means the log is complete), `recent` and `request_cancel` (sets the flag and returns at once; never kills a process). `queries` runs read-only `ask`, `council` and `review` with automatic routing, `status.pools` judges every quota pool as routing does, and `branches` shows a run's diff and merges its branch under guards (done, clean checkout, agreed target, conflicts undone, never pushed). |
 | Operations | `service.py`, `autoroute.py`, `modes/council.py`, `modes/review.py` | One-shot operations: `ask`, `council` (independent answers + synthesis), `review` (blind critic of another vendor). |
 | Run engine | `modes/run.py`, `modes/pipelines.py` | `RunEngine` executes a mode (data: ordered step kinds) in an isolated worktree: plan, implement, verify, review, repair rounds, handoff, commit. Checkpoints every step for `--resume`. |
 | Run strategies | `race.py`, `escalate.py`, `batch.py` | Several engine runs around one task (race, escalation ladder) or many tasks (batch), linked to a parent run. |
@@ -93,3 +98,36 @@ applied under the write lock (`PRAGMA user_version`).
 - **A new workflow:** a mode in `[modes]` of the user config (data, no code).
 - **A new strategy or tier:** `[routing]` in the config.
 - **Decisions in the ADRs:** `docs/adr/` — read them before changing invariants.
+
+## The window
+
+`orchestra app` (ADR 0013) is a host like the MCP server will be: one process, one
+background asyncio loop, many operations.
+
+```mermaid
+sequenceDiagram
+    participant Page as page (app.js)
+    participant Bridge as gui/bridge.py
+    participant Host as gui/host.py loop
+    participant App as application layer
+    Page->>Bridge: start("fix", task, options)
+    Bridge->>Host: submit(work)
+    Bridge-->>Page: {op}
+    Host->>App: runs.run(..., Hooks(decider=WindowDecider, on_event))
+    App-->>Host: events (run, step, activity) and questions
+    loop every 400 ms
+        Page->>Bridge: poll(cursor)
+        Bridge-->>Page: events, open question cards, operations
+    end
+    Page->>Bridge: answer(card id, "yes")
+    Bridge->>Host: resolve the waiting future
+    App-->>Host: RunReport
+    Page->>Bridge: diff(run) / merge_check(run) / merge(run, into)
+```
+
+- The page is trusted code; the text in it is not. It is shown with `textContent` only and
+  the CSP allows no other script, so a crafted answer cannot reach the bridge.
+- Buttons: Ask, Council and Review read the project; Fix (`fix` mode) and Build feature
+  (`auto` mode, plan gate on) run in a worktree and branch. Confirmation cards for edits,
+  checks and the commit are on by default.
+- Closing the window stops its operations and marks its open runs `cancelled`.

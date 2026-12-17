@@ -29,7 +29,12 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
 - The **plugin** (`plugin/`) is instructions only — no hooks, MCP servers or code — and
   acts solely by calling the local `orchestra` CLI under the host's own permissions.
 - Writing runs happen in a **separate git worktree** on a fresh branch; your working tree
-  and branches are never modified; only the controller commits.
+  and branches are never modified; only the controller commits. The one exception is the
+  window's "Merge branch", which you confirm: it merges only into the branch you agreed to,
+  only with a clean checkout, undoes a conflict and never pushes.
+- The **window** (`orchestra app`, ADR 0013) opens no port and starts no server. Its page
+  may run only its own script (CSP by hash, no network) and shows agent text only as
+  plain text, so a crafted answer cannot call the Python bridge.
 
 ## Accepted risk: verification runs agent-written code on your machine
 `orchestra run` executes your test commands against code an agent just wrote — that is

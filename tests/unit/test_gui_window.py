@@ -130,3 +130,25 @@ def test_cli_self_check(
     assert seen["self_check"]
     assert cli.main(["app"]) == 0
     assert seen["project"] is None
+
+
+def test_the_launcher_shows_errors_in_a_box(monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+
+    def fail(**_kwargs: Any) -> bool:
+        raise OrchestraError("needs pywebview")
+
+    monkeypatch.setattr(window_module, "open_window", fail)
+    monkeypatch.setattr(window_module, "_show_error", shown.append)
+    assert window_module.main() == 2
+    assert shown == ["needs pywebview"]
+    monkeypatch.setattr(window_module, "open_window", lambda **_kwargs: True)
+    assert window_module.main() == 0
+
+
+def test_show_error_off_windows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(window_module.sys, "platform", "linux")
+    window_module._show_error("boom")
+    assert "boom" in capsys.readouterr().err

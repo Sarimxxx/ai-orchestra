@@ -69,7 +69,7 @@ def test_the_plan_gate_needs_a_planning_mode(tmp_path: Path) -> None:
         asyncio.run(app_runs.run(Settings(), "fix", "task", tmp_path, hooks=hooks))
 
 
-def test_racers_get_no_repair_note_and_only_one_run_confirms(tmp_path: Path) -> None:
+def test_callbacks_become_a_decider(tmp_path: Path) -> None:
     def note(_round: int, _limit: int) -> str:
         return "note"
 
@@ -78,7 +78,6 @@ def test_racers_get_no_repair_note_and_only_one_run_confirms(tmp_path: Path) -> 
 
     hooks = app_runs.Hooks(confirm=yes, repair_note=note)
     with StateStore(tmp_path / "state.db") as store:
-        racer = app_runs._engine(Settings(), store, hooks, None, notes=False)
-        single = app_runs._engine(Settings(), store, hooks, None, confirm=True)
-    assert racer.repair_note is None and racer.confirm is None
-    assert single.repair_note is note and single.confirm is yes
+        engine = app_runs._engine(Settings(), store, hooks, hooks.deciding(), None)
+    assert engine.decider.confirms and engine.decider.takes_notes
+    assert not engine.decider.gates_plan

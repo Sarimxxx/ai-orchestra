@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import threading
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +27,18 @@ from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
 from orchestra.core.state import PARENT_KEY, StateStore
 from orchestra.modes.common import checked
+from orchestra.modes.decisions import ApprovePlan as ApprovePlan  # noqa: PLC0414 - re-export
+from orchestra.modes.decisions import (
+    CallbackDecider,
+    Confirmation,
+    Decider,
+    PlanReview,
+    RepairPrompt,
+)
+from orchestra.modes.decisions import Confirm as Confirm  # noqa: PLC0414 - re-export
+from orchestra.modes.decisions import PlanDecision as PlanDecision  # noqa: PLC0414 - re-export
+from orchestra.modes.decisions import RepairNote as RepairNote  # noqa: PLC0414 - re-export
+from orchestra.modes.decisions import ask_person as ask_person  # noqa: PLC0414 - re-export
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.prompts import compose, data_block
@@ -50,55 +61,10 @@ from orchestra.workspace import (
     workspace_diff,
 )
 
-Confirm = Callable[[str], bool]
 _T = TypeVar("_T")
 
-
-@dataclass(frozen=True)
-class PlanDecision:
-    """The person's answer at the plan gate (``--approve-plan``)."""
-
-    action: Literal["approve", "revise", "cancel"]
-    #: For ``revise``: what the planner should change, in the person's own words.
-    note: str = ""
-
-
-#: Shown a plan, returns the person's decision; called after every (re)plan.
-ApprovePlan = Callable[[Plan], PlanDecision]
-#: Asked before repair round N (``max`` is the current limit); returns a note or "".
-RepairNote = Callable[[int, int], str]
 #: Re-plans one run may ask for before the gate gives up.
 MAX_PLAN_REVISIONS = 5
-
-
-async def ask_person(ask: Callable[..., _T], *args: Any) -> _T:
-    """Wait for a person's answer without stopping the event loop (audit R8, K6).
-
-    ``ask`` may block (``input()`` on a terminal, or a queue a window fills); it runs on a
-    daemon thread, so the cancel watcher and parallel runs keep going, and a cancel ends
-    the wait at once. The thread itself may stay blocked on its prompt; being a daemon,
-    it never keeps the process alive."""
-    loop = asyncio.get_running_loop()
-    answer: asyncio.Future[_T] = loop.create_future()
-
-    def deliver(value: _T | None, error: BaseException | None) -> None:
-        if answer.done():  # the wait was cancelled meanwhile
-            return
-        if error is not None:
-            answer.set_exception(error)
-        else:
-            answer.set_result(value)  # type: ignore[arg-type]
-
-    def work() -> None:
-        try:
-            value, error = ask(*args), None
-        except BaseException as exc:  # handed over to the waiting task
-            value, error = None, exc
-        with contextlib.suppress(RuntimeError):  # the loop is closed: nobody waits
-            loop.call_soon_threadsafe(deliver, value, error)
-
-    threading.Thread(target=work, name="orchestra-ask", daemon=True).start()
-    return await answer
 
 
 #: Steps in which the worker edits files.
@@ -185,16 +151,16 @@ class RunEngine:
         load: ProviderLoad | None = None,
         approve_plan: ApprovePlan | None = None,
         repair_note: RepairNote | None = None,
+        decider: Decider | None = None,
     ) -> None:
         self.settings = settings
         self.providers = providers
         self.store = store
         self.emit = emit
-        self.confirm = confirm
-        #: The plan gate: nothing is edited until the person approves the plan.
-        self.approve_plan = approve_plan
-        #: A person's note for the worker before each repair round.
-        self.repair_note = repair_note
+        if decider is not None and (confirm or approve_plan or repair_note):
+            raise ValueError("pass either a decider or the callbacks, not both")
+        #: Where a person takes part: confirmations, the plan gate, repair notes.
+        self.decider: Decider = decider or CallbackDecider(confirm, approve_plan, repair_note)
         self.strategy = strategy
         #: Shared by parallel runs: busy providers rank lower, see ``routing.load``.
         self.load = load
@@ -310,7 +276,7 @@ class RunEngine:
         if plan is not None and "plan" in mode.steps:
             self.store.set_meta(run_id, "plan", plan.model_dump_json())
             self.store.set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
-        if plan is not None and self.approve_plan is not None:
+        if plan is not None and self.decider.gates_plan:
             # a shared plan passed the gate once, under the race or ladder (plan_only)
             self.store.set_meta(run_id, "plan.approved", "1")
         try:
@@ -502,7 +468,7 @@ class RunEngine:
         if ctx.workspace:
             report.branch, report.worktree = ctx.workspace.branch, str(ctx.workspace.path)
         if (
-            self.approve_plan is not None
+            self.decider.gates_plan
             and ctx.plan is not None
             and "plan" in ctx.mode.steps
             and self.store.meta(ctx.run_id).get("plan.approved") != "1"
@@ -611,9 +577,9 @@ class RunEngine:
             ctx.plan = plan
             self.store.set_meta(ctx.run_id, "plan", plan.model_dump_json())
             summary = f"{len(plan.steps)} steps: {plan.summary}"
-            if self.approve_plan is None:
+            if not self.decider.gates_plan:
                 return True, summary
-            decision = await ask_person(self.approve_plan, plan)
+            decision = await self.decider.approve_plan(PlanReview(ctx.run_id, revisions, plan))
             if decision.action == "approve":
                 self.store.set_meta(ctx.run_id, "plan.approved", "1")
                 return True, f"approved; {summary}"
@@ -636,6 +602,14 @@ class RunEngine:
                 "Produce the whole revised plan.",
             ]
 
+    async def _confirmed(
+        self, ctx: _Context, action: Literal["edit", "verify", "commit"], target: str, question: str
+    ) -> bool:
+        if not self.decider.confirms:
+            return True
+        role = str(ctx.roles.get("worker", ""))
+        return await self.decider.confirm(Confirmation(ctx.run_id, action, role, target, question))
+
     async def _research(self, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         prompt = compose(
             "Answer the question from this repository's code. Modify nothing. Cite file:line "
@@ -652,9 +626,9 @@ class RunEngine:
     async def _work(self, kind: str, ctx: _Context, *, findings: str = "") -> tuple[bool, str]:
         if ctx.workspace is None:  # defence in depth: ModeSpec validation already forbids it
             raise OrchestraError(f"refusing step {kind!r}: writes happen only in a worktree")
-        if self.confirm and not await ask_person(
-            self.confirm, f"Let {ctx.roles['worker']} edit files in {self._workdir(ctx)} ({kind})?"
-        ):
+        workdir = self._workdir(ctx)
+        question = f"Let {ctx.roles['worker']} edit files in {workdir} ({kind})?"
+        if not await self._confirmed(ctx, "edit", str(workdir), question):
             raise OrchestraError("stopped: edit not confirmed")
         parts = [
             f"You are the implementer. {ctx.mode.instructions}",
@@ -701,10 +675,8 @@ class RunEngine:
     async def _verify_step(self, kind: str, ctx: _Context) -> tuple[bool, str]:
         if ctx.workspace is None:
             raise OrchestraError(f"refusing step {kind!r}: code runs only in a worktree")
-        if self.confirm and not await ask_person(
-            self.confirm,
-            f"Run the verification commands on agent-written code in {ctx.workspace.path}?",
-        ):
+        question = f"Run the verification commands on agent-written code in {ctx.workspace.path}?"
+        if not await self._confirmed(ctx, "verify", str(ctx.workspace.path), question):
             raise OrchestraError("stopped: verification not confirmed")
         workdir = self._workdir(ctx)
         repo = ctx.workspace.repo if ctx.workspace else ctx.cwd
@@ -796,8 +768,9 @@ class RunEngine:
                 ctx.fixes += 1
                 self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
                 note = ""
-                if self.repair_note is not None:
-                    note = (await ask_person(self.repair_note, ctx.fixes, limit)).strip()
+                if self.decider.takes_notes:
+                    prompt = RepairPrompt(ctx.run_id, ctx.fixes, limit)
+                    note = (await self.decider.repair_note(prompt)).strip()
                 if note:
                     self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
                     # the person's own words: plain text after the untrusted DATA blocks
@@ -887,8 +860,9 @@ class RunEngine:
 
     async def _commit(self, ctx: _Context, report: RunReport) -> bool:
         assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
-        if self.confirm and not await ask_person(
-            self.confirm, f"Commit the result to branch {ctx.workspace.branch}?"
+        branch = ctx.workspace.branch
+        if not await self._confirmed(
+            ctx, "commit", branch, f"Commit the result to branch {branch}?"
         ):
             report.notes.append("commit not confirmed; changes left in the worktree")
             return False

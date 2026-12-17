@@ -14,12 +14,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from orchestra import autoroute, batch, escalate, estimate, race, service
+from orchestra.application.interaction import Restricted
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
+from orchestra.modes.decisions import ApprovePlan, CallbackDecider, Confirm, Decider, RepairNote
 from orchestra.modes.pipelines import get_mode
-from orchestra.modes.run import ApprovePlan, Confirm, Emit, RepairNote, RunEngine, RunReport
+from orchestra.modes.run import Emit, RunEngine, RunReport
 from orchestra.roles import RoleSpec
 from orchestra.routing.load import ProviderLoad
 
@@ -36,12 +38,14 @@ def _no_scope(_index: int) -> AbstractContextManager[None]:
 class Hooks:
     """How the caller watches a run and where a person takes part.
 
-    Every ``None`` callback keeps today's engine default for that point. A host
-    with no person at hand must set its own policy here instead of leaving them
-    empty (see ``docs/architecture.md``)."""
+    A person takes part either through ``decider`` (a window, or a host policy such
+    as :class:`~orchestra.application.interaction.NoOperator`) or through the older
+    blocking callbacks (the terminal), not both. A ``None`` callback turns its point
+    off, so a host with no person at hand must pass a ``decider``."""
 
     emit: Emit = _silent
-    #: Asked before edits, checks and the commit (``run --confirm``); one run only.
+    decider: Decider | None = None
+    #: Asked before edits, checks and the commit (``run --confirm``).
     confirm: Confirm | None = None
     #: The plan gate (``--approve-plan``).
     approve_plan: ApprovePlan | None = None
@@ -50,6 +54,13 @@ class Hooks:
     repair_note: RepairNote | None = None
     #: Entered around each batch task (index from 1), e.g. to tag its output.
     task_scope: Callable[[int], AbstractContextManager[None]] = field(default=_no_scope)
+
+    def deciding(self) -> Decider:
+        if self.decider is None:
+            return CallbackDecider(self.confirm, self.approve_plan, self.repair_note)
+        if self.confirm or self.approve_plan or self.repair_note:
+            raise OrchestraError("pass either a decider or the callbacks, not both")
+        return self.decider
 
 
 def refuse_nested(command: str) -> None:
@@ -85,10 +96,9 @@ def _engine(
     settings: Settings,
     store: StateStore,
     hooks: Hooks,
+    decider: Decider,
     strategy: Strategy | None,
     *,
-    confirm: bool = False,
-    notes: bool = True,
     load: ProviderLoad | None = None,
 ) -> RunEngine:
     return RunEngine(
@@ -96,11 +106,9 @@ def _engine(
         service.build_providers(settings),
         store,
         emit=hooks.emit,
-        confirm=hooks.confirm if confirm else None,
         strategy=strategy,
         load=load,
-        approve_plan=hooks.approve_plan,
-        repair_note=hooks.repair_note if notes else None,
+        decider=decider,
     )
 
 
@@ -115,13 +123,14 @@ async def run(
     dry_run: bool = False,
 ) -> RunReport:
     """One task in one worktree: ``orchestra run``."""
-    if hooks.approve_plan is not None:
+    decider = hooks.deciding()
+    if decider.gates_plan:
         check_plan_step(settings, mode)
     text = _task_text(task)
     if not dry_run:
         refuse_nested("run")
     with service.open_store(settings) as store:
-        engine = _engine(settings, store, hooks, strategy, confirm=True)
+        engine = _engine(settings, store, hooks, decider, strategy)
         return await engine.run(mode, text, cwd, dry_run=dry_run)
 
 
@@ -133,9 +142,10 @@ async def resume(
     strategy: Strategy | None = None,
 ) -> RunReport:
     """Continue a stopped run from its last finished step: ``orchestra run --resume``."""
+    decider = hooks.deciding()
     refuse_nested("run")
     with service.open_store(settings) as store:
-        engine = _engine(settings, store, hooks, strategy, confirm=True)
+        engine = _engine(settings, store, hooks, decider, strategy)
         return await engine.resume(run_id)
 
 
@@ -167,13 +177,15 @@ async def run_race(
 ) -> race.RaceReport:
     """The same task for agents of different vendors at once; the best result wins."""
     race.check_racers(racers)
-    if hooks.approve_plan is not None:
+    # racers repair at the same time: one person cannot write a note for each
+    decider = Restricted(hooks.deciding(), notes=False)
+    if decider.gates_plan:
         check_plan_step(settings, mode)
     text = _task_text(task)
     if not dry_run:
         refuse_nested("run")
     with service.open_store(settings) as store:
-        engine = _engine(settings, store, hooks, strategy, notes=False, load=ProviderLoad())
+        engine = _engine(settings, store, hooks, decider, strategy, load=ProviderLoad())
         return await race.run_race(
             engine, mode, text, cwd, racers, dry_run=dry_run, emit=hooks.emit
         )
@@ -191,13 +203,14 @@ async def run_escalation(
     dry_run: bool = False,
 ) -> escalate.EscalationReport:
     """Start with a cheap agent and move up a tier only when the checks fail."""
-    if hooks.approve_plan is not None:
+    decider = hooks.deciding()
+    if decider.gates_plan:
         check_plan_step(settings, mode)
     text = _task_text(task)
     if not dry_run:
         refuse_nested("run")
     with service.open_store(settings) as store:
-        engine = _engine(settings, store, hooks, strategy)
+        engine = _engine(settings, store, hooks, decider, strategy)
         return await escalate.run_escalation(
             engine, mode, text, cwd, start=start, dry_run=dry_run, emit=hooks.emit
         )
@@ -216,20 +229,15 @@ async def run_batch(
     command: str = "run",
 ) -> batch.BatchReport:
     """Several tasks, each a separate run, at most ``parallel`` at a time. A batch has
-    no plan gate and no confirmations: nobody can answer many runs at once."""
+    no plan gate and no repair notes: nobody can answer many runs at once. A decider's
+    confirmations still apply, so a host policy cannot be skipped by batching."""
+    decider = Restricted(hooks.deciding(), plan_gate=False, notes=False)
     for item in tasks:  # unknown modes fail before anything starts
         get_mode(settings, item.mode or mode)
     if not dry_run:
         refuse_nested(command)
     with service.open_store(settings) as store:
-        engine = RunEngine(
-            settings,
-            service.build_providers(settings),
-            store,
-            emit=hooks.emit,
-            strategy=strategy,
-            load=ProviderLoad(),
-        )
+        engine = _engine(settings, store, hooks, decider, strategy, load=ProviderLoad())
 
         async def run_one(index: int, item: batch.BatchTask) -> RunReport:
             with hooks.task_scope(index):

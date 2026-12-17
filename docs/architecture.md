@@ -53,11 +53,21 @@ flowchart TB
 
 ## Interaction points
 
-`RunEngine` takes callbacks for a person: `confirm` (before edits, verification, commit),
-`approve_plan` (`--approve-plan`) and `repair_note`. The CLI implements them with `input()`.
-They are synchronous today; the window (phase E) and MCP server (phase F) need an async
-decision interface and an explicit no-operator policy — see audit findings K6–K8 and R8 in
-`docs/audit/2026-12-phase-a-d.md`.
+`RunEngine` awaits a `Decider` (`modes/decisions.py`) wherever a person takes part:
+`confirm(Confirmation)` before the worker edits, before agent-written code runs and before
+the commit; `approve_plan(PlanReview)` at the plan gate; `repair_note(RepairPrompt)` before
+a repair round. Each request carries the run id and what it is about (action, role, worktree
+or branch; the plan with its revision number), so a window can show it as a card and answer
+later, and a late answer to an older plan can be told apart. Three flags (`confirms`,
+`gates_plan`, `takes_notes`) say which points exist; a point that is off is passed.
+
+| Decider | Used by | Behaviour |
+|---|---|---|
+| `CallbackDecider` | CLI (`--confirm`, `--approve-plan`) | Wraps the blocking terminal prompts and runs them on a daemon thread (`ask_person`), so the cancel watcher and parallel runs keep going; a `None` callback turns its point off. |
+| `NoOperator(allow)` | MCP server (phase F) | Nobody to ask: read-only work runs; edits, running agent code and the commit are refused unless the host allows them per project; no plan gate, no notes; never waits. |
+| `Restricted(inner)` | race (no notes), batch (no gate, no notes) | Turns the plan gate or notes off, never confirmations, so batching cannot skip a host policy. |
+
+A cancel (`orchestra cancel`) ends a wait for any decision at once.
 
 ## State
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -117,3 +118,23 @@ def test_copilot_gets_the_users_credit_ceiling(tmp_path: Path) -> None:
     assert "--max-ai-credits" not in argv()
     found = argv(max_ai_credits=2.5)
     assert found[found.index("--max-ai-credits") + 1] == "2.5"
+
+
+def test_status_shows_a_pool_blocked_by_paid_credits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from orchestra.cli import main
+    from tests.unit.test_providers_fake import FAKE
+
+    config_file = tmp_path / "config" / "config.toml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        f"[providers.antigravity]\nexecutable = ['{sys.executable}', '{FAKE}', 'agy', 'credits']\n"
+        + "".join(f"[providers.{name}]\nenabled = false\n"
+                  for name in ("claude_code", "codex", "copilot", "opencode")),
+        encoding="utf-8",
+    )  # fmt: skip
+    assert main(["status", "--json"]) == 0
+    rows = [row for row in json.loads(capsys.readouterr().out) if row["provider"] == "antigravity"]
+    assert rows and all(row["state"] == "blocked" for row in rows)
+    assert "paid usage is off" in rows[0]["reason"]

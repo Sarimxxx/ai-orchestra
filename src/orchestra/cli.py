@@ -462,7 +462,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     for view in views:
         if view.snapshot is not None:
             states[(view.provider, view.snapshot.pool)] = service.assess_pool(
-                settings, view.snapshot
+                settings, view.snapshot, paid=view.paid
             )
     if args.json:
         rows = []

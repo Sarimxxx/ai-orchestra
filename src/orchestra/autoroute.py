@@ -132,39 +132,46 @@ async def run_routed(
     tried_pools: set[tuple[ProviderName, str]] = set()
     result: TaskResult | None = None
     sample: float | None = None
-    for choice in decision.ranked:
-        if (choice.role.provider, choice.pool) in tried_pools:
-            continue
-        if len(attempts) == 2:
-            break
-        provider = providers[choice.role.provider]
-        before = (
-            await _quota_now(provider, store, choice.pool)
-            if settings.routing.measure_cost
-            else None
-        )
-        request = TaskRequest(
-            prompt=prompt,
-            cwd=cwd,
-            model=choice.role.model,
-            effort=choice.role.effort,
-            access=access,
-            timeout_s=timeout_s,
-        )
-        result = await provider.run(request)
-        record(role_name, provider, request, result)
-        attempts.append(choice)
-        tried_pools.add((choice.role.provider, choice.pool))
-        if before is not None and result.ok:
-            after = next((s for s in result.quota if s.pool == choice.pool), None)
-            if after is None:
-                after = await _quota_now(provider, store, choice.pool)
-            if after is not None:
-                sample = CostModel(store).record(
-                    provider.name, choice.role.model, choice.role.effort, before, after
-                )
-        if result.ok or result.error not in FAILOVER_ERRORS:
-            break
+    try:
+        for choice in decision.ranked:
+            if (choice.role.provider, choice.pool) in tried_pools:
+                continue
+            if len(attempts) == 2:
+                break
+            provider = providers[choice.role.provider]
+            before = (
+                await _quota_now(provider, store, choice.pool)
+                if settings.routing.measure_cost
+                else None
+            )
+            request = TaskRequest(
+                prompt=prompt,
+                cwd=cwd,
+                model=choice.role.model,
+                effort=choice.role.effort,
+                access=access,
+                timeout_s=timeout_s,
+            )
+            result = await provider.run(request)
+            record(role_name, provider, request, result)
+            attempts.append(choice)
+            tried_pools.add((choice.role.provider, choice.pool))
+            if before is not None and result.ok:
+                after = next((s for s in result.quota if s.pool == choice.pool), None)
+                if after is None:
+                    after = await _quota_now(provider, store, choice.pool)
+                if after is not None:
+                    sample = CostModel(store).record(
+                        provider.name, choice.role.model, choice.role.effort, before, after
+                    )
+            if result.ok or result.error not in FAILOVER_ERRORS:
+                break
+    except asyncio.CancelledError:  # a host cancelled the operation: say so in history
+        store.finish_run(run_id, "cancelled")
+        raise
+    except BaseException:
+        store.finish_run(run_id, "failed")
+        raise
     if result is None:  # pragma: no cover - decision.chosen guarantees one attempt
         raise no_agent(decision)
     store.finish_run(run_id, "done" if result.ok else "failed")

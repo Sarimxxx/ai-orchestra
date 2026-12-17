@@ -69,6 +69,18 @@ later, and a late answer to an older plan can be told apart. Three flags (`confi
 
 A cancel (`orchestra cancel`) ends a wait for any decision at once.
 
+## Events
+
+The engine publishes typed payloads (`events.py`) as a run goes: `RunStarted` (also for
+race and escalation parents), `StepChanged`, `Line` (the same text as `orchestra logs`),
+`Activity` (an agent's short step), `DecisionAsked` / `DecisionClosed` (paired by
+`request_id`; a wait ended by a cancel closes as `cancelled`) and `RunFinished`. A host
+passes `Hooks.on_event`; each payload arrives in an `Envelope` with the operation id
+(known before any run id, also for batches), a gap-free sequence number, the time and the
+batch task index. A failing host never breaks the run. These events live only in the
+process that runs the operation; anything missed, or a run of another process, is read
+through `application/monitoring.py`.
+
 ## State
 
 One SQLite database (WAL) per user: `runs`, `run_meta` (key/value per run), `run_steps`,

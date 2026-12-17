@@ -159,7 +159,7 @@ async def run_race(
         return report
 
     store = engine.store
-    report.race_id = race_id = store.start_run(f"race:{mode_name}")
+    report.race_id = race_id = engine.open_run(f"race:{mode_name}")
     for key, value in (
         ("mode", mode_name),
         ("task", task),
@@ -175,7 +175,7 @@ async def run_race(
         if report.plan is None:
             report.cancelled = store.cancel_requested(race_id)
             report.notes.append(f"no shared plan: {detail}")
-            store.finish_run(race_id, report.status)
+            engine.finish(race_id, report.status)
             return report
 
     async def race_one(racer: RoleSpec) -> RaceEntry:
@@ -204,7 +204,7 @@ async def run_race(
     if store.cancel_requested(race_id):
         report.cancelled = True
         report.notes.append("cancelled by 'orchestra cancel'; no winner was picked")
-        store.finish_run(race_id, report.status)
+        engine.finish(race_id, report.status)
         return report
     for entry in report.entries:
         await _measure(entry, repo, store.meta(entry.report.run_id or 0) if entry.report else {})
@@ -222,7 +222,7 @@ async def run_race(
             ("decided_by", report.decided_by or ""),
         ):
             store.set_meta(race_id, key, value)
-    store.finish_run(race_id, report.status)
+    engine.finish(race_id, report.status)
     return report
 
 

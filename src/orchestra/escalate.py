@@ -201,12 +201,12 @@ async def run_escalation(
         return report
 
     store = engine.store
-    report.escalation_id = ladder_id = store.start_run(f"escalate:{mode_name}")
+    report.escalation_id = ladder_id = engine.open_run(f"escalate:{mode_name}")
     for key, value in (("mode", mode_name), ("task", task), ("cwd", str(cwd)), ("start", start)):
         store.set_meta(ladder_id, key, value)
 
     if "plan" in mode.steps and not await _shared_plan(engine, report, mode, cwd, emit):
-        store.finish_run(ladder_id, report.status)
+        engine.finish(ladder_id, report.status)
         return report
 
     hint = ""
@@ -246,5 +246,5 @@ async def run_escalation(
             break
         emit(f"escalate: {tier} failed — {headline(rung)}")
         hint = failure_log(rung)
-    store.finish_run(ladder_id, report.status)
+    engine.finish(ladder_id, report.status)
     return report

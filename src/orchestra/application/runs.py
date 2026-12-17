@@ -13,7 +13,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from orchestra import autoroute, batch, escalate, estimate, race, service
+from orchestra import autoroute, batch, escalate, estimate, events, race, service
 from orchestra.application.interaction import Restricted
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.env import DEPTH_VAR, current_depth
@@ -54,6 +54,15 @@ class Hooks:
     repair_note: RepairNote | None = None
     #: Entered around each batch task (index from 1), e.g. to tag its output.
     task_scope: Callable[[int], AbstractContextManager[None]] = field(default=_no_scope)
+    #: Typed events of the operation (``orchestra.events.Envelope``), as they happen.
+    on_event: Callable[[events.Envelope], None] | None = None
+    #: The operation's id in those events; a new one when ``None``.
+    operation_id: str | None = None
+
+    def publisher(self) -> events.Publish:
+        if self.on_event is None:
+            return events.no_events
+        return events.Operation(self.on_event, self.operation_id).publish
 
     def deciding(self) -> Decider:
         if self.decider is None:
@@ -109,6 +118,7 @@ def _engine(
         strategy=strategy,
         load=load,
         decider=decider,
+        on_event=hooks.publisher(),
     )
 
 
@@ -240,7 +250,7 @@ async def run_batch(
         engine = _engine(settings, store, hooks, decider, strategy, load=ProviderLoad())
 
         async def run_one(index: int, item: batch.BatchTask) -> RunReport:
-            with hooks.task_scope(index):
+            with hooks.task_scope(index), events.in_task(index):
                 return await engine.run(item.mode or mode, item.task, cwd, dry_run=dry_run)
 
         return await batch.run_batch(tasks, run_one, parallel=parallel, emit=hooks.emit)

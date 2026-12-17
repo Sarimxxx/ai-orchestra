@@ -26,6 +26,17 @@ from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
 from orchestra.core.state import PARENT_KEY, StateStore
+from orchestra.events import (
+    Activity,
+    Line,
+    ObservedDecider,
+    Payload,
+    Publish,
+    RunFinished,
+    RunStarted,
+    StepChanged,
+    no_events,
+)
 from orchestra.modes.common import checked
 from orchestra.modes.decisions import ApprovePlan as ApprovePlan  # noqa: PLC0414 - re-export
 from orchestra.modes.decisions import (
@@ -152,6 +163,7 @@ class RunEngine:
         approve_plan: ApprovePlan | None = None,
         repair_note: RepairNote | None = None,
         decider: Decider | None = None,
+        on_event: Publish = no_events,
     ) -> None:
         self.settings = settings
         self.providers = providers
@@ -160,7 +172,10 @@ class RunEngine:
         if decider is not None and (confirm or approve_plan or repair_note):
             raise ValueError("pass either a decider or the callbacks, not both")
         #: Where a person takes part: confirmations, the plan gate, repair notes.
-        self.decider: Decider = decider or CallbackDecider(confirm, approve_plan, repair_note)
+        #: Typed events for a window or an MCP client (``orchestra.events``).
+        self.on_event = on_event
+        base = decider or CallbackDecider(confirm, approve_plan, repair_note)
+        self.decider: Decider = ObservedDecider.around(base, self._publish)
         self.strategy = strategy
         #: Shared by parallel runs: busy providers rank lower, see ``routing.load``.
         self.load = load
@@ -257,9 +272,7 @@ class RunEngine:
                 if await has_uncommitted_changes(repo):
                     report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
             return report
-        run_id = self.store.start_run(f"run:{mode_name}")
-        if parent is not None:
-            self.store.set_meta(run_id, PARENT_KEY, str(parent))
+        run_id = self.open_run(f"run:{mode_name}", parent=parent)
         meta = {
             "mode": mode_name,
             "task": task,
@@ -275,7 +288,7 @@ class RunEngine:
             self.store.set_meta(run_id, "hint", hint)
         if plan is not None and "plan" in mode.steps:
             self.store.set_meta(run_id, "plan", plan.model_dump_json())
-            self.store.set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
+            self._set_step(run_id, mode.steps.index("plan"), "plan", "done", "shared plan")
         if plan is not None and self.decider.gates_plan:
             # a shared plan passed the gate once, under the race or ladder (plan_only)
             self.store.set_meta(run_id, "plan.approved", "1")
@@ -304,6 +317,7 @@ class RunEngine:
         with contextlib.suppress(Exception):
             if self.store.run_status(run_id) == "running":
                 self.store.close_run(run_id, "failed")
+                self._publish(RunFinished(run_id, "failed"))
 
     async def resume(self, run_id: int) -> RunReport:
         meta = self.store.meta(run_id)
@@ -403,10 +417,33 @@ class RunEngine:
         configured = [list(command) for command in self.settings.verify.commands]
         return configured or await detect_commands(workspace_path, repo)
 
+    def _publish(self, payload: Payload) -> None:
+        """Hand an event to the host; a failing host never breaks the run."""
+        with contextlib.suppress(Exception):
+            self.on_event(payload)
+
+    def open_run(self, mode_label: str, *, parent: int | None = None) -> int:
+        """Record a new run (``run:``, ``race:`` or ``escalate:``) and announce it."""
+        run_id = self.store.start_run(mode_label)
+        if parent is not None:
+            self.store.set_meta(run_id, PARENT_KEY, str(parent))
+        self._publish(RunStarted(run_id, mode_label, parent))
+        return run_id
+
+    def finish(self, run_id: int, status: str) -> None:
+        """Record a run's final status and announce it."""
+        self.store.finish_run(run_id, status)
+        self._publish(RunFinished(run_id, status))
+
+    def _set_step(self, run_id: int, idx: int, kind: str, status: str, detail: str = "") -> None:
+        self.store.set_step(run_id, idx, kind, status, detail)
+        self._publish(StepChanged(run_id, idx, kind, status, detail))
+
     def _say(self, ctx: _Context, line: str) -> None:
         """A progress line: on the terminal and in the run's log (``orchestra logs``)."""
         self.emit(line)
         self.store.add_event(ctx.run_id, line)
+        self._publish(Line(ctx.run_id, line))
 
     def _tee_progress(self, run_id: int) -> progress.ProgressFn:
         """Agent activity goes on to the terminal as before and into the run's log."""
@@ -416,6 +453,7 @@ class RunEngine:
             if outer is not None:
                 outer(who, text)
             self.store.add_event(run_id, f"    {who}: {progress.clean(text, 200)}")
+            self._publish(Activity(run_id, who, text))
 
         return report
 
@@ -462,6 +500,7 @@ class RunEngine:
         report.notes.append("cancelled by 'orchestra cancel'; the worktree is kept for --resume")
         self._say(ctx, "cancelled")  # before the status: `logs --follow` stops on it
         self.store.mark_cancelled(ctx.run_id)
+        self._publish(RunFinished(ctx.run_id, "cancelled"))
         return report
 
     async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:
@@ -476,11 +515,11 @@ class RunEngine:
             # resumed with --approve-plan past a plan nobody approved (audit R7)
             index = ctx.mode.steps.index("plan")
             ok, detail = await self._plan(ctx, start=ctx.plan)
-            self.store.set_step(ctx.run_id, index, "plan", "done" if ok else "failed", detail)
+            self._set_step(ctx.run_id, index, "plan", "done" if ok else "failed", detail)
             if not ok:
                 report.steps.append(StepLog("plan", "failed", detail))
                 report.plan, report.status = ctx.plan, "failed"
-                self.store.finish_run(ctx.run_id, "failed")
+                self.finish(ctx.run_id, "failed")
                 return report
         done = {idx for idx, _kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
         total = len(ctx.mode.steps)
@@ -490,12 +529,12 @@ class RunEngine:
                 report.steps.append(StepLog(kind, "done", "(checkpoint)"))
                 continue
             self._say(ctx, f"[{idx + 1}/{total}] {kind} …")
-            self.store.set_step(ctx.run_id, idx, kind, "running")
+            self._set_step(ctx.run_id, idx, kind, "running")
             try:
                 ok, detail = await self._step(kind, ctx, report)
             except OrchestraError as exc:
                 ok, detail = False, str(exc)
-            self.store.set_step(ctx.run_id, idx, kind, "done" if ok else "failed", detail[:2000])
+            self._set_step(ctx.run_id, idx, kind, "done" if ok else "failed", detail[:2000])
             report.steps.append(StepLog(kind, "done" if ok else "failed", detail))
             self._say(
                 ctx, f"[{idx + 1}/{total}] {kind}: {'ok' if ok else 'FAILED'} — {detail[:200]}"
@@ -515,7 +554,7 @@ class RunEngine:
         if ok and ctx.workspace is not None:
             ok = await self._commit(ctx, report)
         report.status = "done" if ok else "failed"
-        self.store.finish_run(ctx.run_id, report.status)
+        self.finish(ctx.run_id, report.status)
         return report
 
     async def _step(self, kind: str, ctx: _Context, report: RunReport) -> tuple[bool, str]:

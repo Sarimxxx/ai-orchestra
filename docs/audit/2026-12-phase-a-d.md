@@ -108,8 +108,8 @@ search; multi-repository tasks.
 
 | ID | P | Lead | Why it matters | Next step |
 |---|---|---|---|---|
-| G1 | P1 | OpenAI: since December 2026 ChatGPT and Codex share one quota pool | Codex runs from ai-orchestra spend the same allowance as the user's own ChatGPT chats | verify at help.openai.com; then default a Codex reserve like `claude_reserve` (user decision) |
-| G2 | P1 | Antigravity: Pro/Ultra can spend purchased AI credits ($0.01 each) when the quota runs out | silent paid overflow, against invariant 2 | verify; make a credit balance block the pool (today `doctor` only warns) |
+| G1 | P1 | OpenAI: since December 2026 ChatGPT and Codex share one quota pool | Codex runs from ai-orchestra spend the same allowance as the user's own ChatGPT chats | decided 2026-12-17: `routing.codex_reserve = 0.40` (user file only, like `claude_reserve`) |
+| G2 | P1 | Antigravity: Pro/Ultra can spend purchased AI credits ($0.01 each) when the quota runs out | silent paid overflow, against invariant 2 | decided 2026-12-17: per-vendor `allow_paid`, off by default; while off, paid-credit signals block the pool (fails closed if unreadable); ADR 0002 addendum |
 | G3 | P1 | Anthropic: plan (May 2026) to bill `claude -p`/Agent SDK from a separate credit pool, paused on 2026-06-15 | if re-enabled, headless runs stop using the subscription | verify; `doctor` should detect and say so |
 | G4 | P1 | Worktrees lack untracked files (`.env`) and share ports/test databases | parallel verification fails for infrastructure reasons, which triggers needless escalation | declarative worktree setup (copy list, setup hook) — candidate for phase G |
 | G5 | P2 | Parallel branches all start from the same `main` | the second merged branch may conflict or break the build | rebase + re-verify queue before merge — candidate for phase G/H |
@@ -131,7 +131,7 @@ child environment.
 |---|---|---|---|---|
 | G7 | P1 | Antigravity Additional Terms allow the unmodified `agy` as a tool/subagent (`agy -p`, headless, ACP) and forbid using its entitlements or OAuth outside the official runtime | the clearest written permission for our design (invariants 3, 6) | verify the text; cite it in ADR 0011 |
 | G8 | P1 | Anthropic Help Center: third-party tools should prefer an API key or linked billing; tools must not "route third-party traffic against subscription limits" | the vendor with the most ambiguous position for subscription orchestration | verify; README note: personal local use of the user's own `claude`, never a service for others; every vendor can be turned off |
-| G9 | P1 | Copilot CLI `--max-ai-credits <n>` ends a run at a credit ceiling (**checked locally** in `copilot --help`) | a hard per-run cap instead of only reading usage after the fact | pass a cap from config to every Copilot task (next to G2) |
+| G9 | P1 | Copilot CLI `--max-ai-credits <n>` ends a run at a credit ceiling (**checked locally** in `copilot --help`) | a hard per-run cap instead of only reading usage after the fact | decided 2026-12-17: optional `max_ai_credits` for Copilot (user file only) → `--max-ai-credits`; off by default because it counts the plan's credits too |
 | G10 | P2 | Competitors isolate in a VM/container (OpenHands, Cursor, Codex cloud, GitHub) | a worktree separates files, not network, processes or credentials | candidate for phase G: Windows Sandbox / container backend |
 | G11 | P2 | Vibe Kanban measured no gain from an o3 critic on SWE-bench and more variance | the cross-vendor critic must be proven, not assumed | phase H benchmark: arms with and without the critic |
 | G12 | P2 | Conductor already ships an MCP server for its orchestrator | MCP alone (phase F) is no differentiator | phase E/F: design the window as a race/review cockpit (contenders, tests, diff, critic verdict, quota) and tie MCP to issue/CI → verified PR |

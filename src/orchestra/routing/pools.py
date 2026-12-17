@@ -5,12 +5,14 @@
 | burn      | the weekly window resets soon with quota left: use it or lose it     |
 | normal    | nothing special                                                      |
 | save      | a window is getting full or the week is being spent faster than time |
-| blocked   | a window is (nearly) exhausted, or the Claude reserve is reached     |
+| blocked   | a window is (nearly) exhausted, a reserve is reached, or the account |
+|           | could overflow into paid credits while paid usage is off             |
 | unknown   | no data yet — usable, but ranked a little lower                      |
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -46,14 +48,26 @@ def assess(  # noqa: PLR0911 - one return per state reads best
     *,
     reserve: float = 0.0,
     budget: float | None = None,
+    allow_paid: bool = False,
+    paid: Sequence[str] = (),
     now: datetime | None = None,
 ) -> PoolView:
     """Classify one pool.
 
     ``reserve`` keeps that share of the 5-hour window untouched; ``budget`` is the share of
-    *every* window the orchestrator may use (``[providers.<name>] budget``).
+    *every* window the orchestrator may use (``[providers.<name>] budget``). ``paid`` are
+    the CLI's signs that the account can overflow into paid credits; they block the pool
+    unless ``allow_paid``. With ``allow_paid`` an exhausted window does not block either:
+    the CLI's own paid overflow takes over (the user's budget and reserve still apply).
     """
     now = now or datetime.now(UTC)
+    if paid and not allow_paid:
+        return PoolView(
+            provider,
+            pool,
+            "blocked",
+            f"{'; '.join(paid)} — paid usage is off (allow_paid = true turns it on)",
+        )
     if snapshot is None:
         return PoolView(provider, pool, "unknown", "no quota data yet")
     five, week = (_rolled_over(_window(snapshot, kind), now) for kind in ("5h", "weekly"))
@@ -70,13 +84,9 @@ def assess(  # noqa: PLR0911 - one return per state reads best
         for window in (_rolled_over(w, now) for w in snapshot.windows if w.kind == "other")
         if window is not None
     ]
-    limit = routing.block_at if budget is None else min(routing.block_at, budget)
-    for label, window in (("5-hour", five), ("weekly", week), *(("other", w) for w in others)):
-        if window and window.used_fraction is not None and window.used_fraction >= limit:
-            reason = f"{label} window {window.used_fraction:.0%} used"
-            if limit < routing.block_at:
-                reason += f"; budget {limit:.0%}"
-            return view("blocked", reason, window.resets_at)
+    windows = (("5-hour", five), ("weekly", week), *(("other", w) for w in others))
+    if full := _exhausted(routing, budget, allow_paid, windows):
+        return view(*full)
     if reserve > 0 and used_5h is not None and used_5h >= 1.0 - reserve:
         resets = five.resets_at if five else None
         return view(
@@ -99,6 +109,25 @@ def assess(  # noqa: PLR0911 - one return per state reads best
         if used is not None and used >= routing.save_at:
             return view("save", f"{label} window {used:.0%} used")
     return view("normal", "plenty left")
+
+
+def _exhausted(
+    routing: Routing,
+    budget: float | None,
+    allow_paid: bool,
+    windows: Sequence[tuple[str, QuotaWindow | None]],
+) -> tuple[PoolState, str, datetime | None] | None:
+    """The state of a pool with a (nearly) exhausted window, or ``None``."""
+    limit = routing.block_at if budget is None else min(routing.block_at, budget)
+    for label, window in windows:
+        if window and window.used_fraction is not None and window.used_fraction >= limit:
+            reason = f"{label} window {window.used_fraction:.0%} used"
+            if limit < routing.block_at:  # the user's own budget: paid usage never tops it up
+                return "blocked", f"{reason}; budget {limit:.0%}", window.resets_at
+            if allow_paid:
+                return "save", f"{reason}; paid usage allowed", window.resets_at
+            return "blocked", reason, window.resets_at
+    return None
 
 
 def _rolled_over(window: QuotaWindow | None, now: datetime) -> QuotaWindow | None:

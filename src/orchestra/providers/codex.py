@@ -301,15 +301,13 @@ def _included_usage_exhausted(response: dict[str, Any], limits: dict[str, Any]) 
 
 
 def overage_warnings(response: dict[str, Any]) -> list[str]:
-    """Signals that paid credits could be spent once the included quota runs out."""
+    """Signals that paid credits could be spent once the included quota runs out. (A
+    reached spend control is no such sign: it stops spending, so it is not listed.)"""
     limits = as_dict(response.get("rateLimits"))
     credit_info = as_dict(limits.get("credits"))
-    warnings = []
     if credit_info.get("hasCredits") or credit_info.get("unlimited"):
-        warnings.append("Codex workspace has purchasable credits enabled (paid overflow)")
-    if limits.get("spendControlReached"):
-        warnings.append("Codex workspace spend control reached")
-    return warnings
+        return ["Codex workspace has purchasable credits enabled (paid overflow)"]
+    return []
 
 
 def parse_catalog(text: str) -> list[ModelInfo]:

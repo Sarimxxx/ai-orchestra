@@ -32,7 +32,17 @@ from orchestra.core.errors import ConfigError
 USER_FILE_NAME = "config.toml"
 PROJECT_FILE_NAME = ".orchestra.toml"
 #: Keys a repository must not control: which programs run and which paid models unlock.
-_USER_ONLY_PROVIDER_KEYS = ("executable", "blocked_models", "allowed_models", "plan", "budget")
+_USER_ONLY_PROVIDER_KEYS = (
+    "executable",
+    "blocked_models",
+    "allowed_models",
+    "plan",
+    "budget",
+    "allow_paid",
+    "max_ai_credits",
+)
+#: Routing keys that decide how much of the user's own quota is spent: user file only.
+_USER_ONLY_ROUTING_KEYS = ("claude_reserve", "codex_reserve")
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
@@ -64,6 +74,14 @@ class ProviderSettings(_Section):
     #: Share of every quota window the orchestrator may use (a small free pool can be
     #: kept mostly for the user's own work); beyond it the pool is blocked, never topped up.
     budget: float | None = Field(default=None, gt=0.0, le=1.0)
+    #: May this CLI spend money beyond the plan (Claude extra usage, Codex credits, Google
+    #: AI credits, Copilot additional paid usage)? Off: a pool whose account can overflow
+    #: into paid credits is blocked, and an exhausted pool waits for its reset. On: an
+    #: exhausted pool stays usable and the CLI's own paid overflow takes over (ADR 0002).
+    allow_paid: bool = False
+    #: Copilot only: ``--max-ai-credits`` for every task, a hard ceiling per task that
+    #: counts all AI credits (the plan's included ones too). ``None``: no ceiling.
+    max_ai_credits: float | None = Field(default=None, gt=0.0)
 
 
 class ClaudeCodeSettings(ProviderSettings):
@@ -183,6 +201,8 @@ class Routing(_Section):
     #: Share of Claude's 5-hour window kept for the user's own work; Claude is not used as
     #: a worker/scout/member beyond 1 - reserve (the conductor session shares this pool).
     claude_reserve: float = Field(default=0.40, ge=0.0, le=1.0)
+    #: The same for Codex: its quota is shared with the user's ChatGPT (audit G1).
+    codex_reserve: float = Field(default=0.40, ge=0.0, le=1.0)
     #: A pool is *blocked* at this used fraction of any window, *save* from ``save_at``.
     block_at: float = Field(default=0.95, gt=0.0, le=1.0)
     save_at: float = Field(default=0.75, gt=0.0, le=1.0)
@@ -309,6 +329,9 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     # verify: it must not redefine workflows (e.g. turn off isolation or the critic) or
     # choose what gets executed.
     found = [key for key in ("state_dir", "profiles", "profile", "modes", "verify") if key in layer]
+    routing = layer.get("routing")
+    if isinstance(routing, Mapping):
+        found += [f"routing.{key}" for key in _USER_ONLY_ROUTING_KEYS if key in routing]
     providers = layer.get("providers")
     if isinstance(providers, Mapping):
         # Turning on the human relay makes runs wait for a person: the user decides that.

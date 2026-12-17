@@ -102,7 +102,8 @@ def test_codex_weekly_in_primary_is_classified_by_duration() -> None:
 
 def test_codex_overage_warnings() -> None:
     response = {"rateLimits": {"credits": {"hasCredits": True}, "spendControlReached": True}}
-    assert len(overage_warnings(response)) == 2
+    assert len(overage_warnings(response)) == 1  # a reached spend control stops spending
+    assert overage_warnings({"rateLimits": {"spendControlReached": True}}) == []
 
 
 def test_codex_catalog_lists_only_visible_models() -> None:

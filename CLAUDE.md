@@ -12,7 +12,7 @@ inputs are in `docs/research/` (AI-generated — treat as leads, verify before r
 
 ## Invariants (never break; see ADRs)
 1. Own logins only (ADR 0011): paid or free plans, local models, or keys kept in the CLI's own store; child env comes from `core/env.py` allowlist (strips `*_API_KEY`); no `claude --bare`, no `codex --oss`, no API-key login for claude/codex/agy.
-2. No paid overflow: never route to models outside the plan (e.g. Fable on Claude Pro); park until reset instead.
+2. No paid overflow by default: never route to models outside the plan (e.g. Fable on Claude Pro); park until reset instead. Paid usage only when the user sets `allow_paid = true` for that vendor in the user config (ADR 0002 addendum).
 3. Zero credential custody: never read, store or pass tokens, keys, keyrings or `auth.json`; never call private endpoints.
 4. Whole tasks, not a proxy: each CLI runs its own agent loop; we never execute model tool calls.
 5. One account per vendor; failover only across vendors.

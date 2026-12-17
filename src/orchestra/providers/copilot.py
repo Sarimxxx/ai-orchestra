@@ -133,6 +133,8 @@ class Copilot(Provider):
         args += ["--model", request.model or self.default_model or AUTO_MODEL]
         if request.effort:
             args += ["--reasoning-effort", request.effort]
+        if self.settings.max_ai_credits is not None:  # the user's ceiling per task (G9)
+            args += ["--max-ai-credits", f"{self.settings.max_ai_credits:g}"]
         for tool in READ_ONLY_TOOLS:
             args += ["--available-tools", tool]
         for kind in READ_ONLY_DENY:

@@ -33,6 +33,14 @@ All notable changes to this project are documented here. The format follows
   are touched; branches of successful runs (results you may still merge) only with
   `--branches`; running runs never.
 
+### Changed — paid usage is opt-in per vendor (audit G1, G2, G9)
+- `[providers.<name>] allow_paid` (default `false`, user file only): while off, a pool whose
+  account can overflow into paid credits is blocked (Codex credits, Google AI credits);
+  when on, an exhausted pool stays usable and the CLI's own paid overflow takes over.
+- `routing.codex_reserve = 0.40` keeps part of Codex for your own ChatGPT work; both
+  reserves may only be set in the user config now.
+- `[providers.copilot] max_ai_credits`: an optional hard ceiling per Copilot task.
+
 ### Changed — a shared Python API for the window and the MCP server (audit A.4)
 - `orchestra.application`: `Project` (settings come from the chosen folder), the run
   operations (`run`, `resume`, `estimate_run`, `run_race`, `run_escalation`, `run_batch`),

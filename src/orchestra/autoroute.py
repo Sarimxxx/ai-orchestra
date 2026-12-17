@@ -31,7 +31,9 @@ async def pool_views(
     for view in await service.collect_quota(providers, store):
         if view.snapshot is None:
             continue
-        views[(view.provider, view.snapshot.pool)] = service.assess_pool(settings, view.snapshot)
+        views[(view.provider, view.snapshot.pool)] = service.assess_pool(
+            settings, view.snapshot, paid=view.paid
+        )
     return views
 
 

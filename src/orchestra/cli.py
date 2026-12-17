@@ -959,6 +959,7 @@ INIT_TEMPLATE = """\
 [routing]
 strategy = "balanced"          # balanced | quality | economy | speed | burn | free-first
 claude_reserve = 0.40          # share of Claude's 5-hour window kept for you
+codex_reserve = 0.40           # the same for Codex (shared with your ChatGPT)
 # block_at = 0.95              # pool counts as exhausted at this used fraction
 # save_at = 0.75               # ... and is spared from this fraction on
 # measure_cost = true          # learn real cost per model from quota deltas
@@ -988,6 +989,10 @@ synthesizer = "auto"
 
 # [providers.claude_code]
 # blocked_models = ["fable"]   # models billed outside your plan (user file only)
+# allow_paid = false           # true lets this CLI spend paid credits (any provider)
+
+# [providers.copilot]
+# max_ai_credits = 3           # hard ceiling per task; counts the plan's credits too
 
 # [providers.antigravity]
 # plan = "free"                # free | paid | local | key — agy cannot report it (user file only)

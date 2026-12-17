@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -98,6 +98,8 @@ class QuotaView:
     snapshot: QuotaSnapshot | None
     fresh: bool
     error: str | None = None
+    #: Signs that the account can overflow into paid credits (read while paid usage is off).
+    paid: tuple[str, ...] = ()
 
 
 def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
@@ -106,17 +108,27 @@ def _settings_for(settings: Settings, name: ProviderName) -> ProviderSettings:
 
 
 def assess_pool(
-    settings: Settings, snapshot: QuotaSnapshot, *, now: datetime | None = None
+    settings: Settings,
+    snapshot: QuotaSnapshot,
+    *,
+    paid: Sequence[str] = (),
+    now: datetime | None = None,
 ) -> PoolView:
-    """Pool state with the user's limits: Claude's reserve and the provider's budget."""
-    reserve = settings.routing.claude_reserve if snapshot.provider == "claude-code" else 0.0
+    """Pool state with the user's limits: reserves, the provider's budget, paid usage."""
+    reserves = {
+        "claude-code": settings.routing.claude_reserve,
+        "codex": settings.routing.codex_reserve,
+    }
+    section = _settings_for(settings, snapshot.provider)
     return assess(
         snapshot.provider,
         snapshot.pool,
         snapshot,
         settings.routing,
-        reserve=reserve,
-        budget=_settings_for(settings, snapshot.provider).budget,
+        reserve=reserves.get(snapshot.provider, 0.0),
+        budget=section.budget,
+        allow_paid=section.allow_paid,
+        paid=paid,
         now=now,
     )
 
@@ -322,13 +334,17 @@ async def collect_quota(
             return [QuotaView(provider.name, s, fresh=False) for s in cached] or [
                 QuotaView(provider.name, None, fresh=False, error="no data yet — run a task first")
             ]
+        paid: list[str] = []
         try:
-            snapshots = await provider.quota()
+            if provider.settings.allow_paid:
+                snapshots = await provider.quota()
+            else:  # also ask whether paid credits could be spent (audit G2)
+                snapshots, paid = await provider.quota_report()
         except OrchestraError as exc:
             return [QuotaView(provider.name, None, fresh=False, error=str(exc))]
         for snapshot in snapshots:
             store.record_quota(snapshot)
-        return [QuotaView(provider.name, s, fresh=True) for s in snapshots]
+        return [QuotaView(provider.name, s, fresh=True, paid=tuple(paid)) for s in snapshots]
 
     results = await asyncio.gather(*(one(p) for p in providers.values()))
     return [view for views in results for view in views]

@@ -196,8 +196,9 @@ prompt into the chat and save the reply to a file.
 
 ## Principles
 
-- **Subscriptions only.** Child processes never see API keys. Pay-as-you-go overflow (usage
-  credits, workspace credits, AI credits) is never used.
+- **Subscriptions only.** Child processes never see API keys. Paid overflow (usage
+  credits, workspace credits, AI credits) is off for every vendor by default; only
+  `allow_paid = true` for that vendor in your own config turns it on (ADR 0002).
 - **Zero credential custody.** ai-orchestra never reads OAuth tokens or keyrings. The
   official, unmodified binaries handle all authentication.
 - **Whole tasks, not a proxy.** Each CLI runs its own agent loop on a self-contained task.

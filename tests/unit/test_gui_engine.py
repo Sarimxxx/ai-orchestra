@@ -1,0 +1,135 @@
+"""The window's cards against the real run engine: fake agents, real git (phase E)."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestra import events
+from orchestra.application import branches, monitoring
+from orchestra.core.state import StateStore
+from orchestra.gui import views
+from orchestra.gui.host import Context, Host
+from orchestra.modes.run import RunEngine
+from orchestra.providers import Antigravity, Codex
+from tests.unit.test_run import make, repo, settings  # noqa: F401 - repo is a fixture
+
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+def wait_for(condition: Callable[[], Any], timeout: float = 60.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("condition not met in time")
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    return tmp_path / "s.sqlite3"
+
+
+@pytest.fixture
+def host(db: Path) -> Iterator[Host]:
+    def cancel_runs(run_ids: Iterable[int]) -> None:
+        with StateStore(db) as store:
+            for run_id in run_ids:
+                monitoring.request_cancel(store, run_id)
+
+    started = Host(cancel_runs)
+    started.start()
+    yield started
+    started.shutdown(timeout=5)
+
+
+def submit(host: Host, tmp_path: Path, db: Path, repo_path: Path, mode: str) -> str:
+    decider = host.decider.scoped(confirms=True, plan_gate=mode == "auto")
+
+    async def work(ctx: Context) -> dict[str, Any]:
+        providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity, "ok")}
+        with StateStore(db) as store:
+            engine = RunEngine(
+                settings(tmp_path),
+                providers,
+                store,
+                decider=decider,
+                on_event=events.Operation(ctx.on_event, ctx.operation_id).publish,
+            )
+            engine.cancel_poll_s = 0.05
+            return views.run_report(await engine.run(mode, "make f return 2", repo_path))
+
+    return host.submit(mode, "make f return 2", work)
+
+
+def test_a_feature_run_answered_from_cards(
+    host: Host,
+    tmp_path: Path,
+    db: Path,
+    repo: Path,  # noqa: F811
+) -> None:
+    op_id = submit(host, tmp_path, db, repo, "auto")
+    answered: list[str] = []
+
+    def answer_next() -> bool:
+        if host.operation(op_id).status != "running":
+            return True
+        for question in host.decider.questions():
+            choice = "approve" if question["kind"] == "plan" else "yes"
+            if host.decider.answer(question["id"], choice):
+                answered.append(question.get("action", "plan"))
+        return False
+
+    wait_for(answer_next)
+    op = host.operation(op_id)
+    assert op.status == "done", op.result
+    assert answered == ["plan", "edit", "verify", "commit"]
+    assert op.result is not None
+    assert op.result["commit"]
+    kinds = {item["kind"] for item in host.poll(0)["events"]}
+    assert {"run", "step", "activity", "finished"} <= kinds
+    with StateStore(db) as store:
+        sha = asyncio.run(branches.merge(store, op.runs[0], into="main"))
+    assert sha
+    assert (repo / "app.py").read_text(encoding="utf-8").endswith("return 2\n")
+
+
+def test_refusing_the_edit_ends_the_run_untouched(
+    host: Host,
+    tmp_path: Path,
+    db: Path,
+    repo: Path,  # noqa: F811
+) -> None:
+    op_id = submit(host, tmp_path, db, repo, "fix")
+    question = wait_for(host.decider.questions)[0]
+    assert question["action"] == "edit"
+    assert host.decider.answer(question["id"], "no")
+    wait_for(lambda: host.operation(op_id).status != "running")
+    op = host.operation(op_id)
+    assert op.result is not None
+    assert op.result["commit"] is None
+    assert op.result["status"] != "done"
+
+
+def test_cancel_while_a_card_waits(
+    host: Host,
+    tmp_path: Path,
+    db: Path,
+    repo: Path,  # noqa: F811
+) -> None:
+    op_id = submit(host, tmp_path, db, repo, "fix")
+    wait_for(host.decider.questions)
+    assert host.cancel(op_id)
+    wait_for(lambda: host.operation(op_id).status != "running")
+    assert host.operation(op_id).status == "cancelled"
+    assert host.decider.questions() == []
+    with StateStore(db) as store:
+        assert store.run_status(host.operation(op_id).runs[0]) == "cancelled"

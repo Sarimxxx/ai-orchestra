@@ -117,13 +117,19 @@ def _exhausted(
     allow_paid: bool,
     windows: Sequence[tuple[str, QuotaWindow | None]],
 ) -> tuple[PoolState, str, datetime | None] | None:
-    """The state of a pool with a (nearly) exhausted window, or ``None``."""
-    limit = routing.block_at if budget is None else min(routing.block_at, budget)
-    for label, window in windows:
-        if window and window.used_fraction is not None and window.used_fraction >= limit:
+    """The state of a pool with a (nearly) exhausted window, or ``None``.
+
+    The user's budget is checked on its own, before anything else, so neither paid usage
+    nor any ``block_at`` value can lift it."""
+    used = [(label, w) for label, w in windows if w is not None and w.used_fraction is not None]
+    if budget is not None:
+        for label, window in used:
+            if window.used_fraction is not None and window.used_fraction >= budget:
+                reason = f"{label} window {window.used_fraction:.0%} used; budget {budget:.0%}"
+                return "blocked", reason, window.resets_at
+    for label, window in used:
+        if window.used_fraction is not None and window.used_fraction >= routing.block_at:
             reason = f"{label} window {window.used_fraction:.0%} used"
-            if limit < routing.block_at:  # the user's own budget: paid usage never tops it up
-                return "blocked", f"{reason}; budget {limit:.0%}", window.resets_at
             if allow_paid:
                 return "save", f"{reason}; paid usage allowed", window.resets_at
             return "blocked", reason, window.resets_at

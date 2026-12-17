@@ -42,7 +42,7 @@ _USER_ONLY_PROVIDER_KEYS = (
     "max_ai_credits",
 )
 #: Routing keys that decide how much of the user's own quota is spent: user file only.
-_USER_ONLY_ROUTING_KEYS = ("claude_reserve", "codex_reserve")
+_USER_ONLY_ROUTING_KEYS = ("claude_reserve", "codex_reserve", "block_at")
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]

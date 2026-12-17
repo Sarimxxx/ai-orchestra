@@ -38,5 +38,6 @@ user's choice per vendor, never the default (audit G2, G9).
   `--max-ai-credits` to every task as a hard ceiling; it counts all AI credits, the
   plan's included ones too, so it is off unless the user sets it.
 - `routing.codex_reserve = 0.40` keeps part of Codex for the user's own ChatGPT work, as
-  `claude_reserve` does for Claude (audit G1). Both reserves are user file only now, so a
-  repository cannot lower them.
+  `claude_reserve` does for Claude (audit G1). Both reserves and `routing.block_at` are
+  user file only now, so a repository cannot lower them or push pools to exhaustion; the
+  user's `budget` is checked on its own, so no `block_at` value can lift it.

@@ -48,6 +48,10 @@ def test_paid_usage_never_tops_up_the_users_budget_or_reserve() -> None:
         "codex", "p", snap("codex", 0.6), Routing(), budget=0.5, allow_paid=True, now=NOW
     )
     assert budget.state == "blocked" and "budget 50%" in budget.reason
+    # a lower block_at (once settable by a repository) must not lift the budget either
+    low = Routing(block_at=0.3)
+    lifted = assess("codex", "p", snap("codex", 0.6), low, budget=0.5, allow_paid=True, now=NOW)
+    assert lifted.state == "blocked" and "budget 50%" in lifted.reason
     reserve = assess(
         "codex", "p", snap("codex", 0.7), Routing(), reserve=0.4, allow_paid=True, now=NOW
     )
@@ -80,6 +84,7 @@ def test_paid_usage_and_reserves_are_user_file_only(tmp_path: Path) -> None:
         "[providers.copilot]\nmax_ai_credits = 5\n",
         "[routing]\ncodex_reserve = 0\n",
         "[routing]\nclaude_reserve = 0\n",
+        "[routing]\nblock_at = 1.0\n",
     ):
         (project / ".orchestra.toml").write_text(text, encoding="utf-8")
         with pytest.raises(ConfigError, match="only be set in the user config"):

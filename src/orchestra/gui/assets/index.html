@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-orchestra</title>
+<style>{{STYLE}}</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">ai-orchestra <span id="version" class="muted"></span></div>
+  <div class="project">
+    <span id="project-name" class="chip" data-i18n="no_project"></span>
+    <button id="choose" type="button" data-i18n="choose_folder"></button>
+  </div>
+  <button id="lang" type="button" class="ghost" title="Language">EN / RU</button>
+</header>
+
+<main class="layout">
+  <section class="work">
+    <div class="panel">
+      <label for="task" class="label" data-i18n="task_label"></label>
+      <textarea id="task" rows="4" spellcheck="false"></textarea>
+      <div class="actions">
+        <button type="button" class="action" data-kind="ask" data-i18n="ask"></button>
+        <button type="button" class="action" data-kind="council" data-i18n="council"></button>
+        <button type="button" class="action" data-kind="review" data-i18n="review"></button>
+        <button type="button" class="action primary" data-kind="fix" data-i18n="fix"></button>
+        <button type="button" class="action primary" data-kind="feature" data-i18n="feature"></button>
+      </div>
+      <div class="options">
+        <label><input id="opt-confirm" type="checkbox" checked> <span data-i18n="opt_confirm"></span></label>
+        <label><input id="opt-plan" type="checkbox" checked> <span data-i18n="opt_plan"></span></label>
+      </div>
+      <p class="hint muted" data-i18n="hint_kinds"></p>
+    </div>
+    <div id="ops"></div>
+  </section>
+
+  <aside class="side">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 data-i18n="limits"></h2>
+        <button id="refresh-pools" type="button" class="ghost" data-i18n="refresh"></button>
+      </div>
+      <div id="pools" class="muted" data-i18n="loading"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h2 data-i18n="history"></h2>
+        <button id="refresh-history" type="button" class="ghost" data-i18n="refresh"></button>
+      </div>
+      <div id="history"></div>
+    </div>
+  </aside>
+</main>
+
+<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true">
+  <div class="drawer-box">
+    <div class="panel-head">
+      <h2 id="drawer-title"></h2>
+      <button id="drawer-close" type="button" class="ghost" data-i18n="close"></button>
+    </div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="alert"></div>
+<script>{{SCRIPT}}</script>
+</body>
+</html>

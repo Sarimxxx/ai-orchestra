@@ -35,6 +35,7 @@ from orchestra import (
     service,
 )
 from orchestra.application import runs as app_runs
+from orchestra.application import status as app_status
 from orchestra.application.projects import Project
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
@@ -54,7 +55,6 @@ from orchestra.modes.run import PlanDecision, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
-from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
 from orchestra.schemas import Plan
@@ -275,6 +275,17 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         "--adopt", action="store_true", help="no AGENTS.md yet: move CLAUDE.md's text into it"
     )
 
+    window = commands.add_parser(
+        "app", help='open the window (needs: pip install "ai-orchestra[app]")'
+    )
+    window.add_argument("--cwd", type=Path, help="project folder to open (default: none)")
+    window.add_argument(
+        "--self-check",
+        action="store_true",
+        help="open the window hidden, check that its page reaches Python, and close it",
+    )
+    window.add_argument("--debug", action="store_true", help="allow the browser dev tools")
+
     past = commands.add_parser("history", help="past runs: status, agents, cost and branches")
     past.add_argument("run_id", nargs="?", type=_positive_int, help="show one run in detail")
     past.add_argument("--limit", type=_positive_int, default=20, help="runs to list")
@@ -454,20 +465,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    settings = _loaded(args).settings
-    providers = service.build_providers(settings)
-    with service.open_store(settings) as store:
-        views = asyncio.run(service.collect_quota(providers, store))
-    states: dict[tuple[str, str], PoolView] = {}
-    for view in views:
-        if view.snapshot is not None:
-            states[(view.provider, view.snapshot.pool)] = service.assess_pool(
-                settings, view.snapshot, paid=view.paid
-            )
+    found = asyncio.run(app_status.pools(_loaded(args).settings))
     if args.json:
         rows = []
-        for v in views:
-            state = states.get((v.provider, v.snapshot.pool)) if v.snapshot else None
+        for v, state in ((row.view, row.state) for row in found):
             rows.append(
                 {
                     "provider": v.provider,
@@ -480,11 +481,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
             )
         _print_json(rows)
         return 0
-    for view in views:
-        if view.snapshot is None:
+    for row in found:
+        view, state = row.view, row.state
+        if view.snapshot is None or state is None:
             print(f"{view.provider:<12} {view.error}")
             continue
-        state = states[(view.provider, view.snapshot.pool)]
         age = "" if view.fresh else f" (as of {service.humanize_ago(view.snapshot.observed_at)})"
         print(f"{view.provider:<12} [{state.state:<7}] {service.describe(view.snapshot)}{age}")
     return 0
@@ -1649,6 +1650,22 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_app(args: argparse.Namespace) -> int:
+    from orchestra.gui import window  # noqa: PLC0415 - the window is optional
+
+    reached = window.open_window(
+        project=args.cwd.resolve() if args.cwd else None,
+        profile=args.profile,
+        lang=i18n.current(),
+        self_check=args.self_check,
+        debug=args.debug,
+    )
+    if args.self_check:
+        print("window self-check: " + ("ok" if reached else "the page did not reach Python"))
+        return 0 if reached else 1
+    return 0
+
+
 def _cmd_clean(args: argparse.Namespace) -> int:
     if args.older_than < 0:
         raise OrchestraError("--older-than must be 0 or more days")
@@ -2011,6 +2028,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handlers = {
         "paths": lambda: _cmd_paths(args),
+        "app": lambda: _cmd_app(args),
         "doctor": lambda: _cmd_doctor(args),
         "status": lambda: _cmd_status(args),
         "ask": lambda: _cmd_ask(args),

@@ -428,15 +428,18 @@ class StateStore:
             (run_id, datetime.now(UTC).timestamp(), line[:EVENT_MAX_CHARS]),
         )
 
-    def events(self, run_ids: Sequence[int], *, after: int = 0) -> list[RunEvent]:
-        """Progress lines of these runs with an id above ``after``, oldest first."""
+    def events(
+        self, run_ids: Sequence[int], *, after: int = 0, limit: int | None = None
+    ) -> list[RunEvent]:
+        """Progress lines of these runs with an id above ``after``, oldest first; at most
+        ``limit`` of them when given."""
         if not run_ids:
             return []
         marks = ", ".join("?" * len(run_ids))
         rows = self._db.execute(
             f"SELECT id, run_id, at, line FROM run_events "  # noqa: S608 - only "?" marks
-            f"WHERE run_id IN ({marks}) AND id > ? ORDER BY id",
-            (*run_ids, after),
+            f"WHERE run_id IN ({marks}) AND id > ? ORDER BY id LIMIT ?",
+            (*run_ids, after, -1 if limit is None else limit),
         ).fetchall()
         return [
             RunEvent(

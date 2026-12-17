@@ -684,15 +684,16 @@ def test_cli_plan_prompt(
 
 def test_cli_approve_plan_checks(capsys: pytest.CaptureFixture[str]) -> None:
     from orchestra import cli
+    from orchestra.application import runs as app_runs
 
-    args = argparse.Namespace(approve_plan=False)
-    assert cli._plan_gate(args) == {}
-    args.approve_plan = True
-    assert set(cli._plan_gate(args)) == {"approve_plan", "repair_note"}
-    assert set(cli._plan_gate(args, notes=False)) == {"approve_plan"}
+    hooks = cli._hooks(argparse.Namespace(approve_plan=False, confirm=False), print)
+    assert hooks.approve_plan is None and hooks.repair_note is None and hooks.confirm is None
+    hooks = cli._hooks(argparse.Namespace(approve_plan=True, confirm=True), print)
+    assert hooks.approve_plan is cli._ask_plan and hooks.repair_note is cli._ask_repair_note
+    assert hooks.confirm is cli._ask_yes
     with pytest.raises(OrchestraError, match="needs a mode with a plan step"):
-        cli._check_plan_step(Settings(), "fix")
-    cli._check_plan_step(Settings(), "auto")
+        app_runs.check_plan_step(Settings(), "fix")
+    app_runs.check_plan_step(Settings(), "auto")
     assert main(["run", "--approve-plan", "--task", "a", "--task", "b"]) != 0
     assert "--approve-plan works with one task" in capsys.readouterr().err
     assert main(["run", "--approve-plan", "--mode", "docs", "write docs"]) != 0

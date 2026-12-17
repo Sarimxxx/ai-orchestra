@@ -11,7 +11,7 @@ import shlex
 import signal
 import sys
 import tempfile
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import timedelta
@@ -34,6 +34,8 @@ from orchestra import (
     runctl,
     service,
 )
+from orchestra.application import runs as app_runs
+from orchestra.application.projects import Project
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
@@ -41,18 +43,17 @@ from orchestra.bench.runner import BenchRunner
 from orchestra.bench.session import load_results, run_session, self_check
 from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select
 from orchestra.core import config, owner, paths, progress, terminal
-from orchestra.core.env import DEPTH_VAR, current_depth
+from orchestra.core.env import current_depth
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import RunSummary as StateRunSummary
 from orchestra.core.state import StateStore
 from orchestra.modes.council import CouncilResult
 from orchestra.modes.pipelines import all_modes, get_mode
 from orchestra.modes.review import ReviewReport, git_diff
-from orchestra.modes.run import PlanDecision, RunEngine, RunReport
+from orchestra.modes.run import PlanDecision, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access
 from orchestra.providers.registry import PROVIDER_TYPES
-from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
@@ -1076,84 +1077,70 @@ def _ask_repair_note(round_no: int, limit: int) -> str:
     return input(i18n.t("repair_note", round=round_no, limit=limit)).strip()
 
 
-def _plan_gate(args: argparse.Namespace, *, notes: bool = True) -> dict[str, Any]:
-    """``RunEngine`` keyword arguments for ``--approve-plan`` (none without it).
-
-    ``notes=False`` for a race: its racers repair at the same time, so one terminal
-    cannot ask each of them for a note."""
-    if not args.approve_plan:
-        return {}
-    gate: dict[str, Any] = {"approve_plan": _ask_plan}
-    if notes:
-        gate["repair_note"] = _ask_repair_note
-    return gate
-
-
-def _check_plan_step(settings: config.Settings, mode_name: str) -> None:
-    if "plan" not in get_mode(settings, mode_name).steps:
-        raise OrchestraError(
-            f"--approve-plan needs a mode with a plan step; mode {mode_name!r} has none "
-            "(try --mode auto or --mode refactor)"
-        )
-
-
 def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
     if args.resume is not None:
         raise OrchestraError("--estimate plans a new run; it cannot be combined with --resume")
-    mode = get_mode(settings, args.mode)
-    providers = service.build_providers(settings)
+    get_mode(settings, args.mode)
     _say_routing(args)
-    with service.open_store(settings) as store:
-        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
-        engine = RunEngine(settings, providers, store, strategy=args.strategy)
-        roles = engine.pick_roles(router, mode)
-        calls = estimate.mode_calls(mode, roles, settings.verify)
-        notes = estimate.handoff_note(roles, settings.verify) if calls else []
-        found = estimate.build(f"run --mode {args.mode}", calls, store, router.pools, notes=notes)
+    found = asyncio.run(app_runs.estimate_run(settings, args.mode, strategy=args.strategy))
     return _show_estimate(args, found)
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    loaded = config.load_config(
-        profile=args.profile, overrides=_run_overrides(args), cwd=_project_dir(args)
+def _project(args: argparse.Namespace) -> Project:
+    """The project of a run-like command: ``--cwd`` or the current directory."""
+    return Project.at(args.cwd, profile=args.profile)
+
+
+def _hooks(args: argparse.Namespace, emit: Callable[[str], None]) -> app_runs.Hooks:
+    """How a person takes part on this terminal (``--confirm``, ``--approve-plan``)."""
+    return app_runs.Hooks(
+        emit=emit,
+        confirm=_ask_yes if getattr(args, "confirm", False) else None,
+        approve_plan=_ask_plan if getattr(args, "approve_plan", False) else None,
+        repair_note=_ask_repair_note if getattr(args, "approve_plan", False) else None,
+        task_scope=_tagged,
     )
-    settings = loaded.settings
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    project = _project(args)
+    settings = project.settings(_run_overrides(args))
     if args.race and args.escalate:
         raise OrchestraError("--race cannot be combined with --escalate")
     if args.race:
-        return _run_race(args, settings)
+        return _run_race(args, settings, project)
     if args.escalate:
-        return _run_escalate(args, settings)
+        return _run_escalate(args, settings, project)
     if args.tasks or args.parallel is not None:
-        return _run_many(args, settings, _run_tasks(args))
+        return _run_many(args, settings, _run_tasks(args), project)
     if args.estimate:
         return _estimate_run(args, settings)
     if args.approve_plan and args.resume is None:
-        _check_plan_step(settings, args.mode)
-    providers = service.build_providers(settings)
-    cwd = (args.cwd or Path.cwd()).resolve()
+        app_runs.check_plan_step(settings, args.mode)
 
     def emit(line: str) -> None:
         if not args.json:
             print(line, file=sys.stderr)
 
-    with service.open_store(settings) as store, _live_progress(args):
-        engine = RunEngine(
-            settings,
-            providers,
-            store,
-            emit=emit,
-            confirm=_ask_yes if args.confirm else None,
-            strategy=args.strategy,
-            **_plan_gate(args),
-        )
+    hooks = _hooks(args, emit)
+    with _live_progress(args):
         if args.resume is not None:
-            report = asyncio.run(engine.resume(args.resume))
+            report = asyncio.run(
+                app_runs.resume(settings, args.resume, hooks=hooks, strategy=args.strategy)
+            )
         else:
-            task = _read_prompt(args.task).strip()
-            if not task:
-                raise OrchestraError("empty task")
-            report = asyncio.run(engine.run(args.mode, task, cwd, dry_run=args.dry_run))
+            task = _read_prompt(args.task)
+            report = asyncio.run(
+                app_runs.run(
+                    settings,
+                    args.mode,
+                    task,
+                    project.root,
+                    hooks=hooks,
+                    strategy=args.strategy,
+                    dry_run=args.dry_run,
+                )
+            )
     if args.json:
         _print_json(
             {
@@ -1203,7 +1190,7 @@ def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
     return tasks
 
 
-def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
+def _run_race(args: argparse.Namespace, settings: config.Settings, project: Project) -> int:
     for flag, used in (
         ("--resume", args.resume is not None),
         ("--estimate", args.estimate),
@@ -1215,30 +1202,25 @@ def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
     racers = roles.parse_roles(args.race)
     race.check_racers(racers)
     if args.approve_plan:
-        _check_plan_step(settings, args.mode)
-    task = _read_prompt(args.task).strip()
-    if not task:
-        raise OrchestraError("empty task")
-    providers = service.build_providers(settings)
-    cwd = (args.cwd or Path.cwd()).resolve()
+        app_runs.check_plan_step(settings, args.mode)
+    task = _read_prompt(args.task)
 
     def emit(line: str) -> None:
         if not args.json:
             print(_task_tag.get() + line, file=sys.stderr)
 
-    with service.open_store(settings) as store, _live_progress(args):
-        engine = RunEngine(
-            settings,
-            providers,
-            store,
-            emit=emit,
-            strategy=args.strategy,
-            load=ProviderLoad(),
-            **_plan_gate(args, notes=False),
-        )
-
+    with _live_progress(args):
         found = asyncio.run(
-            race.run_race(engine, args.mode, task, cwd, racers, dry_run=args.dry_run, emit=emit)
+            app_runs.run_race(
+                settings,
+                args.mode,
+                task,
+                project.root,
+                racers,
+                hooks=_hooks(args, emit),
+                strategy=args.strategy,
+                dry_run=args.dry_run,
+            )
         )
     if args.json:
         _print_json(_race_json(found))
@@ -1247,7 +1229,7 @@ def _run_race(args: argparse.Namespace, settings: config.Settings) -> int:
     return 0 if found.status in ("done", "dry-run") else 1
 
 
-def _run_escalate(args: argparse.Namespace, settings: config.Settings) -> int:
+def _run_escalate(args: argparse.Namespace, settings: config.Settings, project: Project) -> int:
     for flag, used in (
         ("--resume", args.resume is not None),
         ("--estimate", args.estimate),
@@ -1257,30 +1239,24 @@ def _run_escalate(args: argparse.Namespace, settings: config.Settings) -> int:
         if used:
             raise OrchestraError(f"--escalate cannot be combined with {flag}")
     if args.approve_plan:
-        _check_plan_step(settings, args.mode)
-    task = _read_prompt(args.task).strip()
-    if not task:
-        raise OrchestraError("empty task")
-    providers = service.build_providers(settings)
-    cwd = (args.cwd or Path.cwd()).resolve()
+        app_runs.check_plan_step(settings, args.mode)
+    task = _read_prompt(args.task)
 
     def emit(line: str) -> None:
         if not args.json:
             print(line, file=sys.stderr)
 
-    with service.open_store(settings) as store, _live_progress(args):
-        engine = RunEngine(
-            settings, providers, store, emit=emit, strategy=args.strategy, **_plan_gate(args)
-        )
+    with _live_progress(args):
         found = asyncio.run(
-            escalate.run_escalation(
-                engine,
+            app_runs.run_escalation(
+                settings,
                 args.mode,
                 task,
-                cwd,
+                project.root,
                 start=args.escalate_from,
+                hooks=_hooks(args, emit),
+                strategy=args.strategy,
                 dry_run=args.dry_run,
-                emit=emit,
             )
         )
     if args.json:
@@ -1410,11 +1386,10 @@ def _print_race(found: race.RaceReport) -> None:
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
-    settings = config.load_config(
-        profile=args.profile, overrides=_run_overrides(args), cwd=_project_dir(args)
-    ).settings
+    project = _project(args)
+    settings = project.settings(_run_overrides(args))
     tasks = batch.load_tasks(args.file, modes=sorted(all_modes(settings)))
-    return _run_many(args, settings, tasks)
+    return _run_many(args, settings, tasks, project)
 
 
 #: ``#k`` of the batch task the current asyncio task works for (prefixes its output).
@@ -1434,30 +1409,29 @@ def _tagged(index: int) -> Generator[None]:
 
 
 def _run_many(
-    args: argparse.Namespace, settings: config.Settings, tasks: list[batch.BatchTask]
+    args: argparse.Namespace,
+    settings: config.Settings,
+    tasks: list[batch.BatchTask],
+    project: Project,
 ) -> int:
-    parallel = args.parallel or 1
-    for task in tasks:  # unknown modes fail before anything starts
-        get_mode(settings, task.mode or args.mode)
-    providers = service.build_providers(settings)
-    cwd = (args.cwd or Path.cwd()).resolve()
-
     def emit(line: str) -> None:
         if not args.json:
             print(_task_tag.get() + line, file=sys.stderr)
 
-    with service.open_store(settings) as store, _live_progress(args):
-        engine = RunEngine(
-            settings, providers, store, emit=emit, strategy=args.strategy, load=ProviderLoad()
+    with _live_progress(args):
+        found = asyncio.run(
+            app_runs.run_batch(
+                settings,
+                tasks,
+                args.mode,
+                project.root,
+                parallel=args.parallel or 1,
+                hooks=app_runs.Hooks(emit=emit, task_scope=_tagged),
+                strategy=args.strategy,
+                dry_run=args.dry_run,
+                command=args.command,
+            )
         )
-
-        async def run_one(index: int, task: batch.BatchTask) -> RunReport:
-            with _tagged(index):
-                return await engine.run(
-                    task.mode or args.mode, task.task, cwd, dry_run=args.dry_run
-                )
-
-        found = asyncio.run(batch.run_batch(tasks, run_one, parallel=parallel, emit=emit))
     if args.json:
         _print_json([_outcome_json(outcome) for outcome in found.outcomes])
     else:
@@ -2022,13 +1996,8 @@ def _spawns_agents(args: argparse.Namespace) -> bool:
 
 
 def _refuse_nested(args: argparse.Namespace) -> None:
-    depth = current_depth()
-    if depth > 0 and _spawns_agents(args):
-        raise OrchestraError(
-            f"'{args.command}' was called from inside an agent that ai-orchestra itself "
-            f"launched ({DEPTH_VAR}={depth}); nested runs are refused so a plugin cannot "
-            "recurse or spend quota twice. Run it from your own terminal or host session."
-        )
+    if current_depth() > 0 and _spawns_agents(args):
+        app_runs.refuse_nested(args.command)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

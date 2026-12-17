@@ -113,3 +113,24 @@ search; multi-repository tasks.
 | G4 | P1 | Worktrees lack untracked files (`.env`) and share ports/test databases | parallel verification fails for infrastructure reasons, which triggers needless escalation | declarative worktree setup (copy list, setup hook) — candidate for phase G |
 | G5 | P2 | Parallel branches all start from the same `main` | the second merged branch may conflict or break the build | rebase + re-verify queue before merge — candidate for phase G/H |
 | G6 | P2 | Public benchmark against single agents on standard suites | the only external proof of value | phase H |
+
+## Competitors and terms (ChatGPT deep research, 2026-12-17) — leads, not yet verified
+
+Agrees with the Gemini report on what is ours alone: routing by the remaining quota of
+several subscriptions with no paid overflow, handoff of a stuck task to another vendor,
+a race decided by tests (blind judge only on a tie), escalation only after failed checks,
+and the verify-first chain with a cross-vendor critic. Closest products now: Conductor
+(Mac, has its own MCP server), OpenHands Agent Canvas, Nimbalyst (successor of Crystal),
+OpenCode, crystl, Vibe Kanban; Cursor 2.0 runs up to 8 agents on one prompt but picks no
+winner by tests. Already covered here: `ANTHROPIC_API_KEY` taking precedence over the
+subscription login — `core/env.py` strips `ANTHROPIC_*` and every `*API_KEY*` from the
+child environment.
+
+| ID | P | Lead | Why it matters | Next step |
+|---|---|---|---|---|
+| G7 | P1 | Antigravity Additional Terms allow the unmodified `agy` as a tool/subagent (`agy -p`, headless, ACP) and forbid using its entitlements or OAuth outside the official runtime | the clearest written permission for our design (invariants 3, 6) | verify the text; cite it in ADR 0011 |
+| G8 | P1 | Anthropic Help Center: third-party tools should prefer an API key or linked billing; tools must not "route third-party traffic against subscription limits" | the vendor with the most ambiguous position for subscription orchestration | verify; README note: personal local use of the user's own `claude`, never a service for others; every vendor can be turned off |
+| G9 | P1 | Copilot CLI `--max-ai-credits <n>` ends a run at a credit ceiling (**checked locally** in `copilot --help`) | a hard per-run cap instead of only reading usage after the fact | pass a cap from config to every Copilot task (next to G2) |
+| G10 | P2 | Competitors isolate in a VM/container (OpenHands, Cursor, Codex cloud, GitHub) | a worktree separates files, not network, processes or credentials | candidate for phase G: Windows Sandbox / container backend |
+| G11 | P2 | Vibe Kanban measured no gain from an o3 critic on SWE-bench and more variance | the cross-vendor critic must be proven, not assumed | phase H benchmark: arms with and without the critic |
+| G12 | P2 | Conductor already ships an MCP server for its orchestrator | MCP alone (phase F) is no differentiator | phase E/F: design the window as a race/review cockpit (contenders, tests, diff, critic verdict, quota) and tie MCP to issue/CI → verified PR |

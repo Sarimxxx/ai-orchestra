@@ -10,6 +10,8 @@ gave up. Cheap tasks stay cheap; hard ones still get a strong model.
   critic. A failed rung's branch is kept for inspection.
 * The next rung's worker sees the failure log of the rung below (``PREVIOUS-ATTEMPT``):
   failed steps, notes and the tail of the test log.
+* A rung whose finished work needs a person's yes (``orchestra.guard``) ends the ladder:
+  ``--resume`` of that run asks again.
 * A tier with no agent left (blocked pools, nothing new) is skipped with a note; the
   ladder never routes outside the plan (no paid overflow).
 """
@@ -161,6 +163,21 @@ def _record(engine: RunEngine, ladder_id: int, rung: Rung) -> None:
         store.set_meta(ladder_id, "winner.tier", rung.tier)
 
 
+def _stops(engine: RunEngine, report: EscalationReport, rung: Rung, emit: Emit) -> bool:
+    """Whether a rung that did not pass ends the ladder instead of handing it up."""
+    if engine.store.cancel_requested(report.escalation_id or 0):
+        report.cancelled = True
+        report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
+        emit("escalate: cancelled")
+        return True
+    if rung.report is not None and rung.report.held:
+        # the work is finished and waits for a person: a stronger agent is no answer
+        report.notes += rung.report.notes
+        emit(f"escalate: {rung.tier} stopped — {headline(rung)}")
+        return True
+    return False
+
+
 async def run_escalation(
     engine: RunEngine,
     mode_name: str,
@@ -239,10 +256,7 @@ async def run_escalation(
         if rung.passed:
             emit(f"escalate: {tier} passed")
             break
-        if store.cancel_requested(ladder_id):
-            report.cancelled = True
-            report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
-            emit("escalate: cancelled")
+        if _stops(engine, report, rung, emit):
             break
         emit(f"escalate: {tier} failed — {headline(rung)}")
         hint = failure_log(rung)

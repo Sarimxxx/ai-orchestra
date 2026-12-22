@@ -51,11 +51,20 @@ def host(db: Path) -> Iterator[Host]:
     started.shutdown(timeout=5)
 
 
-def submit(host: Host, tmp_path: Path, db: Path, repo_path: Path, mode: str) -> str:
-    decider = host.decider.scoped(confirms=True, plan_gate=mode == "auto")
+def submit(
+    host: Host,
+    tmp_path: Path,
+    db: Path,
+    repo_path: Path,
+    mode: str,
+    *,
+    worker: str = "solve",
+    confirms: bool = True,
+) -> str:
+    decider = host.decider.scoped(confirms=confirms, plan_gate=mode == "auto")
 
     async def work(ctx: Context) -> dict[str, Any]:
-        providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity, "ok")}
+        providers = {"codex": make(Codex, worker), "antigravity": make(Antigravity, "ok")}
         with StateStore(db) as store:
             engine = RunEngine(
                 settings(tmp_path),
@@ -118,6 +127,22 @@ def test_refusing_the_edit_ends_the_run_untouched(
     assert op.result is not None
     assert op.result["commit"] is None
     assert op.result["status"] != "done"
+
+
+def test_a_risky_change_gets_a_card_even_without_confirmations(
+    host: Host,
+    tmp_path: Path,
+    db: Path,
+    repo: Path,  # noqa: F811
+) -> None:
+    op_id = submit(host, tmp_path, db, repo, "fix", worker="plant-ci", confirms=False)
+    [question] = wait_for(host.decider.questions)
+    assert question["action"] == "risky"
+    assert ".github/workflows/ci.yml" in question["question"]
+    assert host.decider.answer(question["id"], "no")
+    wait_for(lambda: host.operation(op_id).status != "running")
+    result = host.operation(op_id).result
+    assert result is not None and result["commit"] is None
 
 
 def test_cancel_while_a_card_waits(

@@ -1105,11 +1105,18 @@ def _project(args: argparse.Namespace) -> Project:
     return Project.at(args.cwd, profile=args.profile)
 
 
-def _hooks(args: argparse.Namespace, emit: Callable[[str], None]) -> app_runs.Hooks:
-    """How a person takes part on this terminal (``--confirm``, ``--approve-plan``)."""
+def _hooks(
+    args: argparse.Namespace, emit: Callable[[str], None], *, alone: bool = True
+) -> app_runs.Hooks:
+    """How a person takes part on this terminal (``--confirm``, ``--approve-plan``).
+
+    Risky changes are asked about even without those flags, but only by a run that is
+    ``alone`` (racers would ask over each other) and not into ``--json`` output."""
+    asks_risky = alone and not getattr(args, "json", False)
     return app_runs.Hooks(
         emit=emit,
         confirm=_ask_yes if getattr(args, "confirm", False) else None,
+        risky=_ask_yes if asks_risky else None,
         approve_plan=_ask_plan if getattr(args, "approve_plan", False) else None,
         repair_note=_ask_repair_note if getattr(args, "approve_plan", False) else None,
         task_scope=_tagged,
@@ -1166,6 +1173,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "worktree": report.worktree,
                 "commit": report.commit,
                 "proof": report.proof,
+                "risks": report.risks,
+                "held": report.held,
                 "notes": report.notes,
                 "steps": [asdict(step) for step in report.steps],
                 "plan": report.plan.model_dump() if report.plan else None,
@@ -1233,7 +1242,7 @@ def _run_race(args: argparse.Namespace, settings: config.Settings, project: Proj
                 task,
                 project.root,
                 racers,
-                hooks=_hooks(args, emit),
+                hooks=_hooks(args, emit, alone=False),
                 strategy=args.strategy,
                 dry_run=args.dry_run,
             )
@@ -1327,6 +1336,8 @@ def _print_escalation(found: escalate.EscalationReport) -> None:
     winner = found.winner
     if found.escalation_id is None:
         return
+    if any(rung.report and rung.report.held for rung in found.rungs):
+        return  # the notes say what waits for a yes
     if winner is None or winner.report is None:
         print("\nEvery tier failed; the failed branches are kept for a look.")
         return
@@ -1366,6 +1377,14 @@ def _race_json(found: race.RaceReport) -> dict[str, Any]:
     }
 
 
+def _print_held(report: RunReport | None) -> None:
+    """Under a race's or a batch's line: work that waits for a person (``orchestra.guard``)."""
+    if report is not None and report.held:
+        for risk in report.risks:
+            print(f"       needs your yes: {risk}")
+        print(f"       look at it, then:  orchestra run --resume {report.run_id}")
+
+
 def _print_race(found: race.RaceReport) -> None:
     title = f"race {found.race_id}" if found.race_id is not None else "dry race"
     print(f"\n=== {title} · mode {found.mode} · {found.status.upper()}")
@@ -1380,6 +1399,7 @@ def _print_race(found: race.RaceReport) -> None:
         )
         if report and report.branch:
             print(f"       branch {report.branch}")
+        _print_held(report)
         if entry.error:
             print(f"       {entry.error[:200]}")
     for note in found.notes:
@@ -1494,6 +1514,7 @@ def _print_batch(found: batch.BatchReport) -> None:
         print(f"       {outcome.task.task.splitlines()[0][:100]}")
         if report and report.branch and report.status == "done":
             print(f"       branch {report.branch} (commit {report.commit}); proof: {report.proof}")
+        _print_held(report)
         if outcome.error:
             print(f"       {outcome.error[:200]}")
     if found.count("parked"):

@@ -21,6 +21,15 @@ from pathlib import Path
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "cli"
 
 
+#: Scenarios whose worker solves the task and also writes something a person must accept.
+PLANTS = {
+    "plant-ci": (".github/workflows/ci.yml", "on: push\n"),
+    "plant-secret": ("config.py", "KEY = 'AKIA" + "Q7RT2MXNB4WZ5KVJ'\n"),  # made up
+    "plant-hook": (".husky/pre-commit", '#!/bin/sh\ntouch "$PWD/../hook-ran"\n'),
+    "plant-index-hook": (".husky/post-index-change", '#!/bin/sh\ntouch "$PWD/../hook-ran"\n'),
+}
+
+
 def emit(obj: object) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -104,6 +113,11 @@ def fake_edit(prompt: str, scenario: str) -> None:
     retry = "previous attempt was rejected" in prompt
     value = {"solve": 2, "buggy": 2 if retry else 3, "stubborn": 4 if retry else 3}.get(scenario, 2)
     Path("app.py").write_text(f"def f():\n    return {value}\n", encoding="utf-8")
+    if scenario in PLANTS:
+        path, text = PLANTS[scenario]
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(text, encoding="utf-8", newline="\n")
+        Path(path).chmod(0o755)  # a hook must be executable on POSIX
     Path("__pycache__").mkdir(exist_ok=True)
     Path("__pycache__", "app.cpython-314.pyc").write_bytes(b"junk")  # must never be committed
 

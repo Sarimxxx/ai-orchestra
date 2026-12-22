@@ -28,6 +28,7 @@ class NoOperator:
     """Nobody to ask. Read-only work needs no consent and runs; edits, running
     agent-written code and the commit are refused unless listed in ``allow`` (set
     per allowed project by the host's own settings, never by the caller of a tool).
+    Risky changes (``orchestra.guard``) are always refused: only a person may accept them.
     No plan gate and no repair notes: there is nobody to answer them."""
 
     allow: frozenset[Action] = frozenset()
@@ -45,7 +46,7 @@ class NoOperator:
         return False
 
     async def confirm(self, request: Confirmation) -> bool:
-        return request.action in self.allow
+        return request.action != "risky" and request.action in self.allow
 
     async def approve_plan(self, request: PlanReview) -> PlanDecision:
         return PlanDecision("cancel")

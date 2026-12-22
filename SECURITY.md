@@ -39,6 +39,14 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   and branches are never modified; only the controller commits. The one exception is the
   window's "Merge branch", which you confirm: it merges only into the branch you agreed to,
   only with a clean checkout, undoes a conflict and never pushes.
+- **A guard before the commit** (`guard.py`): new secrets, changes to CI, git hooks and agent
+  or editor settings, and invisible characters are committed only after a person's yes. It
+  finds accidents and simple tricks, not every leak: secrets are known token formats and
+  random text assigned to a key-like name, files over 5 MB are named but not read, and
+  scripts in `package.json` or build files count as code. The critic sees the diff before the
+  guard does.
+- The controller runs git in the worktree with **every hook off**: a relative
+  `core.hooksPath` names files the agent can write.
 - The **window** (`orchestra app`, ADR 0013) opens no port and starts no server. Its page
   may run only its own script (CSP by hash, no network) and shows agent text only as
   plain text, so a crafted answer cannot call the Python bridge.

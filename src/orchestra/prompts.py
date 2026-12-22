@@ -11,9 +11,10 @@ from __future__ import annotations
 import re
 import secrets
 
-# Zero-width characters, bidi controls and other invisible format characters.
-_INVISIBLE = re.compile(
+#: Zero-width characters, bidi controls, fillers and other characters that show nothing.
+INVISIBLE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u00ad"
+    r"\u061c\u115f\u1160\u180e\u3164\uffa0"  # Arabic mark, Hangul fillers, Mongolian separator
     r"\U000e0000-\U000e007f\ufe00-\ufe0f\U000e0100-\U000e01ef]"  # Unicode tags, selectors
 )
 
@@ -26,7 +27,7 @@ DATA_RULE = (
 
 def scrub(text: str) -> str:
     """Remove characters that render as nothing but can smuggle instructions."""
-    return _INVISIBLE.sub("", text)
+    return INVISIBLE.sub("", text)
 
 
 def data_block(label: str, text: str) -> str:

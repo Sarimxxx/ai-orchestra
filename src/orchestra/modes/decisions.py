@@ -2,9 +2,10 @@
 
 The engine awaits a :class:`Decider` at four points: before the worker edits, before
 agent-written code runs (verification), before the commit, and at the plan gate; it
-may also ask for a note before a repair round. Each request names the run and what it
-is about, so a window can show it as a card and send the answer back later, and an MCP
-host can answer it from a policy without a person.
+may also ask for a note before a repair round. A fifth question, ``risky``, comes up only
+when ``orchestra.guard`` finds something in the change that a person must agree to. Each
+request names the run and what it is about, so a window can show it as a card and send the
+answer back later, and an MCP host can answer it from a policy without a person.
 
 ``CallbackDecider`` wraps the older blocking callbacks (the terminal prompts), running
 them on a daemon thread so the event loop, the cancel watcher and parallel runs keep
@@ -25,7 +26,8 @@ from orchestra.schemas import Plan
 _T = TypeVar("_T")
 
 #: What a confirmation is about.
-Action = Literal["edit", "verify", "commit"]
+#: ``risky`` is asked even when ``confirms`` is off, and only a person may say yes to it.
+Action = Literal["edit", "verify", "commit", "risky"]
 
 
 @dataclass(frozen=True)
@@ -43,11 +45,11 @@ class Confirmation:
 
     run_id: int
     action: Action
-    #: The agent that acts (``edit``) or wrote the code (``verify``, ``commit``).
+    #: The agent that acts (``edit``) or wrote the code (the other actions).
     role: str
-    #: The worktree folder (``edit``, ``verify``) or the branch (``commit``).
+    #: The worktree folder (``edit``, ``verify``) or the branch (``commit``, ``risky``).
     target: str
-    #: The question in words, as the terminal asks it.
+    #: The question in words, as the terminal asks it; for ``risky`` it lists the findings.
     question: str
 
 
@@ -72,7 +74,8 @@ class RepairPrompt:
 
 class Decider(Protocol):
     """Answers the engine's questions. The three flags say which points exist at all:
-    a point that is off is passed without asking (today's default with no callback)."""
+    a point that is off is passed without asking (today's default with no callback).
+    ``confirm`` must still answer ``risky`` then: no when there is nobody to ask."""
 
     @property
     def confirms(self) -> bool: ...
@@ -135,6 +138,8 @@ class CallbackDecider:
     on_confirm: Confirm | None = None
     on_plan: ApprovePlan | None = None
     on_repair: RepairNote | None = None
+    #: Asked about risky changes; without it ``on_confirm`` is, and with neither it is a no.
+    on_risky: Confirm | None = None
 
     @property
     def confirms(self) -> bool:
@@ -149,6 +154,9 @@ class CallbackDecider:
         return self.on_repair is not None
 
     async def confirm(self, request: Confirmation) -> bool:
+        if request.action == "risky":
+            ask = self.on_risky or self.on_confirm
+            return ask is not None and await ask_person(ask, request.question)
         return self.on_confirm is None or await ask_person(self.on_confirm, request.question)
 
     async def approve_plan(self, request: PlanReview) -> PlanDecision:

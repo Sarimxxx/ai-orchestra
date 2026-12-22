@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 16: a guard before the commit
+- Before a run commits, `orchestra.guard` checks the exact content. New secrets, changes to CI,
+  git hooks and the settings of agents or editors (`CLAUDE.md`, `.claude/`, `.mcp.json`,
+  `.vscode/` …), invisible or direction-changing characters, and commits ai-orchestra did not
+  make need a person's yes: a question in the terminal (also without `--confirm`) or a card in
+  the window (also with confirmations off).
+- With nobody to ask (`batch`, `--race`, `--json`, no terminal) the run stops before the commit.
+  The worktree stays, and `orchestra run --resume N` asks again. `run --json` has the new fields
+  `risks` and `held`; `--escalate` does not climb to a stronger agent because of it.
+- Files outside the plan, binaries over 1 MB and files over 5 MB (not read) are only noted.
+
+### Security — phase 16
+- The repository's git hooks no longer run in a run's worktree. With a relative
+  `core.hooksPath` (husky) they were files the agent could write, and `post-index-change` ran on
+  the first `git add`, before any question. A pre-commit formatter therefore no longer touches
+  agents' commits; put such checks into `[verify] commands`. Merging still runs your hooks.
+- Text for agents also loses the Arabic letter mark, Hangul fillers and the Mongolian separator.
+
 ### Changed — phase 16: an honest verdict
 - A finished run says what backs its result: `proof` is `tests+review`, `tests`, `review` or
   `none` (ADR 0015). It is shown by `run`, `batch`, `--race`, `--escalate`, `history`, their

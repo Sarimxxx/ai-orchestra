@@ -48,6 +48,9 @@ class Hooks:
     decider: Decider | None = None
     #: Asked before edits, checks and the commit (``run --confirm``).
     confirm: Confirm | None = None
+    #: Asked about risky changes before the commit, also without ``confirm``. Leave it out
+    #: where several runs could ask at once: such a run then stops and can be resumed.
+    risky: Confirm | None = None
     #: The plan gate (``--approve-plan``).
     approve_plan: ApprovePlan | None = None
     #: A person's note before each repair round. Not used by a race: its racers
@@ -67,8 +70,8 @@ class Hooks:
 
     def deciding(self) -> Decider:
         if self.decider is None:
-            return CallbackDecider(self.confirm, self.approve_plan, self.repair_note)
-        if self.confirm or self.approve_plan or self.repair_note:
+            return CallbackDecider(self.confirm, self.approve_plan, self.repair_note, self.risky)
+        if self.confirm or self.approve_plan or self.repair_note or self.risky:
             raise OrchestraError("pass either a decider or the callbacks, not both")
         return self.decider
 

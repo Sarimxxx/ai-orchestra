@@ -128,6 +128,9 @@ flowchart LR
   `review` or `none`. "No test ran" is never shown as a pass, a critic that fails is replaced
   once, and the window asks a second time before it merges work that nothing checked
   ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
+- **Guard.** Secrets, CI files, git hooks, agent settings and invisible characters in a
+  change are committed only after you say yes; with nobody to ask, the run stops and waits
+  for `--resume`.
 - **Handoff.** A worker still stuck after its rounds hands the task, once, to an agent of
   another vendor that sees what went wrong and gets its own rounds (`--no-handoff` to keep
   one worker).

@@ -8,6 +8,8 @@
   vendor that sees the failure (``verify.handoff``); that worker gets its own rounds.
 * ``RunReport.proof`` says what backs a finished run: tests, a review, both or nothing
   (ADR 0015).
+* Before the commit ``orchestra.guard`` checks the exact content: secrets, CI, git hooks,
+  agent settings and invisible characters need a person's yes, else the run stops.
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
   quota pause.
 """
@@ -20,9 +22,9 @@ import json
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
-from orchestra import autoroute, service
+from orchestra import autoroute, guard, service
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import OrchestraError
@@ -40,14 +42,15 @@ from orchestra.events import (
     no_events,
 )
 from orchestra.modes.common import checked
-from orchestra.modes.decisions import ApprovePlan as ApprovePlan  # noqa: PLC0414 - re-export
 from orchestra.modes.decisions import (
+    Action,
     CallbackDecider,
     Confirmation,
     Decider,
     PlanReview,
     RepairPrompt,
 )
+from orchestra.modes.decisions import ApprovePlan as ApprovePlan  # noqa: PLC0414 - re-export
 from orchestra.modes.decisions import Confirm as Confirm  # noqa: PLC0414 - re-export
 from orchestra.modes.decisions import PlanDecision as PlanDecision  # noqa: PLC0414 - re-export
 from orchestra.modes.decisions import RepairNote as RepairNote  # noqa: PLC0414 - re-export
@@ -69,9 +72,11 @@ from orchestra.workspace import (
     detect_commands,
     has_uncommitted_changes,
     head_commit,
+    hook_dirs,
     repo_root,
     slugify,
     tests_vanished,
+    tree_changes,
     verify,
     workspace_diff,
     workspace_tree,
@@ -138,6 +143,10 @@ class RunReport:
     notes: list[str] = field(default_factory=list)
     #: What backs the result; ``None`` unless the run is done and wrote something.
     proof: Proof | None = None
+    #: Findings of ``orchestra.guard`` that need a person's yes, one line each.
+    risks: list[str] = field(default_factory=list)
+    #: Nobody said yes to ``risks``: the work is finished but not committed.
+    held: bool = False
 
 
 @dataclass
@@ -711,10 +720,8 @@ class RunEngine:
                 "Produce the whole revised plan.",
             ]
 
-    async def _confirmed(
-        self, ctx: _Context, action: Literal["edit", "verify", "commit"], target: str, question: str
-    ) -> bool:
-        if not self.decider.confirms:
+    async def _confirmed(self, ctx: _Context, action: Action, target: str, question: str) -> bool:
+        if action != "risky" and not self.decider.confirms:
             return True
         role = str(ctx.roles.get("worker", ""))
         return await self.decider.confirm(Confirmation(ctx.run_id, action, role, target, question))
@@ -1053,6 +1060,58 @@ class RunEngine:
         ]
         return "\n".join(lines)
 
+    async def _guarded(self, ctx: _Context, workspace: Workspace, report: RunReport) -> str | None:
+        """The tree to commit, once nothing in it needs a person's yes or a person gave it;
+        ``None`` stops the run before the commit. A yes is about one tree: if the files
+        changed while the question was open, the new content is checked again."""
+        agreed = None
+        while True:
+            tree = await workspace_tree(workspace)
+            found = await self._guard(ctx, workspace, tree)
+            report.risks = [str(item) for item in found if item.blocks]
+            if not report.risks or tree == agreed:
+                break
+            question = "\n  - ".join(
+                ["This change contains things that only you can accept:", *report.risks]
+            )
+            question += f"\nCommit it to branch {workspace.branch} anyway?"
+            if not await self._confirmed(ctx, "risky", workspace.branch, question):
+                report.held = True
+                for risk in report.risks:  # a batch or a race shows no notes of its runs
+                    self._say(ctx, f"[guard] needs your yes: {risk}")
+                report.notes += [f"needs your yes: {risk}" for risk in report.risks]
+                report.notes.append(
+                    "not committed: nobody accepted the risky changes; they stay in the "
+                    f"worktree, and 'orchestra run --resume {ctx.run_id}' asks again"
+                )
+                return None
+            agreed = tree
+        if report.risks:
+            report.notes += [f"accepted by you: {risk}" for risk in report.risks]
+            self.store.set_meta(ctx.run_id, "guard.accepted", "\n".join(report.risks))
+        outside = [guard.visible(item.path) for item in found if item.rule == "outside-plan"]
+        if outside:
+            more = f" and {len(outside) - 5} more" if len(outside) > 5 else ""
+            report.notes.append(f"files outside the plan: {', '.join(outside[:5])}{more}")
+        report.notes += [
+            f"look at it: {item}"
+            for item in found
+            if not item.blocks and item.rule != "outside-plan"
+        ]
+        return tree
+
+    async def _guard(self, ctx: _Context, workspace: Workspace, tree: str) -> list[guard.Finding]:
+        changes = await tree_changes(workspace, tree)
+        folders = await hook_dirs(workspace.repo)
+        # large files take seconds: a thread keeps the window and the cancel watcher going
+        found = await asyncio.to_thread(guard.check, changes, plan=ctx.plan, hook_dirs=folders)
+        head, _ = await head_commit(workspace)
+        own = self.store.meta(ctx.run_id).get("commit")
+        if head != workspace.base and not (own and head.startswith(own)):
+            # their content may differ from the result: a secret added and removed again
+            found.insert(0, guard.Finding("foreign-commit", workspace.branch))
+        return found
+
     async def _commit(self, ctx: _Context, report: RunReport) -> bool:
         assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
         branch = ctx.workspace.branch
@@ -1064,8 +1123,10 @@ class RunEngine:
         worker = ctx.roles.get("worker")
         stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
         took_over = f" (took over from {stuck})" if stuck else ""
-        # after the question: a person may have edited the worktree while it was open
-        tree = await workspace_tree(ctx.workspace)
+        # after the questions: a person may have edited the worktree while one was open
+        tree = await self._guarded(ctx, ctx.workspace, report)
+        if tree is None:
+            return False
         proof = ctx.proof(tree)
         if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
             report.notes.append("the code changed after the checks passed: they do not count")
@@ -1075,14 +1136,14 @@ class RunEngine:
             f"Run {ctx.run_id}; worker {worker}{took_over}; {critic}.\n"
             f"Proof: {proof}."
         )
-        sha = await commit(ctx.workspace, message)
+        sha = await commit(ctx.workspace, message, tree=tree)
         report.commit = sha
         if sha is None:
             report.notes.append("nothing to commit")
         else:
             self.store.set_meta(ctx.run_id, "commit", sha)
             commit_id, committed = await head_commit(ctx.workspace)
-            if committed != tree:  # a git hook of the repository rewrote the content
+            if committed != tree:  # defence in depth: hooks are off, nothing should differ
                 proof = "none"
                 report.notes.append("the commit differs from the checked code: proof dropped")
             self.store.set_meta(ctx.run_id, "proof.commit", commit_id)

@@ -29,7 +29,8 @@ const I18N = {
     as_of: "cached", steps: "Steps", log: "Log", run: "Run", truncated: "Diff is cut; see all with: {cmd}",
     need_text: "Write the task or question first.", need_project: "Choose a project folder first.",
     confirm_edit: "Let the agent edit files?", confirm_verify: "Run the checks (agent-written code)?",
-    confirm_commit: "Commit the result to the run's branch?", tried: "via {who}",
+    confirm_commit: "Commit the result to the run's branch?",
+    confirm_risky: "Risky change: commit it anyway?", commit_anyway: "Commit anyway", tried: "via {who}",
     status_running: "running", status_done: "done", status_failed: "failed",
     status_cancelled: "cancelled", status_error: "error", paid: "paid credits possible",
     cancel_word: "Cancel",
@@ -59,7 +60,8 @@ const I18N = {
     as_of: "из кэша", steps: "Шаги", log: "Журнал", run: "Запуск", truncated: "Diff обрезан; весь: {cmd}",
     need_text: "Сначала напишите задачу или вопрос.", need_project: "Сначала выберите папку проекта.",
     confirm_edit: "Разрешить агенту править файлы?", confirm_verify: "Запустить проверки (код написан агентом)?",
-    confirm_commit: "Закоммитить результат в ветку запуска?", tried: "через {who}",
+    confirm_commit: "Закоммитить результат в ветку запуска?",
+    confirm_risky: "Рискованное изменение: всё равно закоммитить?", commit_anyway: "Всё равно закоммитить", tried: "через {who}",
     status_running: "идёт", status_done: "готово", status_failed: "не удалось",
     status_cancelled: "отменено", status_error: "ошибка", paid: "возможны платные кредиты",
     cancel_word: "Отмена",
@@ -346,8 +348,11 @@ function questionCard(q) {
   if (q.kind === "confirm") {
     box.append(el("p", {}, el("strong", { text: t("confirm_" + q.action) }), " ",
       el("span", { class: "muted", text: q.role + " · " + q.target })));
+    const risky = q.action === "risky";
+    if (risky) box.append(el("pre", { class: "text", text: q.question }));
     box.append(el("div", { class: "row-actions" },
-      el("button", { type: "button", class: "primary", text: t("yes"), onclick: () => send("yes") }),
+      el("button", { type: "button", class: risky ? "danger" : "primary",
+        text: t(risky ? "commit_anyway" : "yes"), onclick: () => send("yes") }),
       el("button", { type: "button", text: t("no"), onclick: () => send("no") })));
   } else {
     const note = el("textarea", { rows: 2, placeholder: t("revise_note") });

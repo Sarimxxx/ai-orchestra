@@ -21,8 +21,14 @@ from typing import Literal
 
 from orchestra.core.env import build_child_env, strip_proxy_credentials
 from orchestra.core.errors import OrchestraError
-from orchestra.core.process import ProcessResult, ProcessSpec, run_process
+from orchestra.core.process import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    ProcessResult,
+    ProcessSpec,
+    run_process,
+)
 from orchestra.core.resolve import resolve_executable
+from orchestra.guard import Change
 
 MAX_LOG_CHARS = 20_000
 #: Build/test by-products never committed, even in repositories without a .gitignore.
@@ -58,11 +64,37 @@ TOOLCHAIN_VARS = (
 #: Retries of `git worktree add` while another process holds a git lock.
 _LOCK_RETRIES = 3
 _SLUG = re.compile(r"[^a-z0-9]+")
+#: The hooks that ``git add`` and ``git commit`` can fire.
+_HOOK_EVENTS = (
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "post-index-change",
+    "reference-transaction",
+)
+#: What the guard reads: one file at most, and all files together.
+READ_LIMIT = 5 * 1024 * 1024
+READ_TOTAL = 100 * 1024 * 1024
+_SUBMODULE = "160000"
 
 
-async def git(cwd: Path, *args: str, timeout_s: float = 120.0) -> ProcessResult:
+async def git(
+    cwd: Path,
+    *args: str,
+    timeout_s: float = 120.0,
+    stdin: bytes | None = None,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> ProcessResult:
     exe = resolve_executable("git")
-    spec = ProcessSpec(argv=exe.argv(*args), env=build_child_env(), cwd=cwd, timeout_s=timeout_s)
+    spec = ProcessSpec(
+        argv=exe.argv(*args),
+        env=build_child_env(),
+        cwd=cwd,
+        timeout_s=timeout_s,
+        stdin=stdin,
+        max_output_bytes=max_output_bytes,
+    )
     return await run_process(spec)
 
 
@@ -114,19 +146,35 @@ def _same_path(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-async def _wt_git(workspace: Workspace, *args: str) -> str:
-    """git in the worktree with its admin dir pinned and fsmonitor off."""
+async def _wt_run(
+    workspace: Workspace,
+    *args: str,
+    stdin: bytes | None = None,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+) -> ProcessResult:
+    """git in the worktree with its admin dir pinned, fsmonitor off and no git hooks.
+
+    Hooks would run code the agent may have written: ``core.hooksPath`` is often relative
+    (husky), so it names a folder in the worktree, and ``post-index-change`` fires on a
+    plain ``git add``, before anybody was asked. git reads an empty value as the root
+    folder, so the path is a new empty folder. Hooks defined in the config (git 2.54+)
+    ignore that path and are switched off per event."""
     gitdir = workspace.gitdir or await worktree_gitdir(workspace.repo, workspace.path)
-    pinned = (
-        f"--git-dir={gitdir}",
-        f"--work-tree={workspace.path}",
-        "-c",
-        "core.fsmonitor=false",
-    )
-    result = await git(workspace.path, *pinned, *args)
+    with tempfile.TemporaryDirectory(prefix="orchestra-nohooks-") as empty:
+        options = ["core.fsmonitor=false", f"core.hooksPath={empty}"]
+        options += [f"hook.{event}.enabled=false" for event in _HOOK_EVENTS]
+        pinned = [f"--git-dir={gitdir}", f"--work-tree={workspace.path}"]
+        pinned += [part for option in options for part in ("-c", option)]
+        result = await git(
+            workspace.path, *pinned, *args, stdin=stdin, max_output_bytes=max_output_bytes
+        )
     if not result.ok:
         raise OrchestraError(f"git {' '.join(args[:2])} failed: {result.stderr_text.strip()}")
-    return result.stdout_text.strip()
+    return result
+
+
+async def _wt_git(workspace: Workspace, *args: str) -> str:
+    return (await _wt_run(workspace, *args)).stdout_text.strip()
 
 
 async def repo_root(cwd: Path) -> Path:
@@ -185,9 +233,99 @@ async def head_commit(workspace: Workspace) -> tuple[str, str]:
     return commit_id, tree
 
 
-async def commit(workspace: Workspace, message: str) -> str | None:
-    """Commit the worktree's changes; ``None`` if there was nothing to commit."""
-    await _stage(workspace)
+async def tree_changes(workspace: Workspace, tree: str) -> list[Change]:
+    """Every file that differs between the run's base and ``tree``, with its content.
+
+    Straight from git's objects: neither the agent's ``.gitattributes`` nor the user's diff
+    settings can hide a file or change its text."""
+    listed = await _wt_run(
+        workspace, "diff-tree", "-r", "-z", "--raw", "--no-renames", workspace.base, tree
+    )
+    if listed.truncated:  # fail closed: a list cut short would look like a small change
+        raise OrchestraError("the change touches too many files to check")
+    fields = listed.stdout_text.split("\0")
+    entries = [
+        (*meta.lstrip(":").split()[:4], path)
+        for meta, path in zip(fields[::2], fields[1::2], strict=False)
+    ]
+    blobs = [
+        blob
+        for old_mode, new_mode, old, new, _ in entries
+        for mode, blob in ((old_mode, old), (new_mode, new))
+        if mode != _SUBMODULE and blob.strip("0")
+    ]
+    sizes = await _blob_sizes(workspace, blobs)
+    contents = await _read_blobs(workspace, sizes)
+    changes = []
+    for _, new_mode, old, new, path in entries:
+        before = contents.get(old, b"")
+        if not new.strip("0"):
+            changes.append(Change(path, before))
+        elif new_mode == _SUBMODULE:
+            changes.append(Change(path, before, unread="a nested git repository"))
+        elif new in contents:
+            changes.append(Change(path, before, contents[new], sizes[new]))
+        else:
+            size = f"{sizes[new] / (1024 * 1024):.1f} MB"
+            changes.append(Change(path, before, None, sizes[new], f"too large: {size}"))
+    return changes
+
+
+async def _blob_sizes(workspace: Workspace, blobs: Sequence[str]) -> dict[str, int]:
+    if not blobs:
+        return {}
+    wanted = "".join(f"{blob}\n" for blob in dict.fromkeys(blobs)).encode()
+    found = await _wt_run(workspace, "cat-file", "--batch-check", stdin=wanted)
+    sizes = {}
+    for line in found.stdout_text.splitlines():
+        blob, _kind, size = line.split()  # "<id> missing" fails here: a broken repository
+        sizes[blob] = int(size)
+    return sizes
+
+
+async def _read_blobs(workspace: Workspace, sizes: dict[str, int]) -> dict[str, bytes]:
+    """The contents within :data:`READ_LIMIT` and :data:`READ_TOTAL`, smallest first."""
+    chosen, total = [], 0
+    for blob, size in sorted(sizes.items(), key=lambda item: item[1]):
+        if size > READ_LIMIT or total + size > READ_TOTAL:
+            break
+        chosen.append(blob)
+        total += size
+    if not chosen:
+        return {}
+    found = await _wt_run(
+        workspace,
+        "cat-file",
+        "--batch",
+        stdin="".join(f"{blob}\n" for blob in chosen).encode(),
+        max_output_bytes=total + 200 * len(chosen),
+    )
+    contents, at = {}, 0
+    for blob in chosen:  # "<id> blob <size>\n<content>\n" each
+        start = found.stdout.index(b"\n", at) + 1
+        at = start + sizes[blob] + 1
+        contents[blob] = found.stdout[start : at - 1]
+    return contents
+
+
+async def hook_dirs(repo: Path) -> list[str]:
+    """The folder inside the repository that ``core.hooksPath`` names, if any."""
+    found = await git(repo, "config", "--type=path", "--get", "core.hooksPath")
+    value = found.stdout_text.strip()
+    if not value:
+        return []
+    path = Path(os.path.normpath(repo / value))
+    root = Path(os.path.normpath(repo))
+    if path == root or not path.is_relative_to(root):
+        return []
+    return [path.relative_to(root).as_posix()]
+
+
+async def commit(workspace: Workspace, message: str, *, tree: str | None = None) -> str | None:
+    """Commit the worktree's changes; ``None`` if there was nothing to commit. ``tree`` is
+    the content that was agreed to: anything else is refused."""
+    if await workspace_tree(workspace) != tree and tree is not None:
+        raise OrchestraError("the worktree changed just before the commit; nothing was committed")
     if not await _wt_git(workspace, "diff", "--cached", "--name-only"):
         return None
     await _wt_git(workspace, "commit", "-q", "-m", message)

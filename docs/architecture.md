@@ -56,7 +56,11 @@ flowchart TB
 5. Verification commands come only from the user's config or autodetection of root markers;
    tools shipped in the repository are never run. Tests decide; claims count for nothing.
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
-7. Only the controller commits, on the run's branch. The user merges.
+7. `guard.check` looks at the exact tree to be committed, read from git's objects: secrets,
+   CI, git hooks, agent and editor settings, invisible characters and foreign commits need a
+   person's yes (`risky`), else the run stops with its worktree kept (`RunReport.held`).
+   Only that tree is committed. Then only the controller commits, on the run's branch, with
+   every git hook off. The user merges.
 8. A finished run records `proof` in `run_meta`: `tests+review`, `tests`, `review` or `none`
    (ADR 0015). Only evidence about the final code counts; `branches.merge` refuses `none`
    unless the person agreed to exactly that.
@@ -70,11 +74,13 @@ a repair round. Each request carries the run id and what it is about (action, ro
 or branch; the plan with its revision number), so a window can show it as a card and answer
 later, and a late answer to an older plan can be told apart. Three flags (`confirms`,
 `gates_plan`, `takes_notes`) say which points exist; a point that is off is passed.
+The exception is `confirm` with the action `risky` (a finding of `guard.py`): it is asked
+whatever `confirms` says, and without a person the answer is no.
 
 | Decider | Used by | Behaviour |
 |---|---|---|
-| `CallbackDecider` | CLI (`--confirm`, `--approve-plan`) | Wraps the blocking terminal prompts and runs them on a daemon thread (`ask_person`), so the cancel watcher and parallel runs keep going; a `None` callback turns its point off. |
-| `NoOperator(allow)` | MCP write runs (not exposed yet, ADR 0014) | Nobody to ask: read-only work runs; edits, running agent code and the commit are refused unless the host allows them per project; no plan gate, no notes; never waits. |
+| `CallbackDecider` | CLI (`--confirm`, `--approve-plan`) | Wraps the blocking terminal prompts and runs them on a daemon thread (`ask_person`), so the cancel watcher and parallel runs keep going; a `None` callback turns its point off, except `risky`, which is then refused. |
+| `NoOperator(allow)` | MCP write runs (not exposed yet, ADR 0014) | Nobody to ask: read-only work runs; edits, running agent code and the commit are refused unless the host allows them per project, and risky changes always; no plan gate, no notes; never waits. |
 | `Restricted(inner)` | race (no notes), batch (no gate, no notes) | Turns the plan gate or notes off, never confirmations, so batching cannot skip a host policy. |
 
 A cancel (`orchestra cancel`) ends a wait for any decision at once.

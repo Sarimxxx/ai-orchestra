@@ -306,4 +306,4 @@ class Bridge:
                     accept_unproven=accept_unproven is True,
                 )
 
-        return {"commit": self._host.call(go(), READ_TIMEOUT_S)}
+        return {"commit": self._host.call(go(), READ_TIMEOUT_S, finish=True)}

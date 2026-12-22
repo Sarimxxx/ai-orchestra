@@ -59,6 +59,7 @@ flowchart TB
    file names) and written back from git before every check (`workspace.put_back`).
    If green checks follow an edit of older tests or runner settings (`originals.find`), they
    run again in a clean worktree with the originals (`workspace.mixed_tree`, `base_copy`).
+   pytest starts through `pytest_run.wrap`, which counts the results outside the worktree.
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
    Before a critic of another vendor sees the diff, new secrets in it need a person's yes
    (`_may_not_show`, per content and critic), else the run stops as in step 7. So does a

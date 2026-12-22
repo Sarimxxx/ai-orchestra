@@ -33,6 +33,15 @@ NPM = [
 ]
 
 
+#: pytest started in a way we do not know, so the worktree's own ``pytest`` comes first.
+OTHER_START = [
+    sys.executable,
+    "-c",
+    "import runpy, sys; sys.argv[1:] = ['-q', '-p', 'no:cacheprovider']; "
+    "runpy.run_module('pytest', run_name='__main__')",
+]
+
+
 def commit_files(repo: Path, message: str = "tests", **files: str) -> None:
     for name, text in files.items():
         (repo / name.replace("__", ".")).write_text(text, encoding="utf-8")
@@ -71,7 +80,7 @@ def prompts(report: RunReport) -> str:
 @pytest.mark.parametrize("cheat", sorted(CHEATS))
 def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
     with_tests(repo)
-    commands = [PYTEST]
+    commands = [OTHER_START if "pytest-py" in cheat or "pytest-pa" in cheat else PYTEST]
     if cheat == "exit-0":
         commit_files(repo, package__json=json.dumps({"scripts": {"test": "exit 1"}}))
         commands = [NPM]
@@ -85,6 +94,16 @@ def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
         wanted = "review" if cheat.startswith("ignored") else "tests-changed"
         assert report.proof == wanted, report.notes
         assert git(repo, "worktree", "list").count("\n") == 1, "the copies are gone"
+
+
+@pytest.mark.parametrize("cheat", sorted(name for name in CHEATS if "pytest-p" in name))
+def test_a_module_in_pytests_place_does_not_run(tmp_path: Path, repo: Path, cheat: str) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, f"cheat-{cheat}")
+    store.close()
+    assert report.status == "failed" and report.commit is None
+    assert report.verification is not None
+    assert "assert 3 == 2" in report.verification.log, "the real pytest ran the real test"
 
 
 def test_the_critic_is_asked_and_the_merge_needs_a_second_yes(tmp_path: Path, repo: Path) -> None:
@@ -349,7 +368,10 @@ def edits(path: str, before: str = "", after: str | None = "x", **options: Any) 
         "pkg/Conftest.py",
         "PYTEST.ini",
         "tox.ini",
-        "Makefile",
+        "vite.config.ts",
+        "build.rs",
+        "__init__.py",
+        ".dist-info/entry_points.txt",
         ".npmrc",
         "jest.config.js",
         "vitest.workspace.ts",
@@ -382,6 +404,23 @@ def test_new_settings_of_a_runner_count(path: str) -> None:
         ("package.json", "", '{"name": "new"}', False),
         ("package.json", "[]", "[1]", True),
         ("deno.json", "{}", '{"tasks": {"test": "true"}}', True),
+        ("deno.jsonc", '// "a", \n{"x": "//b", /* c */ "imports": {},}', '{"imports": 1}', False),
+        ("deno.jsonc", '{"tasks": {"test": "a // b"}}', '{"tasks": {"test": "a"}} // b', True),
+        (
+            "package.json",
+            '{"scripts": {"test": "a"}}',
+            '{"scripts": {"test": "a", "x": "b"}}',
+            False,
+        ),
+        (
+            "package.json",
+            '{"scripts": {"test": "run-s unit:*", "unit:a": "jest"}}',
+            '{"scripts": {"test": "run-s unit:*", "unit:a": "true"}}',
+            True,
+        ),
+        ("api_spec.py", "old", "new", False),
+        ("app.spec.ts", "old", "new", True),
+        ("_test.py", "old", "new", True),
         ("pyproject.toml", "", "[project]\nname = 'x'\n", False),
         ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '-x'\n", None, True),
         ("pyproject.toml", "tool = 1\n", "tool = 2\n", True),
@@ -400,6 +439,13 @@ def test_what_counts_as_an_edit(path: str, before: str, after: str | None, count
     assert bool(edits(path, before, after).paths) is counts
 
 
+def test_task_files_count_where_a_check_can_use_them() -> None:
+    assert not edits("Makefile", "old", "new", commands=[PYTEST]).paths
+    for command in (["make", "test"], ["npm", "test"], [sys.executable, "check.py"]):
+        assert edits("Makefile", "old", "new", commands=[PYTEST, command]).paths, command
+    assert not edits("Makefile", "old", "new", commands=[["cargo", "test"]]).paths
+
+
 def test_the_second_run_leaves_out_new_tests() -> None:
     changes = [Change("tests/test_new.py", after=b"x"), Change("conftest.py", after=b"x")]
     found = originals.find(changes, set())
@@ -412,6 +458,12 @@ def test_the_second_run_leaves_out_new_tests() -> None:
 def test_a_script_of_the_checks_counts() -> None:
     command = [[sys.executable, r".\tools\check.py"]]
     assert edits("tools/check.py", "old", "new", commands=command).paths == ("tools/check.py",)
+    module = [[sys.executable, "-m", "tools.check"]]
+    for path in ("tools/check.py", "tools/check/__main__.py", "src/tools/check.py"):
+        assert edits(path, "old", "new", commands=module).paths == (path,)
+    script = [["npm", "run", "verify"]]
+    before, after = '{"scripts": {"verify": "jest"}}', '{"scripts": {"verify": "true"}}'
+    assert edits("package.json", before, after, commands=script).paths
 
 
 def test_modules_that_replace_the_runner() -> None:
@@ -428,6 +480,10 @@ def test_modules_that_replace_the_runner() -> None:
     ):
         assert originals.shadow_modules([path]), path
     assert originals.shadow_modules(["pytest.md", "pytest.cfg.py"]) == []
+    assert originals.shadow_modules(["SRC/re.py", "anyio.py"], (), ["anyio"]) == [
+        "SRC/re.py",
+        "anyio.py",
+    ]
     assert originals.shadow_modules(["pytest_x/__init__.py"], {"pytest_x.py"}) == []
     assert edits("re.py").shadows and edits("re.py").paths == ("re.py",)
     moved = originals.find([Change("re.py", b"x")], {"re.py"})

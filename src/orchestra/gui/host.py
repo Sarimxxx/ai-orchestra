@@ -327,13 +327,18 @@ class Host:
         """Start ``coroutine`` on the loop; the future tells when it is done."""
         return asyncio.run_coroutine_threadsafe(_as_coroutine(coroutine), self._running_loop())
 
-    def call(self, coroutine: Awaitable[Any], timeout: float | None = None) -> Any:
-        """Run ``coroutine`` on the loop and wait for it (for short reads only)."""
+    def call(
+        self, coroutine: Awaitable[Any], timeout: float | None = None, *, finish: bool = False
+    ) -> Any:
+        """Run ``coroutine`` on the loop and wait for it (for short work only). After the
+        timeout it is cancelled, unless it has to ``finish``: half a merge is worse than a
+        late one."""
         future = self.call_soon(coroutine)
         try:
             return future.result(timeout)
         except TimeoutError:
-            future.cancel()
+            if not finish:
+                future.cancel()
             raise
 
     # ----------------------------------------------------------- operations

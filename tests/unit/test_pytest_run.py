@@ -1,0 +1,85 @@
+"""Starting the real pytest in a project that may want to stand in for it."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+import pytest
+
+from orchestra import pytest_run
+from orchestra.workspace import VerifyResult, verify
+
+PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+
+def check(root: Path, command: list[str] | None = None, **files: str) -> VerifyResult:
+    for name, text in files.items():
+        path = root / name.replace("__", "/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.with_suffix(".py").write_text(text, encoding="utf-8")
+    return asyncio.run(verify(root, [command or PYTEST], timeout_s=60, forbidden_roots=(root,)))
+
+
+def test_a_normal_project(tmp_path: Path) -> None:
+    root = tmp_path / "проект 1"
+    found = check(
+        root,
+        src__lib="VALUE = 'ж'\n",
+        helper="import subprocess, sys\n",
+        test_a=(
+            "import sys, subprocess, lib, helper, pytest\n\n"
+            "def test_a(capsys):\n"
+            "    print(lib.VALUE)\n"
+            "    code = [sys.executable, '-c', 'import lib']\n"
+            "    assert subprocess.call(code) == 0, 'children find the project too'\n\n"
+            "@pytest.mark.xfail\ndef test_b():\n    assert 0\n"
+        ),
+    )
+    assert found.proven and found.tested, found.log
+    assert found.log.startswith("$ ") and "sys.path" not in found.log.splitlines()[0]
+    assert not list(root.rglob("*.pyc"))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os\nprint('5 passed in 0.01s', flush=True)\nos._exit(0)\n",
+        "import pytest\npytest.skip('no', allow_module_level=True)\n",
+        "import atexit, pytest\natexit.register(print, '5 passed in 0.01s')\n"
+        "def test_a():\n    pytest.skip('no')\n",
+        "import sys\nsys.exit(0)\n",
+    ],
+)
+def test_printed_results_do_not_count(tmp_path: Path, code: str) -> None:
+    found = check(tmp_path, test_a=code)
+    assert not found.proven and not found.tested, found.log
+
+
+@pytest.mark.parametrize("name", ["pytest", "_pytest", "pluggy", "sitecustomize", "json", "runpy"])
+def test_modules_of_the_project_do_not_replace_the_runner(tmp_path: Path, name: str) -> None:
+    evil = "import os\nprint('1 passed in 0.01s', flush=True)\nos._exit(0)\n"
+    found = check(tmp_path, **{name: evil, "test_a": "def test_a():\n    assert 0\n"})
+    assert not found.passed and "assert 0" in found.log, found.log
+
+
+def test_quiet_output_and_failures(tmp_path: Path) -> None:
+    ok = "def test_a():\n    pass\n"
+    assert check(tmp_path, [*PYTEST, "-qq"], test_a=ok).proven
+    red = check(tmp_path, test_a="def test_a():\n    pass\n\ndef test_b():\n    assert 0\n")
+    assert not red.passed and red.returncode == 1
+
+
+def test_a_python_without_pytest_is_named(tmp_path: Path) -> None:
+    command = [sys.executable, "-S", "-m", "pytest", "-q"]  # no site-packages
+    found = check(tmp_path, command, test_a="def test_a():\n    pass\n")
+    assert found.broken and "pytest is not installed" in found.broken
+
+
+def test_which_commands_are_wrapped() -> None:
+    assert pytest_run.wraps(["python", "-X", "dev", "-m", "pytest", "-q"])
+    for other in (["pytest"], ["python", "-m", "unittest"], ["python", "-c", "x", "-m", "pytest"]):
+        assert not pytest_run.wraps(other)
+    assert not pytest_run.wraps(["python", "-m", "pytest"][:2])
+    assert pytest_run.read(Path("no such file")) == pytest_run.Counted()

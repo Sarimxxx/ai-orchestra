@@ -429,9 +429,9 @@ _HINT = re.compile(
     r"|(?i:key|secret|token|passw|credential|auth)"
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
-#: With its text, or up to the end if the end is missing.
+#: With its text; if the end is missing or far away, everything that may belong to it.
 _KEY_BLOCK = re.compile(
-    _PRIVATE_KEY.pattern + r"[\s\S]{0,20000}?(?:-----END [A-Z0-9 ]{0,60}-----|\Z)"
+    _PRIVATE_KEY.pattern + r"(?:[\s\S]{0,20000}?-----END [A-Z0-9 ]{0,60}-----|[\s\S]{0,20000})"
 )
 #: ``password = "…"`` in code, ``API_KEY=…`` in an env file, ``://user:password@host`` in an
 #: address: judged by its randomness.

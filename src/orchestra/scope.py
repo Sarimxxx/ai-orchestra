@@ -34,7 +34,11 @@ _TEST_DIRS = frozenset(
     }
 )
 #: Compared without regard to case: ``test_app.py``, ``app_test.go``, ``app.spec.ts``.
-_TEST_NAME = re.compile(r"(test_.+|.+[_.-](test|tests|spec)|test|tests|conftest)\.\w+")
+_TEST_NAME = re.compile(
+    r"(test_.*|.*[_.-](test|tests)|test|tests|conftest)\.\w+"
+    # a specification of something else: api_spec.py, openapi-spec.json
+    r"|.*[_.-]spec\.(?!(?:py|json|ya?ml|toml|md)$)\w+"
+)
 #: ``AppTest.java``, ``AppTests.cs``: the capital letter tells them from ``Latest.java``.
 _TEST_CLASS = re.compile(
     r".*[a-z0-9](Test|Tests|TestCase|Spec|IT)\.(java|kt|kts|groovy|scala|cs|fs|vb|swift|php)"

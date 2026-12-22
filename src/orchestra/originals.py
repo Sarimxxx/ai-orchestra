@@ -17,9 +17,10 @@ import sys
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import PurePath
 from typing import Any
 
-from orchestra import scope
+from orchestra import pytest_run, scope
 from orchestra.guard import Change
 
 #: Files that only steer a test runner, compared without regard to case.
@@ -32,27 +33,29 @@ _SETTINGS = frozenset(
         ".pytest.toml",
         ".yarnrc",
         ".yarnrc.yml",
+        ".babelrc",
+        "build.rs",
         "bunfig.toml",
         "conftest.py",
-        "gnumakefile",
-        "justfile",
-        "makefile",
-        "noxfile.py",
+        "go.work",
         "pnpm-workspace.yaml",
         "pytest.ini",
         "pytest.toml",
         "tox.ini",
     }
 )
+#: The same for a check that runs one of these tools, or one we do not know: it may call them.
+_TASK_FILES = frozenset({"gnumakefile", "justfile", "makefile", "noxfile.py"})
+_CLOSED_TOOLS = frozenset({"cargo", "dotnet", "go", "gradle", "mvn"})
 _SETTINGS_NAME = re.compile(
-    r"(ava|cypress|jest|karma|mocha|playwright|vitest)[\w.-]*\.(config|conf|setup|workspace)\.\w+"
+    r"(ava|babel|cypress|jest|karma|mocha|playwright|vite|vitest)[\w.-]*\.(config|conf|setup|workspace)\.\w+"
     r"|(ava|cypress|jest|karma|playwright|vitest)\.(config|conf|setup|workspace)[\w.-]*"
     r"|\.(mocharc|nycrc)(\.\w+)?"
     r"|.+\.runsettings"
 )
 #: Everything in these folders: ``__mocks__`` replaces modules by itself, and the entry points
 #: of a package's metadata load pytest plugins.
-_SETTINGS_DIR = re.compile(r"__mocks__|\.cargo|\.mvn|\.yarn|.+\.(egg|dist)-info")
+_SETTINGS_DIR = re.compile(r"__mocks__|\.cargo|\.mvn|\.yarn|.*\.(egg|dist)-info")
 #: Build files that also run the tests, and can ignore their failures. The old one may not
 #: build the new code (a new dependency), and then a person has to look.
 _BUILD_NAME = re.compile(
@@ -124,22 +127,33 @@ def find(
     known: Collection[str],
     commands: Iterable[Sequence[str]] = (),
     locked: Collection[str] = (),
+    plugins: Collection[str] = (),
 ) -> Edits:
     """The edits of the evidence in ``changes``. ``known`` are the files from before the run,
     ``commands`` the checks (a script they name is part of them), ``locked`` the tests
-    that the run keeps as they were written; what steers a runner is never taken on trust."""
-    named = {_fold(part).removeprefix("./") for command in commands for part in command}
-    hidden = shadow_modules((change.path for change in changes if not change.deleted), known)
+    that the run keeps as they were written; what steers a runner is never taken on trust.
+    ``plugins`` are the modules that the runner loads by itself."""
+    commands = list(commands)
+    named = _named(commands)
+    tasks = not all(_closed(command) for command in commands)
+    present = [change.path for change in changes if not change.deleted]
+    hidden = shadow_modules(present, known, plugins)
     paths, put_back = [], []
     for change in changes:
         path = change.path
         test = scope.is_test(path)
-        steers = _steers(change, test=test)
+        name = _fold(path)
+        steers = (
+            _steers(change, named, test=test)
+            or (tasks and name.rsplit("/", 1)[-1] in _TASK_FILES)
+            # at the root it is no part of a package, but pytest imports it before the tests
+            or (name == "__init__.py" and bool((change.after or b"").strip()))
+        )
         if path in locked and not steers:
             continue
         if (
             (test and path in known)
-            or _fold(path) in named
+            or name in named
             or any(path.startswith(module) for module in hidden)
             or steers
         ):
@@ -150,13 +164,34 @@ def find(
     return Edits(tuple(paths), tuple(put_back), bool(hidden))
 
 
-def shadow_modules(paths: Iterable[str], known: Collection[str] = ()) -> list[str]:
+def _named(commands: Iterable[Sequence[str]]) -> set[str]:
+    """Files and scripts that the checks name, and the modules they run (``-m tools.check``)."""
+    named = set()
+    for command in commands:
+        for before, part in zip(["", *command], command, strict=False):
+            named.add(_fold(part).removeprefix("./"))
+            if before == "-m":
+                module = _fold(part).replace(".", "/")
+                places = (f"{root}{module}" for root in ("", "src/"))
+                named |= {f"{at}{end}" for at in places for end in (".py", "/__main__.py")}
+    return named
+
+
+def _closed(command: Sequence[str]) -> bool:
+    """Whether this check starts no other program that a task file could describe."""
+    return pytest_run.wraps(command) or PurePath(command[0]).stem.casefold() in _CLOSED_TOOLS
+
+
+def shadow_modules(
+    paths: Iterable[str], known: Collection[str] = (), plugins: Collection[str] = ()
+) -> list[str]:
     """The new top-level modules among ``paths`` that a test runner would import instead of
     its own: files, or folders with a final ``/``. A project that already had a module of
     that name (it develops it) is left alone."""
+    replaceable = _RUNNER_MODULES | {name.casefold() for name in plugins}
     found = []
     for path in paths:
-        root = "src/" if path.startswith("src/") else ""
+        root = path[:4] if _fold(path).startswith("src/") else ""  # on Windows SRC/ is src/
         first, slash, rest = path.removeprefix(root).partition("/")
         # a folder without __init__.py loses to a real module; an untracked one ends in "/"
         if slash and rest and not _is_module(rest, "__init__"):
@@ -164,7 +199,7 @@ def shadow_modules(paths: Iterable[str], known: Collection[str] = ()) -> list[st
         name = first if slash else first.partition(".")[0]
         if not slash and not _is_module(first, name):
             continue
-        if name.casefold() not in _RUNNER_MODULES and not name.casefold().startswith("pytest_"):
+        if name.casefold() not in replaceable and not name.casefold().startswith("pytest_"):
             continue
         if f"{root}{name}.py" in known or f"{root}{name}/__init__.py" in known:
             continue
@@ -186,7 +221,7 @@ def _fold(path: str) -> str:
     return path.replace("\\", "/").casefold()
 
 
-def _steers(change: Change, *, test: bool) -> bool:
+def _steers(change: Change, named: Collection[str], *, test: bool) -> bool:
     *folders, name = _fold(change.path).split("/")
     if name in _SETTINGS or _SETTINGS_NAME.fullmatch(name) or _BUILD_NAME.fullmatch(name):
         return True
@@ -198,7 +233,9 @@ def _steers(change: Change, *, test: bool) -> bool:
     if read is None:
         return False
     try:
-        return bool(change.unread) or read(_text(change.before)) != read(_text(change.after))
+        return bool(change.unread) or read(_text(change.before), named) != read(
+            _text(change.after), named
+        )
     except (ValueError, TypeError, AttributeError, RecursionError, configparser.Error):
         return True  # cannot tell
 
@@ -208,33 +245,58 @@ def _text(content: bytes | None) -> str:
 
 
 # Files with much more in them than test settings: only the part a test runner reads counts.
-def _package_json(text: str) -> Any:
+def _package_json(text: str, named: Collection[str]) -> Any:
     data = json.loads(text or "{}")
-    keys = ("scripts", "ava", "c8", "jest", "mocha", "nyc", "vitest")
-    return [data.get(key) for key in keys]
+    keys = ("ava", "babel", "c8", "imports", "jest", "mocha", "nyc", "vitest")
+    return [_test_scripts(data.get("scripts"), named), *(data.get(key) for key in keys)]
 
 
-def _deno_json(text: str) -> Any:
-    data = json.loads(text or "{}")
+def _test_scripts(scripts: Any, named: Collection[str]) -> Any:
+    """The scripts that the checks start, and all that these mention, over and over."""
+    if not isinstance(scripts, dict):
+        return scripts
+    lifecycle = ("test", "pretest", "posttest")
+    used = {name for name in scripts if name.startswith(lifecycle) or name.casefold() in named}
+    todo = list(used)
+    while todo:
+        text = str(scripts[todo.pop()])
+        for name in scripts:
+            # "npm run build", "run-s build:*": the first part of a name is enough
+            if name not in used and name.split(":")[0] in text:
+                used.add(name)
+                todo.append(name)
+    return {name: scripts[name] for name in used}
+
+
+#: Text in quotes, or a comment, or a comma before a closing bracket.
+_JSONC = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])')
+
+
+def _deno_json(text: str, _named: Collection[str]) -> Any:
+    plain = _JSONC.sub(lambda match: match[1] or "", text)
+    # once more: a comment could stand between the comma and the bracket
+    data = json.loads(_JSONC.sub(lambda match: match[1] or "", plain).strip() or "{}")
     return [data.get("tasks"), data.get("test")]
 
 
-def _pyproject(text: str) -> Any:
+def _pyproject(text: str, _named: Collection[str]) -> Any:
     return tomllib.loads(text).get("tool", {}).get("pytest")
 
 
-def _cargo(text: str) -> Any:
+def _cargo(text: str, _named: Collection[str]) -> Any:
     data = tomllib.loads(text)
-    return [data.get("test"), data.get("lib"), data.get("package", {}).get("autotests")]
+    package = data.get("package", {})
+    keys = ("test", "lib", "bin", "workspace")
+    return [package.get("autotests"), package.get("build"), *(data.get(key) for key in keys)]
 
 
-def _setup_cfg(text: str) -> Any:
+def _setup_cfg(text: str, _named: Collection[str]) -> Any:
     parser = configparser.RawConfigParser()
     parser.read_string(text)
     return dict(parser["tool:pytest"]) if parser.has_section("tool:pytest") else None
 
 
-_MIXED: dict[str, Callable[[str], Any]] = {
+_MIXED: dict[str, Callable[[str, Collection[str]], Any]] = {
     "cargo.toml": _cargo,
     "deno.json": _deno_json,
     "deno.jsonc": _deno_json,

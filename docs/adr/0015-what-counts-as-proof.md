@@ -74,7 +74,8 @@ imports instead of pytest.
 - `originals.py` finds such edits by path and content: changed older tests; new or changed files
   that only steer a runner (`conftest.py`, `pytest.ini`, `jest.config.*`, `Makefile`, `.npmrc` …);
   build files that run the tests (`pom.xml`, Gradle, `*.csproj`); the test sections of
-  `package.json`, `pyproject.toml`, `setup.cfg`, `Cargo.toml` and `deno.json`; scripts that a check command names; new top-level modules named like the runner
+  `package.json` (the scripts that the checks reach), `pyproject.toml`, `setup.cfg`,
+  `Cargo.toml` and `deno.json`; scripts that a check command names; new top-level modules named like the runner
   or a standard module.
 - If there is one and the checks are green, they run once more in a clean worktree: the new
   code with the tests and settings from before the run, plus the locked reproduction. New
@@ -89,9 +90,11 @@ imports instead of pytest.
 - A project without a test before the run has no originals. Its first tests count as `tests`
   only if the runner's output shows that some ran (pytest, unittest, Go, Cargo, Maven) and the
   change put no module in its place. A new `npm test` that exits with 0 gives `tests-changed`.
-- Exit code 0 is not enough where the runner's output is known: pytest, unittest, Go and Cargo
-  have to show a test that ran. Code that calls `os._exit(0)` ends pytest with 0 before the
-  first test.
+- `python -m pytest` starts through `pytest_run.py`: the real pytest is imported before the
+  project is importable, and a plugin counts the passed tests into a file outside the
+  worktree. A `pytest.py` of the project, a printed "1 passed" and an early `os._exit(0)` all
+  end without a proof. For unittest, Go, Cargo and pytest started in another way, the output has
+  to show a test that ran.
 - Files that git ignores can make checks pass too. If the worktree has any before the checks,
   apart from caches and reports (`__pycache__`, `coverage`, `*.log` …), the exact content to commit
   is checked in a clean worktree. If that fails, the checks do not count at all.
@@ -142,6 +145,11 @@ a user without a second vendor must still be able to work. What changes is what 
   (phase 17, step 4) has to prepare that worktree too.
 - A file that the code needs, git ignores and only the checks themselves write goes unnoticed.
 - If a code change makes only some of the tests skip, nothing notices.
+- Code can ask whether it is being tested (an environment variable, `sys.modules`) and answer
+  differently, and code in the test process can reach whatever that process can. No run of the
+  tests shows that; the critic and a person read the code.
+- A new top-level module with the name of a standard one (`sched.py`) counts as an edit of the
+  runner. If the code needs it, an honest change gets `tests-changed`.
 - Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.
 - After a handoff the critic may come from the stuck worker's vendor (ADR 0007), so it may

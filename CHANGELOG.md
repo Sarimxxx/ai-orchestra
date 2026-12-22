@@ -25,9 +25,9 @@ All notable changes to this project are documented here. The format follows
   and reports), the content to commit is checked without them.
 - A run whose change makes every test skip, or removes them all, fails if the same checks ran
   tests before the change. A project whose tests always skip on this machine is not blamed.
-- pytest, unittest, Go and Cargo have to show a test that ran: exit code 0 from code that ends
-  the runner early, or from ignored tests only, does not count. Neither does Maven with skipped
-  tests. `refactor` needs at least one test that ran before it starts.
+- pytest is started so that the project cannot stand in for it, and its results are counted in a
+  file, not read from its output. unittest, Go and Cargo have to show a test that ran: exit
+  code 0 from ignored tests only does not count. Neither does Maven with skipped tests. `refactor` needs at least one test that ran before it starts.
 - Tokens and private keys of a known form are removed from the output of tests before it goes
   into the log, to a critic or to another worker.
 - A run stops if its worktree was replaced by a link to another folder, and temporary copies

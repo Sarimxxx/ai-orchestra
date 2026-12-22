@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from orchestra import pytest_run
 from orchestra.core.env import build_child_env, strip_proxy_credentials
 from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.process import (
@@ -467,9 +468,9 @@ async def unrecorded(workspace: Workspace) -> list[str]:
     found = [name for name in listed.stdout_text.split("\0") if name]
     for entry in flags.stdout_text.split("\0"):
         flag, path = entry[:1], entry[2:]
-        # lower case: "assume unchanged"; S: "skip", which a sparse checkout sets as well,
-        # but then the file is not there
-        if flag.islower() or (flag == "S" and os.path.lexists(workspace.path / path)):
+        # lower case: "assume unchanged"; S: "skip". A sparse checkout sets that as well and
+        # pays with a second run: a file that is gone looks the same.
+        if flag.islower() or flag == "S":
             found.append(path)
     return found
 
@@ -599,6 +600,8 @@ class VerifyResult:
     empty: tuple[str, ...] = ()
     #: The commands whose output shows that tests ran and passed (:func:`shows_tests`).
     tested: tuple[str, ...] = ()
+    #: Modules that pytest loads as plugins (``pytest_run.Counted``).
+    plugins: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
@@ -865,7 +868,9 @@ async def verify(
                 passthrough=TOOLCHAIN_VARS,
             )
         )
-        return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
+        return await _run_checks(
+            workspace_path, commands, env, timeout_s, forbidden_roots, pycache=pycache
+        )
 
 
 def is_pytest(command: Sequence[str]) -> bool:
@@ -926,25 +931,41 @@ async def _run_checks(
     env: dict[str, str],
     timeout_s: float,
     forbidden_roots: Sequence[Path],
+    *,
+    pycache: str,
 ) -> VerifyResult:
     log_parts: list[str] = []
     shown: list[str] = []
     empty: list[str] = []
     tested: list[str] = []
     uncollected = False  # pytest or unittest found no test at all (exit code 5)
-    for command in commands:
+    plugins: set[str] = set()
+    for number, command in enumerate(commands):
         argv = _resolve_argv(command, forbidden_roots)
+        counted = Path(pycache) / f"result-{number}.json"
+        wrapped = pytest_run.wraps(argv)
+        if wrapped:
+            work = (workspace_path / "src", workspace_path)
+            argv = pytest_run.wrap(argv, counted, (*forbidden_roots, workspace_path), work, pycache)
         shown.append(" ".join(command))
         result = await run_process(
             ProcessSpec(argv=argv, env=env, cwd=workspace_path, timeout_s=timeout_s)
         )
         log_parts.append(f"$ {' '.join(command)}\n{result.stdout_text}{result.stderr_text}")
         output = result.stdout_text + result.stderr_text
-        if not result.killed and ran_no_tests(command, result.returncode, output):
+        if wrapped:
+            found = pytest_run.read(counted)
+            plugins.update(found.plugins)
+            ran = found.passed > 0
+            nothing_ran = result.returncode == 5 or (result.returncode == 0 and not ran)
+        else:
+            ran = bool(shows_tests(command, output))
+            nothing_ran = ran_no_tests(command, result.returncode, output)
+        if not result.killed and nothing_ran:
             # says nothing about the code, so the next command still has its turn
             empty.append(shown[-1])
             uncollected = uncollected or result.returncode == 5
-        elif result.ok and shows_tests(command, output):
+        elif result.ok and ran:
             tested.append(shown[-1])
         elif not result.ok:
             status = "timed out" if result.killed else f"exit {result.returncode}"
@@ -961,6 +982,7 @@ async def _run_checks(
         5 if nothing else None,
         tuple(empty),
         tuple(tested),
+        tuple(sorted(plugins)),
     )
 
 
@@ -969,6 +991,6 @@ def _pathsep() -> str:
 
 
 def _tail(text: str) -> str:
-    # masked with some room, so that the cut does not leave the rest of a token
-    text = mask(text[-2 * MAX_LOG_CHARS :])
+    # before the cut: it could leave the rest of a token that no pattern knows
+    text = mask(text)
     return text if len(text) <= MAX_LOG_CHARS else "…(truncated)…\n" + text[-MAX_LOG_CHARS:]

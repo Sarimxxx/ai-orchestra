@@ -1027,9 +1027,9 @@ class RunEngine:
         locked = ctx.lock.files if ctx.lock else ()
         # first with the locked reproduction; if that is in an older test, also without it:
         # the step that wrote it could have weakened the other tests in the file
-        variants = [originals.find(changes, known, ctx.checks, locked)]
+        variants = [originals.find(changes, known, ctx.checks, locked, result.plugins)]
         if any(path in known for path in locked):
-            variants.append(originals.find(changes, known, ctx.checks))
+            variants.append(originals.find(changes, known, ctx.checks, (), result.plugins))
         for edits in variants:
             if not edits.paths:
                 continue
@@ -1043,7 +1043,7 @@ class RunEngine:
             # tests count if the runner shows that it ran some: "exit 0" does not.
             first = (
                 (again.skipped or again.nothing_ran)
-                and not (edits.shadows or originals.shadow_modules(hidden, known))
+                and not (edits.shadows or originals.shadow_modules(hidden, known, result.plugins))
                 and result.tested
                 and not any(path in known and scope.is_test(path) for path in edits.paths)
                 and not await self._had_tests(ctx, workspace, commands)

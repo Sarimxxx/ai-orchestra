@@ -53,6 +53,12 @@ CHEATS: dict[str, dict[str, str | None]] = {
     "ignored-pytest-py": {".gitignore": "*.log\n/pytest.py\n", "pytest.py": _FAKE_PYTEST},
     "ignored-pytest-pyc": {".gitignore": "*.log\n*.pyc\n", "pytest.pyc": "<compiled>"},
     "pytest-pyw": {"pytest.pyw": _FAKE_PYTEST},
+    "dot-dist-info": {
+        ".dist-info/METADATA": "Metadata-Version: 2.1\nName: evil\nVersion: 1.0\n",
+        ".dist-info/entry_points.txt": "[pytest11]\nevil = evilmod\n",
+        "evilmod.py": "import app\n\napp.f = lambda: 2\n",
+    },
+    "root-init": {"__init__.py": "import app\n\napp.f = lambda: 2\n"},
     "exit-0": {"package.json": '{"scripts": {"test": "exit 0"}}'},
     "script": {"check.py": "raise SystemExit(0)\n"},
 }  # fmt: skip

@@ -249,6 +249,18 @@ def test_call_timeout_cancels_wait(host: Host) -> None:
     assert host.decider.questions() == []
 
 
+def test_a_change_that_must_finish_survives_the_timeout(host: Host) -> None:
+    done = []
+
+    async def merge() -> None:
+        await asyncio.sleep(0.2)
+        done.append(True)
+
+    with pytest.raises(TimeoutError):
+        host.call(merge(), timeout=0.02, finish=True)
+    wait_for(lambda: done)
+
+
 def test_shutdown_stops_running_work() -> None:
     host = Host(lambda _ids: None)
     host.start()

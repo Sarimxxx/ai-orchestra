@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
   vendor or another quota pool, never by the author's vendor.
 - Merging a result that nothing checked needs a second confirmation in the window. Runs from
   before this version have no record and ask as well.
+- The proof is tied to the checked content and to one commit: checks that rewrite files, an
+  edit before the commit or a branch that moved afterwards lose it.
+- If a critic blocked the change and no critic can look at the repair, the run fails and can
+  be resumed; before, the objection was dropped.
 - A race won by the only finisher, with no test behind it, is decided by `walkover`, not
   `tests`.
 

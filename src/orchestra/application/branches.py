@@ -31,6 +31,8 @@ class RunBranch:
     merged: str | None
     #: What backs the result; ``None`` for a run from before this was recorded.
     proof: str | None = None
+    #: The commit that ``proof`` is about.
+    proof_commit: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +51,13 @@ class MergeTarget:
     branch: RunBranch
     into: str
     clean: bool
+    #: The branch's commit now: exactly this is merged.
+    head: str
 
     @property
     def proof(self) -> str | None:
-        return self.branch.proof
+        """``None`` too when the branch moved since: the record is about another commit."""
+        return self.branch.proof if self.head == self.branch.proof_commit else None
 
     @property
     def unproven(self) -> bool:
@@ -76,6 +81,7 @@ def run_branch(store: StateStore, run_id: int) -> RunBranch:
         meta.get("commit") or None,
         meta.get("merged") or None,
         meta.get("proof") or None,
+        meta.get("proof.commit") or None,
     )
 
 
@@ -124,7 +130,8 @@ async def merge_target(store: StateStore, run_id: int) -> MergeTarget:
     into = await _current_branch(found.repo)
     if into == found.branch:
         raise OrchestraError(f"the project has {found.branch} checked out itself")
-    return MergeTarget(found, into, clean=not await has_uncommitted_changes(found.repo))
+    head = (await _git_text(found.repo, "rev-parse", f"refs/heads/{found.branch}")).strip()
+    return MergeTarget(found, into, not await has_uncommitted_changes(found.repo), head)
 
 
 async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: bool = False) -> str:
@@ -148,8 +155,9 @@ async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: b
         )
     if target.unproven and not accept_unproven:
         raise OrchestraError(
-            f"nothing checked run {run_id} (no test ran and no critic reviewed it, or it is "
-            "older than this record): read its diff and confirm the merge separately"
+            f"nothing checked run {run_id} (no test ran and no critic reviewed it, or there is "
+            "no record about the branch's present commit): read its diff and confirm the merge "
+            "separately"
         )
     task = store.meta(run_id).get("task", "").strip().splitlines()
     message = f"Merge orchestra run {run_id}: {task[0][:72] if task else found.branch}"
@@ -162,7 +170,7 @@ async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: b
         "--no-edit",
         "-m",
         message,
-        f"refs/heads/{found.branch}",
+        target.head,
     )
     if not merged.ok:
         await git(found.repo, "merge", "--abort")

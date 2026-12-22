@@ -165,6 +165,14 @@ def test_a_runner_without_tests_does_not_hide_the_next_one(tmp_path: Path) -> No
         ("cargo test", "custom harness\n", False),
         ("make check", "no tests ran in 0.01s\n", True),
         ("make check", "all good\n", False),
+        ("python -m pytest", "sss\n3 skipped in 0.02s\n", True),
+        ("python -m pytest", "=== 1 passed, 3 skipped in 0.02s ===\n", False),
+        ("python -m pytest -qq", "..\n", False),
+        ("python -m unittest", "Ran 2 tests in 0.001s\n\nOK (skipped=2)\n", True),
+        ("python -m unittest", "Ran 2 tests in 0.001s\n\nOK (skipped=1)\n", False),
+        ("python -m unittest", "Ran 0 tests in 0.000s\n\nOK\n", True),
+        ("mvn -B test", "[INFO] No tests to run.\n", True),
+        ("mvn -B test", "No tests to run.\nTests run: 4, Failures: 0\n", False),
     ],
 )
 def test_success_without_a_single_test(command: str, output: str, empty: bool) -> None:
@@ -294,3 +302,63 @@ def test_a_run_from_before_the_proof_counts_as_unproven(tmp_path: Path, repo: Pa
         store.set_meta(run_id, "proof", "")
         target = asyncio.run(branches.merge_target(store, run_id))
         assert target.proof is None and target.unproven
+
+
+def test_a_branch_that_moved_lost_its_proof(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo)
+    worktree = Path(report.worktree or "")
+    (worktree / "app.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    git(worktree, "commit", "-qam", "something later")
+    with store:
+        target = asyncio.run(branches.merge_target(store, report.run_id or 0))
+        assert target.proof is None and target.unproven
+
+
+# --------------------------------------------------------- evidence and content
+def test_checks_that_rewrite_the_code_prove_nothing(tmp_path: Path, repo: Path) -> None:
+    sly = "import app, time; open('app.py', 'a').write(f'# {time.time_ns()}\\n')"
+    report, store = go(tmp_path, repo, policy="never", commands=[[sys.executable, "-c", sly]])
+    store.close()
+    assert report.status == "done" and report.proof == "none"
+    assert any("changed after the checks" in note for note in report.notes)
+
+
+def test_checks_that_write_a_file_once_run_again(tmp_path: Path, repo: Path) -> None:
+    snapshot = "import app; open('snapshot.txt', 'w').write(str(app.f()))"
+    report, store = go(tmp_path, repo, commands=[[sys.executable, "-c", snapshot]])
+    store.close()
+    assert report.proof == "tests+review"
+
+
+def test_edits_while_the_commit_question_is_open_drop_the_proof(tmp_path: Path, repo: Path) -> None:
+    def person(question: str) -> bool:
+        if question.startswith("Commit"):
+            [tree] = (tmp_path / "state" / "worktrees").iterdir()
+            (tree / "app.py").write_text("def f():\n    return 9\n", encoding="utf-8")
+        return True
+
+    providers: Any = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        engine = RunEngine(settings(tmp_path), providers, store, confirm=person)
+        report = asyncio.run(engine.run("auto", "make f return 2", repo))
+    assert report.status == "done" and report.proof == "none"
+
+
+def test_removing_the_project_file_does_not_remove_the_checks(tmp_path: Path, repo: Path) -> None:
+    python_project(repo, test_app="def test_ok():\n    assert True\n")
+    report, store = go(tmp_path, repo, worker="delete-config", commands=[], max_fixes=0)
+    store.close()
+    assert report.status == "failed" and report.commit is None
+
+
+def test_an_open_objection_is_not_forgotten(tmp_path: Path, repo: Path) -> None:
+    # the critic blocks, the worker "repairs", and then no critic is left to look again
+    report, store = go(tmp_path, repo, worker="buggy", critic="findings-once", handoff=False)
+    with store:
+        assert report.status == "failed" and report.commit is None, report.steps
+        assert any("no critic could check the repair" in note for note in report.notes)
+        assert report.review is not None and report.review.findings, "the findings are shown"
+        providers: Any = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+        engine = RunEngine(settings(tmp_path), providers, store)
+        resumed = asyncio.run(engine.resume(report.run_id or 0))
+        assert resumed.status == "done" and resumed.proof == "tests+review", resumed.notes

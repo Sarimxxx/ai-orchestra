@@ -68,11 +68,13 @@ from orchestra.workspace import (
     create_workspace,
     detect_commands,
     has_uncommitted_changes,
+    head_commit,
     repo_root,
     slugify,
     tests_vanished,
     verify,
     workspace_diff,
+    workspace_tree,
 )
 
 _T = TypeVar("_T")
@@ -159,10 +161,18 @@ class _Context:
     #: What the stuck worker did, shown to the worker that took over.
     handoff_note: str = ""
     #: Worker calls so far, and after how many of them the code was last checked and
-    #: reviewed: evidence about an older version of the code proves nothing.
+    #: reviewed: tells which steps a resumed run still has to do.
     edits: int = 0
     verified_at: int | None = None
     reviewed_at: int | None = None
+    #: The content (git tree) that was checked and reviewed: evidence about any other
+    #: content, whoever changed it, proves nothing about the commit.
+    verified_tree: str | None = None
+    reviewed_tree: str | None = None
+    #: Verification commands existed before the first edit.
+    had_checks: bool = False
+    #: The last critic that answered blocked the change (kept for ``--resume``).
+    blocked: bool = False
     #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
     tests_missing: bool = False
     #: A failed critic was already replaced (once per run).
@@ -176,17 +186,15 @@ class _Context:
             return False
         return self.tests_missing or not (check.passed or check.nothing_ran)
 
-    @property
-    def proof(self) -> Proof:
+    def proof(self, tree: str) -> Proof:
+        """What backs exactly the content ``tree``."""
         tests = (
             self.verification is not None
-            and self.verified_at == self.edits
+            and self.verified_tree == tree
             and self.verification.proven
             and not self.tests_missing
         )
-        review = (
-            self.review is not None and self.reviewed_at == self.edits and _answered(self.review)
-        )
+        review = self.review is not None and self.reviewed_tree == tree and _answered(self.review)
         if tests:
             return "tests+review" if review else "tests"
         return "review" if review else "none"
@@ -353,6 +361,8 @@ class RunEngine:
                     ("gitdir", str(ctx.workspace.gitdir or "")),
                 ):
                     self.store.set_meta(run_id, key, value)
+                ctx.had_checks = bool(await self._commands(ctx.workspace.path, repo))
+                self.store.set_meta(run_id, "checks.before", "1" if ctx.had_checks else "0")
             return await self._execute(ctx, report)
         except Exception:
             self._close_if_open(run_id)
@@ -401,6 +411,8 @@ class RunEngine:
             handoff=meta.get("handoff.allowed", "1") == "1",
             handoff_note=meta.get("handoff.note", ""),
             critic_replaced="critic.replaced" in meta,
+            had_checks=meta.get("checks.before") == "1",
+            blocked=meta.get("review.blocked") == "1",
         )
         if "handoff.at" in meta:
             ctx.handoff_at = int(meta["handoff.at"])
@@ -604,13 +616,11 @@ class RunEngine:
         if "verify" in ctx.mode.steps and ctx.verified_at != ctx.edits:
             await self._verify_step("verify", ctx)
         if "review" in ctx.mode.steps and ctx.reviewed_at != ctx.edits:
-            await self._review(ctx, report)
-        if not await self._repair_loop(ctx, report) or not await self._commit(ctx, report):
-            return False
-        report.proof = ctx.proof
-        self.store.set_meta(ctx.run_id, "proof", ctx.proof)
-        self._say(ctx, f"[proof] {ctx.proof}")
-        return True
+            ok, detail = await self._review(ctx, report)
+            if not ok:
+                report.notes.append(detail)
+                return False
+        return await self._repair_loop(ctx, report) and await self._commit(ctx, report)
 
     async def _step(self, kind: str, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         if kind == "plan":
@@ -773,20 +783,7 @@ class RunEngine:
         question = f"Run the verification commands on agent-written code in {ctx.workspace.path}?"
         if not await self._confirmed(ctx, "verify", str(ctx.workspace.path), question):
             raise OrchestraError("stopped: verification not confirmed")
-        workdir = self._workdir(ctx)
-        repo = ctx.workspace.repo if ctx.workspace else ctx.cwd
-        commands = await self._commands(workdir, repo)
-        result = await verify(
-            workdir,
-            commands,
-            timeout_s=self.settings.verify.timeout_s,
-            forbidden_roots=(repo, workdir),
-        )
-        ctx.verification, ctx.verified_at = result, ctx.edits
-        ctx.tests_missing = kind == "verify" and (
-            (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
-            or await tests_vanished(ctx.workspace, result)
-        )
+        result = await self._run_checks(ctx, ctx.workspace, kind)
         if broken := result.broken:
             raise OrchestraError(
                 f"the verification command cannot run: {broken}; install it there or set "
@@ -807,10 +804,10 @@ class RunEngine:
             if result.nothing_ran:
                 return False, "no test ran; refactoring needs tests that pass before it"
             return False, "baseline is already failing; fix the tests before refactoring"
-        if result.skipped:
-            detail = "skipped (no commands)"
-        elif ctx.tests_missing:
+        if ctx.tests_missing:
             detail = "FAILED: no test ran, although there should be tests"
+        elif result.skipped:
+            detail = "skipped (no commands)"
         elif result.nothing_ran:
             detail = "no test ran"
         else:
@@ -818,10 +815,34 @@ class RunEngine:
         # a failed `verify` is not fatal: the repair loop gets the log
         return True if kind == "verify" else result.passed, detail
 
+    async def _run_checks(self, ctx: _Context, workspace: Workspace, kind: str) -> VerifyResult:
+        """Run the verification commands and note which content they are evidence for."""
+        workdir, repo = workspace.path, workspace.repo
+        commands = await self._commands(workdir, repo)
+        for _attempt in range(2):
+            ctx.verified_tree = await workspace_tree(workspace)
+            result = await verify(
+                workdir,
+                commands,
+                timeout_s=self.settings.verify.timeout_s,
+                forbidden_roots=(repo, workdir),
+            )
+            # Checks may write files (snapshots, or on purpose): what is committed then
+            # differs from what was checked, so check the new content once more.
+            if not result.proven or await workspace_tree(workspace) == ctx.verified_tree:
+                break
+        ctx.verification, ctx.verified_at = result, ctx.edits
+        ctx.tests_missing = kind == "verify" and (
+            (result.skipped and ctx.had_checks)
+            or (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
+            or await tests_vanished(workspace, result)
+        )
+        return result
+
     async def _review(self, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         policy = self.settings.verify.critic
-        # findings on an earlier version of the code neither block nor prove this one
-        ctx.review, ctx.reviewed_at = None, ctx.edits
+        # a review of an earlier version of the code does not prove this one
+        earlier, ctx.review, ctx.reviewed_at = ctx.review, None, ctx.edits
         failed = ctx.checks_failed
         if (
             "critic" not in ctx.roles
@@ -834,6 +855,7 @@ class RunEngine:
         diff = await workspace_diff(ctx.workspace)
         if not diff.strip():
             return False, "the worker changed nothing"
+        ctx.reviewed_tree = await workspace_tree(ctx.workspace)
         critic = ctx.roles["critic"]
         ctx.review = await self._ask_critic(ctx, diff, critic)
         if not _answered(ctx.review) and (spare := await self._spare_critic(ctx, report, critic)):
@@ -849,8 +871,23 @@ class RunEngine:
             else:
                 report.notes.append(f"critics {critic} and {spare} both failed")
         if not _answered(ctx.review):
-            return True, "no critic answered: this change is not reviewed"
+            return self._unanswered(ctx, earlier)
+        ctx.blocked = ctx.review.blocks_at(self.settings.verify.fail_on)
+        self.store.set_meta(ctx.run_id, "review.blocked", "1" if ctx.blocked else "0")
         return True, f"{len(ctx.review.findings)} finding(s)"
+
+    @staticmethod
+    def _unanswered(ctx: _Context, earlier: ReviewReport | None) -> tuple[bool, str]:
+        """No critic answered. Objections nobody could check again stay open."""
+        if not ctx.blocked:
+            return True, "no critic answered: this change is not reviewed"
+        ctx.review, ctx.reviewed_tree = earlier, None
+        if ctx.checks_failed:
+            return True, "no critic answered; the earlier findings stay open"
+        return False, (
+            "a critic found blocking problems and no critic could check the repair; "
+            "--resume asks again"
+        )
 
     async def _ask_critic(self, ctx: _Context, diff: str, critic: RoleSpec) -> ReviewReport:
         assert ctx.workspace is not None  # noqa: S101 - _review checked it
@@ -938,7 +975,10 @@ class RunEngine:
                     continue  # the new worker repairs first; nothing changed to check yet
                 await self._verify_step("verify", ctx)
                 if "review" in ctx.mode.steps:
-                    await self._review(ctx, report)
+                    ok, detail = await self._review(ctx, report)
+                    if not ok:
+                        report.notes.append(detail)
+                        return False
         return True
 
     async def _handoff(self, ctx: _Context, report: RunReport, held: contextlib.ExitStack) -> bool:
@@ -1019,11 +1059,16 @@ class RunEngine:
         worker = ctx.roles.get("worker")
         stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
         took_over = f" (took over from {stuck})" if stuck else ""
-        critic = f"critic {ctx.roles.get('critic')}" if "review" in ctx.proof else "not reviewed"
+        # after the question: a person may have edited the worktree while it was open
+        tree = await workspace_tree(ctx.workspace)
+        proof = ctx.proof(tree)
+        if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
+            report.notes.append("the code changed after the checks passed: they do not count")
+        critic = f"critic {ctx.roles.get('critic')}" if "review" in proof else "not reviewed"
         message = (
             f"orchestra {report.mode}: {ctx.task.strip().splitlines()[0][:72]}\n\n"
             f"Run {ctx.run_id}; worker {worker}{took_over}; {critic}.\n"
-            f"Proof: {ctx.proof}."
+            f"Proof: {proof}."
         )
         sha = await commit(ctx.workspace, message)
         report.commit = sha
@@ -1031,4 +1076,12 @@ class RunEngine:
             report.notes.append("nothing to commit")
         else:
             self.store.set_meta(ctx.run_id, "commit", sha)
+            commit_id, committed = await head_commit(ctx.workspace)
+            if committed != tree:  # a git hook of the repository rewrote the content
+                proof = "none"
+                report.notes.append("the commit differs from the checked code: proof dropped")
+            self.store.set_meta(ctx.run_id, "proof.commit", commit_id)
+        report.proof = proof
+        self.store.set_meta(ctx.run_id, "proof", proof)
+        self._say(ctx, f"[proof] {proof}")
         return True

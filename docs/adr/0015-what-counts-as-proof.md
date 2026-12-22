@@ -35,18 +35,22 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
 
 ### What counts
 - **Tests** count when every verification command passed and at least one of them ran tests.
-  pytest and unittest exit code 5 and the "no tests" output of `go test` and `cargo test`
-  mean that none ran.
+  pytest and unittest exit code 5, a summary with skipped tests only, and the "no tests"
+  output of `go test`, `cargo test` and Maven mean that none ran.
 - **A review** counts when a critic returned a valid answer and no finding reached
   `verify.fail_on` (otherwise the run is not `done`). Weaker findings are shown and do not
   lower the level.
 - **Only evidence about the final code counts.** A check or a review made before the last
-  edit proves nothing about the result, and old findings do not block it either.
+  edit proves nothing about the result. The evidence is tied to the content (git tree) that
+  was checked and reviewed, so a check that rewrites files, or a person who edits the
+  worktree before the commit, loses it. Checks that wrote files run once more on the result.
+- **The proof belongs to one commit**, stored as `proof.commit`. `merge` merges exactly the
+  commit it looked at, and a branch that moved since counts as `none`.
 
 ### No test ran
 - It is neither a pass nor a failure: no repair rounds, no "checks passed".
-- It is a failure when there should be a test: the project had pytest files before the run,
-  or the mode has a `tests` or `expect-fail` step. Otherwise deleting the tests would be the
+- It is a failure when there should be a test: the project had pytest or unittest files
+  before the run, the verification commands themselves disappeared, or the mode has a `tests` or `expect-fail` step. Otherwise deleting the tests would be the
   cheapest way out of a red run.
 - `refactor` still refuses to start without a test that ran, unless there is no verification
   command at all.
@@ -55,7 +59,9 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
 It is replaced once per run. The replacement never comes from the author's vendor or from
 the failed critic's quota pool; another vendor is preferred to another pool of the same one.
 A critic fixed in `[roles]` is replaced too, as in a handoff. If the replacement fails as
-well, the run goes on and its `proof` has no `review`.
+well, the run goes on and its `proof` has no `review`. The exception: if the last critic
+that answered had blocked the change, nobody has confirmed the repair, so the run fails with
+those findings and `--resume` asks a critic again.
 
 ### `none` is not a failure
 The run stays `done`, exit code 0, and its branch is committed: a project without tests and
@@ -75,9 +81,9 @@ a user without a second vendor must still be able to work. What changes is what 
 - `tests` means "the tests that exist passed", not "the tests are good". An agent can still
   weaken a test or the script behind `npm test`; freezing the checks is the next step of
   phase 16.
-- Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Maven, Gradle)
+- Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.
-- "The project had pytest files" goes by pytest's default names (`test_*.py`, `*_test.py`).
+- "The project had test files" goes by the default names (`test_*.py`, `*_test.py`).
   With custom names, deleting every test gives `review` or `none`, not a failure.
 - After a handoff the critic may come from the stuck worker's vendor (ADR 0007), so it may
   see some of its own vendor's lines.

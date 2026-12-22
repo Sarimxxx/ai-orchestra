@@ -173,6 +173,18 @@ async def workspace_diff(workspace: Workspace) -> str:
     )
 
 
+async def workspace_tree(workspace: Workspace) -> str:
+    """The git tree id of the worktree's content, as :func:`commit` would record it."""
+    await _stage(workspace)
+    return await _wt_git(workspace, "write-tree")
+
+
+async def head_commit(workspace: Workspace) -> tuple[str, str]:
+    """Full ids of the worktree's last commit and of its tree."""
+    commit_id, tree = (await _wt_git(workspace, "rev-parse", "HEAD", "HEAD^{tree}")).split()
+    return commit_id, tree
+
+
 async def commit(workspace: Workspace, message: str) -> str | None:
     """Commit the worktree's changes; ``None`` if there was nothing to commit."""
     await _stage(workspace)
@@ -202,6 +214,8 @@ class VerifyResult:
     returncode: int | None = None
     #: The commands that ran to the end without a single test (:func:`ran_no_tests`).
     empty: tuple[str, ...] = ()
+    #: Those of them whose runner found no test at all (pytest and unittest exit code 5).
+    uncollected: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
@@ -479,34 +493,55 @@ def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) ->
     """Whether a check ended normally without running any test.
 
     pytest and unittest say so with exit code 5, which is a failure for any other
-    program. ``go test`` and ``cargo test`` succeed without tests, so their output
-    decides. Other tools are trusted: exit code 0 counts as a passed check."""
+    program; they exit with 0 when every test was skipped. ``go test``, ``cargo test`` and
+    Maven succeed without tests, so their output decides. Other tools are trusted: exit
+    code 0 counts as a passed check."""
     if returncode == 5:
         return _is_pytest(command)
-    if returncode != 0:
-        return False
+    return returncode == 0 and _nothing_tested(command, output)
+
+
+def _nothing_tested(command: Sequence[str], output: str) -> bool:
     tool = Path(command[0]).stem.lower()
     if tool == "go":
         lines = output.splitlines()
         tested = any(x.startswith("ok") and "[no tests to run]" not in x for x in lines)
         return not tested and ("[no test files]" in output or "[no tests to run]" in output)
+    if tool == "mvn":
+        return "No tests to run" in output and not re.search(r"Tests run: [1-9]", output)
+    if _is_pytest(command) and _all_skipped(output):
+        return True
     if tool == "cargo":
         counts = re.findall(r"^running (\d+) tests?$", output, re.MULTILINE)
         return bool(counts) and all(count == "0" for count in counts)
     return "no tests ran" in output
 
 
-#: File names pytest collects by default.
-_PYTEST_FILES = (":(glob)**/test_*.py", ":(glob)**/*_test.py")
+def _all_skipped(output: str) -> bool:
+    """The last summary of pytest or unittest names skipped tests and none that ran."""
+    if ran := re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE):  # unittest
+        skipped = re.findall(r"^OK \(.*?skipped=(\d+)", output, re.MULTILINE)
+        return int(ran[-1]) <= (int(skipped[-1]) if skipped else 0)
+    summary = re.findall(r"^.*\b\d+ [a-z]+.* in \d+\.\d+s.*$", output, re.MULTILINE)
+    return bool(summary) and not re.search(r"\d+ (passed|xfailed|xpassed)", summary[-1])
+
+
+#: File names each runner collects by default.
+_TEST_FILES = {
+    "pytest": (":(glob)**/test_*.py", ":(glob)**/*_test.py"),
+    "unittest": (":(glob)**/test*.py",),
+}
 
 
 async def tests_vanished(workspace: Workspace, result: VerifyResult) -> bool:
-    """pytest found nothing to run although the project had test files before the run:
+    """pytest or unittest found nothing to run although the project had test files before the run:
     the change removed or broke them, which is not the same as a project without tests."""
-    if not any(_is_pytest(command.split()) for command in result.empty):
+    words = {Path(part).stem.lower() for command in result.uncollected for part in command.split()}
+    files = [spec for runner, specs in _TEST_FILES.items() if runner in words for spec in specs]
+    if not files:
         return False
     # `ls-tree` knows no glob pathspecs; `grep -l ""` lists the non-empty matching files
-    found = await git(workspace.repo, "grep", "-l", "-e", "", workspace.base, "--", *_PYTEST_FILES)
+    found = await git(workspace.repo, "grep", "-l", "-e", "", workspace.base, "--", *files)
     if found.returncode not in (0, 1):  # fail closed: a check that cannot tell
         raise OrchestraError(f"git grep failed: {found.stderr_text.strip()}")
     return found.returncode == 0
@@ -522,7 +557,7 @@ async def _run_checks(
     log_parts: list[str] = []
     shown: list[str] = []
     empty: list[str] = []
-    no_tests_code: int | None = None
+    uncollected: list[str] = []
     for command in commands:
         argv = _resolve_argv(command, forbidden_roots)
         shown.append(" ".join(command))
@@ -534,16 +569,26 @@ async def _run_checks(
         if not result.killed and ran_no_tests(command, result.returncode, output):
             # says nothing about the code, so the next command still has its turn
             empty.append(shown[-1])
-            no_tests_code = no_tests_code or result.returncode or None
+            if result.returncode == 5:
+                uncollected.append(shown[-1])
         elif not result.ok:
             status = "timed out" if result.killed else f"exit {result.returncode}"
             log_parts.append(f"[{status}]")
             log = _tail("\n".join(log_parts))
-            return VerifyResult(False, log, tuple(shown), result.returncode, tuple(empty))
+            code = result.returncode
+            return VerifyResult(
+                False, log, tuple(shown), code, tuple(empty), uncollected=tuple(uncollected)
+            )
     log = _tail("\n".join(log_parts))
-    if len(empty) == len(shown) and no_tests_code is not None:
-        return VerifyResult(False, log, tuple(shown), no_tests_code, tuple(empty))
-    return VerifyResult(True, log, tuple(shown), empty=tuple(empty))
+    nothing = len(empty) == len(shown) and bool(uncollected)
+    return VerifyResult(
+        not nothing,
+        log,
+        tuple(shown),
+        5 if nothing else None,
+        tuple(empty),
+        uncollected=tuple(uncollected),
+    )
 
 
 def _pathsep() -> str:

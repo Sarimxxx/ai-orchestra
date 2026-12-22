@@ -96,6 +96,8 @@ def fake_edit(prompt: str, scenario: str) -> None:
     if "Write or update documentation" in prompt:
         Path("NOTES.md").write_text("# notes\n", encoding="utf-8")
         return
+    if scenario == "delete-config":
+        Path("pyproject.toml").unlink()
     if scenario == "delete-tests":
         for path in Path().glob("test_*.py"):
             path.unlink()
@@ -129,6 +131,10 @@ def schema_arg(args: list[str], flag: str) -> dict | None:
 
 def no_review(scenario: str, args: list[str]) -> str:
     """``no-review``: every call works, but a review hits the limit."""
+    if scenario == "findings-once":  # objects to the first version, then hits the limit
+        log = Path("prompts.log")
+        seen = log.is_file() and "previous attempt was rejected" in log.read_text(encoding="utf-8")
+        scenario = "no-review" if seen else "findings"
     if scenario != "no-review":
         return scenario
     schema = schema_arg(args, "--json-schema") or {}

@@ -338,10 +338,23 @@ class _Supervisor:
                         await task
 
     async def _exited(self) -> int:
-        """Return the child's exit code as soon as it exits, pipes open or not."""
-        while (code := self._process.returncode) is None:
-            await asyncio.sleep(_EXIT_POLL_S)
-        return code
+        """Return the child's exit code as soon as it exits, pipes open or not.
+
+        ``Process.wait`` wakes us without delay, but only once the pipes are closed too
+        (Python 3.11 to 3.14); the poll covers a descendant that keeps them open.
+        """
+        waiter = asyncio.ensure_future(self._process.wait())
+        try:
+            while (code := self._process.returncode) is None:
+                done, _ = await asyncio.wait({waiter}, timeout=_EXIT_POLL_S)
+                if done:
+                    return waiter.result()
+            return code
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
 
     async def _pump(
         self,

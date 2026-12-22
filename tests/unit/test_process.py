@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from orchestra.core import process
 from orchestra.core.errors import UnsafeExecutableError
 from orchestra.core.process import (
     ProcessResult,
@@ -108,6 +109,17 @@ def test_leftover_grandchildren_die_after_normal_exit(
     assert result.ok, result.stderr_text
     orphan = int(result.stdout_text.split()[0])
     assert wait_until_dead(orphan), "orphaned grandchild outlived its supervisor"
+
+
+def test_a_finished_child_is_noticed_without_waiting_for_a_poll(
+    child_argv: Argv, child_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its exit wakes the supervisor. The poll is only for a child whose descendant keeps
+    the pipes open (above); it used to add about 60 ms to every process we start."""
+    monkeypatch.setattr(process, "_EXIT_POLL_S", 60.0)
+    result = run(child_argv("echo", "3"), child_env, stdin=b"")
+    assert result.returncode == 3
+    assert result.duration_s < 30
 
 
 def test_idle_timeout_fires_on_silence(child_argv: Argv, child_env: dict[str, str]) -> None:

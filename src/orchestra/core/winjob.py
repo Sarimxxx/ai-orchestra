@@ -24,6 +24,7 @@ _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
+_PROCESS_SUSPEND_RESUME = 0x0800
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _THREAD_SUSPEND_RESUME = 0x0002
 _TH32CS_SNAPTHREAD = 0x0000_0004
@@ -111,10 +112,14 @@ class _ProcessEntry32W(ctypes.Structure):
 
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_ntdll = ctypes.WinDLL("ntdll")
 
 
 def _bind(name: str, restype: Any, *argtypes: Any) -> Any:
-    function = getattr(_kernel32, name)
+    return _typed(getattr(_kernel32, name), restype, *argtypes)
+
+
+def _typed(function: Any, restype: Any, *argtypes: Any) -> Any:
     function.restype = restype
     function.argtypes = list(argtypes)
     return function
@@ -147,6 +152,13 @@ _Thread32Next = _bind("Thread32Next", wintypes.BOOL, _H, ctypes.POINTER(_ThreadE
 _Process32FirstW = _bind("Process32FirstW", wintypes.BOOL, _H, ctypes.POINTER(_ProcessEntry32W))
 _Process32NextW = _bind("Process32NextW", wintypes.BOOL, _H, ctypes.POINTER(_ProcessEntry32W))
 _CloseHandle = _bind("CloseHandle", wintypes.BOOL, _H)
+#: Exported by ntdll but not part of the documented Win32 API, so it may be missing one
+#: day: :func:`resume_process` then falls back to the documented thread walk.
+_NtResumeProcess: Any = (
+    _typed(_ntdll.NtResumeProcess, wintypes.LONG, _H)
+    if hasattr(_ntdll, "NtResumeProcess")
+    else None
+)
 _GetProcessTimes = _bind(
     "GetProcessTimes",
     wintypes.BOOL,
@@ -233,11 +245,23 @@ class JobObject:
             _CloseHandle(handle)
 
 
-def resume_process(pid: int) -> int:
-    """Resume every thread of a process created with ``CREATE_SUSPENDED``.
+def resume_process(pid: int) -> None:
+    """Let a process created with ``CREATE_SUSPENDED`` run; ``OSError`` if it cannot.
 
-    Returns the number of threads resumed; raises ``OSError`` if none could be resumed.
+    One ``NtResumeProcess`` call takes microseconds. The fallback looks for the thread in
+    a snapshot of every thread on the machine: about 50 ms for each process we start.
     """
+    process: int | None = _OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+    if process:
+        try:
+            if _NtResumeProcess is not None and _NtResumeProcess(process) >= 0:
+                return
+        finally:
+            _CloseHandle(process)
+    _resume_threads(pid)
+
+
+def _resume_threads(pid: int) -> None:
     snapshot: int | None = _CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
     if not snapshot or snapshot == _INVALID_HANDLE_VALUE:
         raise _last_error()
@@ -261,7 +285,6 @@ def resume_process(pid: int) -> int:
         _CloseHandle(snapshot)
     if not resumed:
         raise OSError(f"no thread of process {pid} could be resumed")
-    return resumed
 
 
 def terminate_pid(pid: int, exit_code: int = 1) -> bool:

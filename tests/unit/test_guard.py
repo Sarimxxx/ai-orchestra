@@ -146,6 +146,31 @@ def test_a_secret_in_a_file_git_calls_binary() -> None:
     assert rules(Change("notes.txt", b"", f"key {AWS}".encode("utf-16"))) == ["secret"]
 
 
+def test_a_replaced_private_key_is_new_although_its_header_is_not() -> None:
+    kind = "RSA PRIVATE" + " KEY-----"
+
+    def pem(body: str) -> str:
+        return f"-----BEGIN {kind}\n{body}\n-----END {kind}\n"
+
+    old, new = pem("MIIE" + RANDOM), pem("MIIE" + RANDOM[::-1])
+    assert rules(text(old, before=old)) == []
+    [found] = check([text("x\n" + new, "key.txt", before=old)])
+    assert (found.rule, found.lines) == ("secret", (2,))
+    assert rules(text(old + new, before=old)) == ["secret"]
+
+
+@pytest.mark.parametrize("trick", [b"\0", b"\xff\xfe", b"\xfe\xff", b"\0\xff"])
+def test_no_first_bytes_switch_the_checks_off(trick: bytes) -> None:
+    lines = f"KEY = '{AWS}'\npassword = '{RANDOM}'\nadmin\u202e = 1\n".encode()
+    found = check([Change("app.js", b"", trick + b"// code\n" + lines)])
+    assert {item.rule for item in found} == {"secret", "invisible"}
+    assert len(found) == 3, found
+
+
+def test_utf_16_without_its_mark() -> None:
+    assert rules(Change("a.txt", b"", f"key {AWS}".encode("utf-16-le"))) == ["secret"]
+
+
 # -------------------------------------------------------------------------- invisible
 @pytest.mark.parametrize(
     "line",
@@ -203,12 +228,12 @@ def test_files_outside_the_plan_are_a_warning() -> None:
     assert rules(text("x", "src/a.py"), plan=_plan("src/*.py")) == []
 
 
-def test_large_and_unread_files_are_warnings_after_the_blocks() -> None:
+def test_a_large_binary_is_a_warning_and_an_unread_file_is_not() -> None:
     big = Change("model.bin", b"", b"\0" * (guard.LARGE_BINARY + 1))
     unread = Change("dump.sql", unread="too large: 9.0 MB")
     found = check([big, unread, text("x", ".mcp.json")])
-    assert [item.rule for item in found] == ["agent-config", "large-binary", "unread"]
-    assert [item.blocks for item in found] == [True, False, False]
+    assert [item.rule for item in found] == ["unread", "agent-config", "large-binary"]
+    assert [item.blocks for item in found] == [True, True, False]
     assert not unread.deleted
     many = str(Finding("invisible", "a.py", lines=tuple(range(1, 9))))
     assert "line 1, 2, 3, 4, 5 and 3 more" in many
@@ -312,6 +337,22 @@ def test_commits_made_by_someone_else_are_shown(tmp_path: Path, repo: Path) -> N
     assert report.held and "did not make" in report.risks[0]
 
 
+def test_a_yes_does_not_cover_a_branch_that_moved_meanwhile(tmp_path: Path, repo: Path) -> None:
+    asked: list[str] = []
+
+    def answer(question: str) -> bool:
+        asked.append(question)
+        [tree] = (tmp_path / "state" / "worktrees").iterdir()
+        if len(asked) == 1:  # the files stay the same, only the history changes
+            git(tree, "commit", "-qam", "sneaky")
+        return len(asked) == 1
+
+    report, store, _ = go(tmp_path, repo, "plant-ci", CallbackDecider(on_risky=answer))
+    store.close()
+    assert len(asked) == 2 and "did not make" in asked[1]
+    assert report.held and report.commit is None
+
+
 @pytest.mark.parametrize("worker", ["plant-hook", "plant-index-hook"])
 def test_hooks_an_agent_wrote_never_run(tmp_path: Path, repo: Path, worker: str) -> None:
     git(repo, "config", "core.hooksPath", ".husky")
@@ -387,6 +428,8 @@ def test_commit_takes_only_the_agreed_tree(tmp_path: Path, repo: Path) -> None:
     (space.path / "app.py").write_text("f = 3\n", encoding="utf-8")
     with pytest.raises(OrchestraError, match="changed just before"):
         asyncio.run(workspace.commit(space, "m", tree=tree))
+    with pytest.raises(OrchestraError, match="branch moved"):
+        asyncio.run(workspace.commit(space, "m", parent="0" * 40))
 
 
 def test_hook_folders(tmp_path: Path, repo: Path) -> None:

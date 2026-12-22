@@ -6,8 +6,8 @@ being merged at all:
 
 * **blocking**: new secrets, CI definitions, git hooks, settings of agents and editors
   (they run commands or steer the next agent), invisible and bidi characters, commits the
-  controller did not make;
-* **warnings**: files the plan does not name, large binaries, content that was not read.
+  controller did not make, and content that was too large to read;
+* **warnings**: files the plan does not name, large binaries.
 
 It is a pure function: ``workspace.tree_changes`` reads the content from git, the run
 engine asks the person. File contents are read as they are, not through ``git diff``: an
@@ -55,7 +55,7 @@ LABELS: dict[Rule, str] = {
     "large-binary": "large binary file",
     "unread": "content not checked",
 }
-_WARNINGS: frozenset[Rule] = frozenset({"outside-plan", "large-binary", "unread"})
+_WARNINGS: frozenset[Rule] = frozenset({"outside-plan", "large-binary"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,15 +109,14 @@ def check(
     hooks = tuple(folded for item in hook_dirs if (folded := _fold(item)))
     # What git already had is not news, wherever it moved to: a renamed file is one
     # deletion and one addition here.
-    known = [_text(change.before) for change in changes if change.before]
-    known_lines = {line for text in known for line in _lines(text)}
+    known = _Known([view for change in changes for view in _views(change.before)])
     found: list[Finding] = []
     for change in changes:
         found += _path_findings(change, hooks)
         if change.unread:
             found.append(Finding("unread", change.path, change.unread))
         elif change.after is not None:
-            found += _content_findings(change.path, change.after, known, known_lines)
+            found += _content_findings(change.path, change.after, known)
     found += _outside(changes, plan)
     return sorted(found, key=lambda finding: not finding.blocks)
 
@@ -277,36 +276,67 @@ def _is_binary(data: bytes) -> bool:
     return b"\0" in data[:8000] and not data.startswith((b"\xff\xfe", b"\xfe\xff"))
 
 
-def _text(data: bytes) -> str:
-    # Windows PowerShell's ">" writes UTF-16, which git takes for binary
-    utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
-    return data.decode("utf-16" if utf16 else "utf-8", errors="replace")
+def _views(data: bytes) -> list[str]:
+    """Every way a program may read ``data``: no first bytes may switch a check off. The
+    plain view comes first; UTF-16 (Windows PowerShell's ">") also without its mark."""
+    views = [data.decode("utf-8", errors="replace")]
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        views.append(data.decode("utf-16", errors="replace"))
+    if b"\0" in data:
+        views.append(data.replace(b"\0", b"").decode("utf-8", errors="replace"))
+    return views
+
+
+def _readable(text: str) -> bool:
+    """Mostly text, whatever single bytes were put in: only then guesses make sense."""
+    return text.count("\ufffd") * 10 <= len(text)
 
 
 def _lines(text: str) -> list[str]:
     return [line.rstrip("\r") for line in text.split("\n")]
 
 
-def _content_findings(
-    path: str, data: bytes, known: list[str], known_lines: set[str]
-) -> Iterator[Finding]:
+class _Known:
+    """What git already had in the changed files, wherever it moved to."""
+
+    def __init__(self, texts: list[str]) -> None:
+        self.texts = texts
+        self.lines = {line for text in texts for line in _lines(text)}
+        self.keys = {key for text in texts for _, key in _private_keys(text)}
+
+
+def _content_findings(path: str, data: bytes, known: _Known) -> Iterator[Finding]:
     binary = _is_binary(data)
     if binary and len(data) > LARGE_BINARY:
         yield Finding("large-binary", path, _megabytes(len(data)))
-    secrets: dict[str, list[int]] = {}
-    hidden: list[int] = []
-    for number, line in enumerate(_lines(_text(data)), 1):
-        if line in known_lines:
-            continue
-        for name, value in _secrets(line, guess=not binary):
-            if not any(value in text for text in known):
-                secrets.setdefault(name, []).append(number)
-        if not binary and _hides(line, first=number == 1):
-            hidden.append(number)
+    secrets: dict[str, set[int]] = {}
+    hidden: set[int] = set()
+    for view in _views(data):
+        readable = _readable(view)
+        for number, key in _private_keys(view):
+            if key not in known.keys:
+                secrets.setdefault("private key", set()).add(number)
+        for number, line in enumerate(_lines(view), 1):
+            if line in known.lines:
+                continue
+            for name, value in _secrets(line, guess=readable):
+                if not any(value in text for text in known.texts):
+                    secrets.setdefault(name, set()).add(number)
+            if readable and _hides(line, first=number == 1):
+                hidden.add(number)
     for name, numbers in secrets.items():
-        yield Finding("secret", path, name, () if binary else tuple(dict.fromkeys(numbers)))
+        yield Finding("secret", path, name, () if binary else tuple(sorted(numbers)))
     if hidden:
-        yield Finding("invisible", path, lines=tuple(hidden))
+        yield Finding("invisible", path, lines=tuple(sorted(hidden)))
+
+
+def _private_keys(text: str) -> Iterator[tuple[int, str]]:
+    """Line and whole text of every private key. The header alone is the same in all of
+    them, so a replaced key would look like the old one."""
+    for match in _PRIVATE_KEY.finditer(text):
+        end = text.find("-----END", match.end(), match.end() + 20_000)
+        block = text[match.start() : end if end >= 0 else match.end() + 20_000]
+        yield text.count("\n", 0, match.start()) + 1, re.sub(r"\s+", "", block)
 
 
 def _megabytes(size: int) -> str:
@@ -339,7 +369,7 @@ _TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
 #: Every pattern here needs one of these; most lines have none, and this check is cheap.
 _HINT = re.compile(
     r"AKIA|ASIA|ABIA|ACCA|gh[pousr]_|github_pat_|\bgl[a-z]+-|\bsk-|AIza|GOCSPX|\bxox|\bxapp-"
-    r"|hooks\.slack|[rs]k_|npm_|pypi-|\bhf_|\bSG\.|:AA|\bdo[opr]_|PRIVATE KEY"
+    r"|hooks\.slack|[rs]k_|npm_|pypi-|\bhf_|\bSG\.|:AA|\bdo[opr]_"
     r"|(?i:key|secret|token|passw|credential|auth)"
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
@@ -359,8 +389,6 @@ def _secrets(line: str, *, guess: bool) -> Iterator[tuple[str, str]]:
     """Kind and text of every secret in ``line``; ``guess`` adds assignments of random text."""
     if not _HINT.search(line):
         return
-    if key := _PRIVATE_KEY.search(line):
-        yield "private key", key[0]
     known = False
     for name, pattern in _TOKENS:
         for match in pattern.finditer(line):

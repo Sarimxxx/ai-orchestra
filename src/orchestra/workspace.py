@@ -321,11 +321,16 @@ async def hook_dirs(repo: Path) -> list[str]:
     return [path.relative_to(root).as_posix()]
 
 
-async def commit(workspace: Workspace, message: str, *, tree: str | None = None) -> str | None:
-    """Commit the worktree's changes; ``None`` if there was nothing to commit. ``tree`` is
-    the content that was agreed to: anything else is refused."""
+async def commit(
+    workspace: Workspace, message: str, *, tree: str | None = None, parent: str | None = None
+) -> str | None:
+    """Commit the worktree's changes; ``None`` if there was nothing to commit. ``tree`` and
+    ``parent`` are the content and the last commit that were agreed to: anything else is
+    refused."""
     if await workspace_tree(workspace) != tree and tree is not None:
         raise OrchestraError("the worktree changed just before the commit; nothing was committed")
+    if parent is not None and (await head_commit(workspace))[0] != parent:
+        raise OrchestraError("the branch moved just before the commit; nothing was committed")
     if not await _wt_git(workspace, "diff", "--cached", "--name-only"):
         return None
     await _wt_git(workspace, "commit", "-q", "-m", message)

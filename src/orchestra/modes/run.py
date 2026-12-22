@@ -1060,16 +1060,21 @@ class RunEngine:
         ]
         return "\n".join(lines)
 
-    async def _guarded(self, ctx: _Context, workspace: Workspace, report: RunReport) -> str | None:
-        """The tree to commit, once nothing in it needs a person's yes or a person gave it;
-        ``None`` stops the run before the commit. A yes is about one tree: if the files
-        changed while the question was open, the new content is checked again."""
+    async def _guarded(
+        self, ctx: _Context, workspace: Workspace, report: RunReport
+    ) -> tuple[str, str] | None:
+        """The tree to commit and the commit to put it on, once nothing needs a person's yes
+        or a person gave it; ``None`` stops the run before the commit. A yes covers exactly
+        what was shown: if the files, the branch or the findings changed while the question
+        was open, the new state is checked again."""
         agreed = None
         while True:
             tree = await workspace_tree(workspace)
-            found = await self._guard(ctx, workspace, tree)
+            head, _ = await head_commit(workspace)
+            found = await self._guard(ctx, workspace, tree, head)
             report.risks = [str(item) for item in found if item.blocks]
-            if not report.risks or tree == agreed:
+            state = (tree, head, tuple(report.risks))
+            if not report.risks or state == agreed:
                 break
             question = "\n  - ".join(
                 ["This change contains things that only you can accept:", *report.risks]
@@ -1085,7 +1090,7 @@ class RunEngine:
                     f"worktree, and 'orchestra run --resume {ctx.run_id}' asks again"
                 )
                 return None
-            agreed = tree
+            agreed = state
         if report.risks:
             report.notes += [f"accepted by you: {risk}" for risk in report.risks]
             self.store.set_meta(ctx.run_id, "guard.accepted", "\n".join(report.risks))
@@ -1098,14 +1103,15 @@ class RunEngine:
             for item in found
             if not item.blocks and item.rule != "outside-plan"
         ]
-        return tree
+        return tree, head
 
-    async def _guard(self, ctx: _Context, workspace: Workspace, tree: str) -> list[guard.Finding]:
+    async def _guard(
+        self, ctx: _Context, workspace: Workspace, tree: str, head: str
+    ) -> list[guard.Finding]:
         changes = await tree_changes(workspace, tree)
         folders = await hook_dirs(workspace.repo)
         # large files take seconds: a thread keeps the window and the cancel watcher going
         found = await asyncio.to_thread(guard.check, changes, plan=ctx.plan, hook_dirs=folders)
-        head, _ = await head_commit(workspace)
         own = self.store.meta(ctx.run_id).get("commit")
         if head != workspace.base and not (own and head.startswith(own)):
             # their content may differ from the result: a secret added and removed again
@@ -1124,9 +1130,10 @@ class RunEngine:
         stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
         took_over = f" (took over from {stuck})" if stuck else ""
         # after the questions: a person may have edited the worktree while one was open
-        tree = await self._guarded(ctx, ctx.workspace, report)
-        if tree is None:
+        agreed = await self._guarded(ctx, ctx.workspace, report)
+        if agreed is None:
             return False
+        tree, head = agreed
         proof = ctx.proof(tree)
         if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
             report.notes.append("the code changed after the checks passed: they do not count")
@@ -1136,7 +1143,7 @@ class RunEngine:
             f"Run {ctx.run_id}; worker {worker}{took_over}; {critic}.\n"
             f"Proof: {proof}."
         )
-        sha = await commit(ctx.workspace, message, tree=tree)
+        sha = await commit(ctx.workspace, message, tree=tree, parent=head)
         report.commit = sha
         if sha is None:
             report.notes.append("nothing to commit")

@@ -42,9 +42,9 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
 - **A guard before the commit** (`guard.py`): new secrets, changes to CI, git hooks and agent
   or editor settings, and invisible characters are committed only after a person's yes. It
   finds accidents and simple tricks, not every leak: secrets are known token formats and
-  random text assigned to a key-like name, files over 5 MB are named but not read, and
-  scripts in `package.json` or build files count as code. The critic sees the diff before the
-  guard does.
+  random text assigned to a key-like name, files over 5 MB are not read and
+  need the same yes, and scripts in `package.json` or build files count as code. The critic
+  sees the diff before the guard does.
 - The controller runs git in the worktree with **every hook off**: a relative
   `core.hooksPath` names files the agent can write.
 - The **window** (`orchestra app`, ADR 0013) opens no port and starts no server. Its page

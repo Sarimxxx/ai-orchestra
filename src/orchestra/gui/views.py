@@ -66,6 +66,7 @@ def run_row(summary: RunSummary, cost: history.RunCost, task: str | None) -> Jso
         "calls": summary.calls,
         "providers": list(summary.providers),
         "branch": summary.branch,
+        "proof": summary.proof,
         "cost": cost.describe(),
         "task": history.one_line(task or "", 200),
     }
@@ -91,7 +92,8 @@ def run_report(report: RunReport) -> Json:
         ],
         "plan": text(report.plan.summary) if report.plan else None,
         "answer": text(report.research.answer) if report.research else None,
-        "verified": None if verification is None else verification.passed,
+        "proof": report.proof,
+        "checks": None if verification is None else verification.outcome,
         "findings": (
             []
             if review is None

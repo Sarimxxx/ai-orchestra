@@ -54,6 +54,7 @@ def finished_run(store: StateStore, repo: Path, *, change: str = "x = 2\n") -> i
         "branch": branch,
         "base": base,
         "commit": sha,
+        "proof": "tests",
         "task": "fix the value\nmore words",
     }.items():
         store.set_meta(run_id, key, value)

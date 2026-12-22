@@ -136,6 +136,8 @@ class RunSummary:
     agent_seconds: float
     providers: tuple[str, ...]
     branch: str | None
+    #: What backs the result (ADR 0015); ``None`` = not a finished writing run, or older.
+    proof: str | None = None
 
 
 _RUN_SUMMARY_SQL = """
@@ -143,7 +145,8 @@ _RUN_SUMMARY_SQL = """
            COUNT(a.id) AS calls,
            COALESCE(SUM(a.duration_s), 0.0) AS agent_seconds,
            GROUP_CONCAT(DISTINCT a.provider) AS providers,
-           (SELECT value FROM run_meta m WHERE m.run_id = r.id AND m.key = 'branch') AS branch
+           (SELECT value FROM run_meta m WHERE m.run_id = r.id AND m.key = 'branch') AS branch,
+           (SELECT value FROM run_meta m WHERE m.run_id = r.id AND m.key = 'proof') AS proof
     FROM runs r LEFT JOIN attempts a ON a.run_id = r.id
 """
 
@@ -170,6 +173,7 @@ def _summary(row: sqlite3.Row) -> RunSummary:
         agent_seconds=float(row["agent_seconds"]),
         providers=tuple(sorted(providers)),
         branch=None if row["branch"] is None else str(row["branch"]),
+        proof=str(row["proof"]) if row["proof"] else None,
     )
 
 

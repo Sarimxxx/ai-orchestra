@@ -1165,12 +1165,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "branch": report.branch,
                 "worktree": report.worktree,
                 "commit": report.commit,
+                "proof": report.proof,
                 "notes": report.notes,
                 "steps": [asdict(step) for step in report.steps],
                 "plan": report.plan.model_dump() if report.plan else None,
                 "research": report.research.model_dump() if report.research else None,
                 "verification": {
-                    "passed": report.verification.passed,
+                    "passed": report.verification.proven,
+                    "outcome": report.verification.outcome,
                     "commands": list(report.verification.commands),
                 }
                 if report.verification
@@ -1298,6 +1300,7 @@ def _escalation_json(found: escalate.EscalationReport) -> dict[str, Any]:
                 "run_id": rung.report.run_id if rung.report else None,
                 "branch": rung.report.branch if rung.report else None,
                 "commit": rung.report.commit if rung.report else None,
+                "proof": rung.report.proof if rung.report else None,
                 "skipped": rung.skipped or None,
                 "error": rung.error or None,
             }
@@ -1327,7 +1330,9 @@ def _print_escalation(found: escalate.EscalationReport) -> None:
     if winner is None or winner.report is None:
         print("\nEvery tier failed; the failed branches are kept for a look.")
         return
-    print(f"\nSolved on tier {winner.tier} by {winner.worker}.")
+    verb = "Finished" if winner.report.proof == "none" else "Solved"
+    print(f"\n{verb} on tier {winner.tier} by {winner.worker}.")
+    _print_proof(winner.report)
     if winner.report.branch:
         print(f"Review and merge it yourself:  git diff HEAD...{winner.report.branch}")
 
@@ -1350,6 +1355,7 @@ def _race_json(found: race.RaceReport) -> dict[str, Any]:
                 "status": entry.report.status if entry.report else "error",
                 "error": entry.error,
                 "tested": entry.tested,
+                "proof": entry.report.proof if entry.report else None,
                 "repairs": entry.repairs,
                 "diff_lines": entry.diff_lines,
                 "branch": entry.report.branch if entry.report else None,
@@ -1385,6 +1391,8 @@ def _print_race(found: race.RaceReport) -> None:
     won = found.entries[found.winner].report
     judge = f" ({found.judge})" if found.judge else ""
     print(f"\nWinner by {found.decided_by}{judge}: {found.reason}")
+    if won is not None:
+        _print_proof(won)
     if won is not None and won.branch:
         print(f"Review and merge it yourself:  git diff HEAD...{won.branch}")
     losers = [
@@ -1465,6 +1473,7 @@ def _outcome_json(outcome: batch.TaskOutcome) -> dict[str, Any]:
         "roles": report.roles if report else {},
         "branch": report.branch if report else None,
         "commit": report.commit if report else None,
+        "proof": report.proof if report else None,
         "notes": report.notes if report else [],
     }
 
@@ -1484,13 +1493,22 @@ def _print_batch(found: batch.BatchReport) -> None:
         print(f"  #{outcome.index:<3} {outcome.status.upper():<8} {run:<9} {worker}")
         print(f"       {outcome.task.task.splitlines()[0][:100]}")
         if report and report.branch and report.status == "done":
-            print(f"       branch {report.branch} (commit {report.commit})")
+            print(f"       branch {report.branch} (commit {report.commit}); proof: {report.proof}")
         if outcome.error:
             print(f"       {outcome.error[:200]}")
     if found.count("parked"):
         _hint(i18n.t("hint_parked"))
     if found.count("failed"):
         print("Continue a failed task:  orchestra run --resume RUN_ID")
+
+
+def _print_proof(report: RunReport) -> None:
+    """What backs the result (ADR 0015); nothing for runs that wrote no code."""
+    if report.proof is None:
+        return
+    print(f"  proof: {report.proof}")
+    if report.proof == "none":
+        _hint(i18n.t("hint_unproven"))
 
 
 def _print_run(report: RunReport) -> None:
@@ -1513,7 +1531,8 @@ def _print_run(report: RunReport) -> None:
     for note in report.notes:
         print(f"  note: {note}")
     verification = report.verification
-    if verification is not None and (verification.skipped or verification.no_tests):
+    _print_proof(report)
+    if verification is not None and verification.outcome == "no-tests":
         _hint(i18n.t("hint_no_tests"))
     if report.branch and report.status == "done":
         print(f"\nBranch {report.branch} (commit {report.commit}); worktree {report.worktree}")
@@ -1559,6 +1578,7 @@ def _run_json(run: StateRunSummary, cost: history.RunCost) -> dict[str, Any]:
         "agent_seconds": round(run.agent_seconds, 1),
         "providers": list(run.providers),
         "branch": run.branch,
+        "proof": run.proof,
         "cost": cost.as_json(),
     }
 
@@ -1582,13 +1602,14 @@ def _cmd_history(args: argparse.Namespace) -> int:
         return 0
     print(
         f"{'id':>5}  {'started':<16}  {'mode':<14} {'status':<9} {'time':>7} {'calls':>5}  "
-        f"{'cost (5h window)':<26} branch"
+        f"{'cost (5h window)':<26} {'proof':<12} branch"
     )
     for run, cost in runs:
         print(
             f"{run.id:>5}  {history.local_time(run.created_at):<16}  {run.mode[:14]:<14} "
             f"{run.status[:9]:<9} {history.format_seconds(history.wall_seconds(run)):>7} "
-            f"{run.calls:>5}  {cost.describe()[:26]:<26} {run.branch or ''}".rstrip()
+            f"{run.calls:>5}  {cost.describe()[:26]:<26} "
+            f"{run.proof or '—':<12} {run.branch or ''}".rstrip()
         )
     return 0
 
@@ -1768,7 +1789,7 @@ def _print_run_detail(found: history.RunDetail, *, as_json: bool) -> None:
     print(f"  finished  {history.local_time(run.finished_at)}")
     print(f"  time      {history.format_seconds(history.wall_seconds(run))}")
     print(f"  cost      {found.cost.describe()} of the 5-hour window (estimate)")
-    for key in ("task", "branch", "worktree", "commit", "base", "fixes"):
+    for key in ("task", "branch", "worktree", "commit", "proof", "base", "fixes"):
         if key in found.meta:
             print(f"  {key:<9} {history.one_line(found.meta[key], 200)}")
     for key, value in sorted(found.meta.items()):

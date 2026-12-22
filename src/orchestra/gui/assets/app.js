@@ -18,7 +18,13 @@ const I18N = {
     merged: "Merged: commit {commit}", branch: "Branch", commit: "Commit", notes: "Notes",
     findings: "Findings", answer: "Answer", synthesis: "Synthesis", agreements: "Agreements",
     disagreements: "Disagreements", risks: "Risks", recommendation: "Recommendation",
-    verified: "Checks passed", not_verified: "Checks failed", no_runs: "No runs yet",
+    checks_failed: "Checks failed", checks_none: "No test ran", no_runs: "No runs yet",
+    proof_both: "Checked by tests and by a critic of another vendor",
+    proof_tests: "Checked by tests; no review",
+    proof_review: "Reviewed by a critic of another vendor; no test ran",
+    proof_none: "Nothing checked this result: no test ran and no critic reviewed it",
+    merge_unproven: "Nothing checked this result, or there is no record of it.\nRead the diff first. Merge {branch} anyway?",
+    merge_anyway: "Merge unchecked work",
     no_pools: "No providers enabled", unknown: "unknown", resets: "resets in {t}",
     as_of: "cached", steps: "Steps", log: "Log", run: "Run", truncated: "Diff is cut; see all with: {cmd}",
     need_text: "Write the task or question first.", need_project: "Choose a project folder first.",
@@ -42,7 +48,13 @@ const I18N = {
     merged: "Влито: коммит {commit}", branch: "Ветка", commit: "Коммит", notes: "Заметки",
     findings: "Замечания", answer: "Ответ", synthesis: "Итог", agreements: "Согласны",
     disagreements: "Расходятся", risks: "Риски", recommendation: "Рекомендация",
-    verified: "Проверки прошли", not_verified: "Проверки не прошли", no_runs: "Запусков пока нет",
+    checks_failed: "Проверки не прошли", checks_none: "Ни один тест не запускался", no_runs: "Запусков пока нет",
+    proof_both: "Проверено тестами и критиком другого вендора",
+    proof_tests: "Проверено тестами, ревью не было",
+    proof_review: "Проверено критиком другого вендора, тесты не запускались",
+    proof_none: "Результат никто не проверил: тесты не запускались, ревью не было",
+    merge_unproven: "Этот результат никто не проверил, или записи о проверке нет.\nСначала прочитайте diff. Всё равно влить {branch}?",
+    merge_anyway: "Влить непроверенное",
     no_pools: "Нет включённых провайдеров", unknown: "неизвестно", resets: "сброс через {t}",
     as_of: "из кэша", steps: "Шаги", log: "Журнал", run: "Запуск", truncated: "Diff обрезан; весь: {cmd}",
     need_text: "Сначала напишите задачу или вопрос.", need_project: "Сначала выберите папку проекта.",
@@ -257,6 +269,17 @@ function findingsView(findings) {
       f.suggestion ? el("div", { class: "text", text: "→ " + f.suggestion }) : null)));
 }
 
+// What backs a finished result (ADR 0015); a check mark only when tests really ran.
+const PROOFS = {
+  "tests+review": ["✓ ", "proof_both"], tests: ["✓ ", "proof_tests"],
+  review: ["○ ", "proof_review"], none: ["⚠ ", "proof_none"],
+};
+function proofView(proof) {
+  if (!Object.hasOwn(PROOFS, proof)) return null;
+  const [mark, key] = PROOFS[proof];
+  return el("div", { class: "proof " + (mark === "✓ " ? "tested" : "untested"), text: mark + t(key) });
+}
+
 function runActions(runId, branch, commit, merged) {
   if (!branch || !runId) return null;
   const row = el("div", { class: "row-actions" });
@@ -298,7 +321,10 @@ function showResult(box, op) {
   } else if (r.type === "run") {
     if (r.answer) box.append(el("pre", { class: "text", text: r.answer }));
     if (r.plan) box.append(el("div", { class: "section-title", text: t("plan_title") }), el("pre", { class: "text", text: r.plan }));
-    if (r.verified !== null) box.append(el("div", { text: r.verified ? "✓ " + t("verified") : "✗ " + t("not_verified") }));
+    const proof = proofView(r.proof);
+    if (proof) box.append(proof);
+    else if (r.checks === "failed") box.append(el("div", { text: "✗ " + t("checks_failed") }));
+    else if (r.checks === "no-tests") box.append(el("div", { text: "⚠ " + t("checks_none") }));
     if (r.branch) box.append(el("div", { class: "muted", text: t("branch") + ": " + r.branch + (r.commit ? " · " + t("commit") + ": " + r.commit : "") }));
     const notes = list(t("notes"), r.notes);
     if (notes) box.append(notes);
@@ -402,6 +428,8 @@ async function openRun(runId) {
     el("span", { class: "muted", text: run.mode })));
   body.append(el("pre", { class: "text", text: run.task }));
   if (run.branch) body.append(el("div", { class: "muted", text: t("branch") + ": " + run.branch + (run.commit ? " · " + t("commit") + ": " + run.commit : "") + (run.merged ? " · " + run.merged : "") }));
+  const proof = proofView(run.proof);
+  if (proof) body.append(proof);
   const actions = runActions(run.id, run.branch, run.commit && run.status === "done" ? run.commit : null, run.merged);
   if (actions) body.append(actions);
   if (run.steps.length) {
@@ -475,7 +503,8 @@ async function mergeRun(runId) {
   if (!check.clean) { toast(t("merge_dirty")); return; }
   // the person agrees to this exact target; Python refuses if HEAD moved since
   if (!(await ask(t("merge_q", { branch: check.branch, into: check.into, repo: check.repo }), t("merge")))) return;
-  const result = await call("merge", runId, check.into);
+  if (check.unproven && !(await ask(t("merge_unproven", { branch: check.branch }), t("merge_anyway")))) return;
+  const result = await call("merge", runId, check.into, check.unproven);
   if (result.ok) {
     toast(t("merged", { commit: result.commit }), "info");
     refreshHistory();

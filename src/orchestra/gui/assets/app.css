@@ -148,3 +148,5 @@ textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 }
 .modal { justify-content: center; align-items: center; }
 .confirm-box { background: var(--panel); border-radius: 10px; padding: 16px 20px; max-width: min(560px, 90vw); border: 1px solid var(--line); }
+.proof.tested { color: var(--ok); }
+.proof.untested { color: var(--warn); }

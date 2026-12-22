@@ -33,8 +33,9 @@ user's checkout and never merges.
    ```
 
 3. Runs can take 10–30 minutes: run it in the background.
-4. Read the JSON: `status`, `steps[]`, `branch`, `commit`, `worktree`, `review`,
-   `notes`. On success give the user the branch and the command to inspect it
+4. Read the JSON: `status`, `proof`, `steps[]`, `branch`, `commit`, `worktree`, `review`,
+   `notes`. Tell the user the `proof`: `tests+review`, `tests`, `review` or `none`
+   (nothing checked the result; never call that verified). On success give the user the branch and the command to inspect it
    (`git diff HEAD...<branch>`); merging is their decision. A stopped run can be
    continued with `--resume <run id>`.
 

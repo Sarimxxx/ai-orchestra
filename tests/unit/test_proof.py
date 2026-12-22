@@ -1,0 +1,296 @@
+"""What a finished run may claim (ADR 0015): tests, a review, both or nothing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestra import race
+from orchestra.application import branches
+from orchestra.cli import main
+from orchestra.core.errors import OrchestraError
+from orchestra.core.state import StateStore
+from orchestra.gui import views
+from orchestra.modes.run import RunEngine, RunReport
+from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
+from orchestra.roles import parse_roles
+from orchestra.workspace import VerifyResult, verify
+from tests.unit.test_batch import _write_config
+from tests.unit.test_run import git, make, repo, settings
+
+__all__ = ["repo"]
+
+
+def go(
+    tmp_path: Path,
+    repo: Path,
+    mode: str = "auto",
+    *,
+    worker: str = "solve",
+    critic: str = "ok",
+    spare: str | None = None,
+    policy: str = "always",
+    **options: Any,
+) -> tuple[RunReport, StateStore]:
+    """One run: codex works, agy reviews, ``spare`` adds Claude as a third vendor."""
+    providers: dict[str, Provider] = {
+        "codex": make(Codex, worker),
+        "antigravity": make(Antigravity, critic),
+    }
+    if spare is not None:
+        providers["claude-code"] = make(ClaudeCode, spare)
+    store = StateStore(tmp_path / "s.sqlite3")
+    engine = RunEngine(settings(tmp_path, critic=policy, **options), providers, store)  # type: ignore[arg-type]
+    try:
+        return asyncio.run(engine.run(mode, "make f return 2", repo)), store
+    except BaseException:
+        store.close()
+        raise
+
+
+def critics(store: StateStore, report: RunReport) -> list[tuple[str, str]]:
+    found = store.attempts(report.run_id or 0)
+    return [(a.provider, a.outcome) for a in found if a.role == "critic"]
+
+
+def python_project(repo: Path, **files: str) -> None:
+    (repo / "pyproject.toml").write_text("", encoding="utf-8")
+    for name, text in files.items():
+        (repo / f"{name}.py").write_text(text, encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "python project")
+
+
+# ----------------------------------------------------------------- the levels
+def test_the_four_levels(tmp_path: Path, repo: Path) -> None:
+    for name, critic, options, proof in (
+        ("both", "ok", {}, "tests+review"),
+        ("tests", "ok", {"policy": "never"}, "tests"),
+        ("review", "ok", {"commands": []}, "review"),
+        ("none", "no-review", {"commands": []}, "none"),
+    ):
+        report, store = go(tmp_path / name, repo, critic=critic, **options)
+        with store:
+            assert report.status == "done", (name, report.steps)
+            assert report.proof == proof, name
+            assert store.meta(report.run_id or 0)["proof"] == proof
+
+
+def test_a_failed_critic_leaves_only_the_tests(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, critic="no-review")
+    with store:
+        assert report.proof == "tests"
+        assert any("no other critic" in note for note in report.notes), report.notes
+        body = git(repo, "log", "-1", "--format=%b", report.branch or "")
+        assert "not reviewed" in body and "Proof: tests." in body
+
+
+def test_only_finished_work_has_a_proof(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path / "a", repo, worker="stubborn", max_fixes=0)
+    with store:
+        assert report.status == "failed" and report.proof is None
+        assert "proof" not in store.meta(report.run_id or 0)
+    report, store = go(tmp_path / "b", repo, "plan")
+    store.close()
+    assert report.status == "done" and report.proof is None, "nothing was written"
+
+
+def test_a_check_before_the_last_edit_proves_nothing(tmp_path: Path, repo: Path) -> None:
+    (repo / "app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    git(repo, "commit", "-qam", "green")
+    base = settings(tmp_path)
+    modes = {"early": {"steps": ["baseline", "docs"]}}
+    custom = type(base).model_validate({**base.model_dump(), "modes": modes})
+    store = StateStore(tmp_path / "s.sqlite3")
+    with store:
+        providers: Any = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+        report = asyncio.run(RunEngine(custom, providers, store).run("early", "notes", repo))
+    assert report.status == "done", report.steps
+    assert report.verification is not None and report.verification.proven
+    assert report.proof == "none", "the baseline ran on the code before the edit"
+
+
+# -------------------------------------------------------------- no tests at all
+def test_a_project_without_tests_gets_no_repair_rounds(tmp_path: Path, repo: Path) -> None:
+    python_project(repo)
+    report, store = go(tmp_path, repo, commands=[])
+    store.close()
+    assert report.status == "done", report.steps
+    assert not any(step.kind.startswith("repair") for step in report.steps)
+    assert report.proof == "review"
+
+
+def test_deleting_the_tests_is_not_a_project_without_tests(tmp_path: Path, repo: Path) -> None:
+    python_project(repo, test_app="def test_ok():\n    assert True\n")
+    report, store = go(tmp_path, repo, worker="delete-tests", commands=[], max_fixes=0)
+    store.close()
+    assert report.status == "failed" and report.commit is None
+    assert report.proof is None
+
+
+def test_test_mode_must_leave_a_test_that_runs(tmp_path: Path, repo: Path) -> None:
+    python_project(repo)
+    report, store = go(tmp_path, repo, "test", worker="empty-tests", commands=[], max_fixes=0)
+    store.close()
+    assert report.status == "failed", report.steps
+
+
+def test_a_runner_without_tests_does_not_hide_the_next_one(tmp_path: Path) -> None:
+    pytest_cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    ok = [sys.executable, "-c", "print('ok')"]
+    bad = [sys.executable, "-c", "raise SystemExit(5)"]
+    alone = asyncio.run(verify(tmp_path, [pytest_cmd], timeout_s=60))
+    assert alone.nothing_ran and not alone.passed and not alone.proven
+    assert alone.outcome == "no-tests"
+    mixed = asyncio.run(verify(tmp_path, [pytest_cmd, ok], timeout_s=60))
+    assert mixed.passed and mixed.proven and not mixed.nothing_ran
+    failed = asyncio.run(verify(tmp_path, [pytest_cmd, bad], timeout_s=60))
+    assert not failed.passed and not failed.nothing_ran, "exit 5 of another program is a failure"
+    assert failed.outcome == "failed"
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "empty"),
+    [
+        ("go test ./...", "?   \tm\t[no test files]\n", True),
+        ("go test ./...", "ok  \tm\t0.01s [no tests to run]\n", True),
+        ("go test ./...", "?   \tm\t[no test files]\nok  \tm/a\t0.01s\n", False),
+        ("cargo test", "running 0 tests\n\ntest result: ok.\n\nrunning 0 tests\n", True),
+        ("cargo test", "running 0 tests\n\nrunning 1 test\ntest a ... ok\n", False),
+        ("cargo test", "custom harness\n", False),
+        ("make check", "no tests ran in 0.01s\n", True),
+        ("make check", "all good\n", False),
+    ],
+)
+def test_success_without_a_single_test(command: str, output: str, empty: bool) -> None:
+    from orchestra.workspace import ran_no_tests
+
+    assert ran_no_tests(command.split(), 0, output) is empty
+    assert not ran_no_tests(command.split(), 1, output), "a failure stays a failure"
+
+
+def test_no_commands_is_not_a_pass(tmp_path: Path) -> None:
+    result = asyncio.run(verify(tmp_path, [], timeout_s=60))
+    assert result.skipped and not result.proven and result.outcome == "no-tests"
+
+
+# ------------------------------------------------------------------ the critic
+def test_a_failed_critic_is_replaced_once(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, critic="no-review", spare="ok")
+    with store:
+        assert report.proof == "tests+review"
+        assert report.roles["critic"].startswith("claude-code")
+        assert store.meta(report.run_id or 0)["role.critic"].startswith("claude-code")
+        assert critics(store, report) == [("antigravity", "quota"), ("claude-code", "success")]
+        assert any("reviewed instead" in note for note in report.notes)
+
+
+def test_a_second_failing_critic_ends_the_search(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, critic="no-review", spare="no-review")
+    with store:
+        assert report.status == "done" and report.proof == "tests"
+        assert [name for name, _ in critics(store, report)] == ["antigravity", "claude-code"]
+        assert report.roles["critic"].startswith("antigravity")
+
+
+def test_the_author_never_replaces_the_critic(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, critic="no-review")
+    with store:
+        assert "codex" not in [name for name, _ in critics(store, report)]
+
+
+def test_findings_on_repaired_code_do_not_block(tmp_path: Path, repo: Path) -> None:
+    # critic = "on-failure": it saw the broken version, the repaired one passes the tests
+    providers: Any = {"codex": make(Codex, "buggy"), "antigravity": make(Antigravity, "findings")}
+    chosen = settings(tmp_path, critic="on-failure", handoff=False)
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        report = asyncio.run(RunEngine(chosen, providers, store).run("auto", "f", repo))
+    assert report.status == "done", report.notes
+    assert report.proof == "tests"
+
+
+def test_docs_mode_reviews_once(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, "docs")
+    with store:
+        assert report.proof == "review"
+        assert len(critics(store, report)) == 1
+
+
+# ------------------------------------------------------------------------ race
+def test_a_lone_finisher_without_tests_did_not_win_by_tests(tmp_path: Path, repo: Path) -> None:
+    providers: Any = {
+        "codex": make(Codex, "solve"),
+        "claude-code": make(ClaudeCode, "lazy"),
+        "antigravity": make(Antigravity),
+    }
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        engine = RunEngine(settings(tmp_path, commands=[]), providers, store)
+        found = asyncio.run(
+            race.run_race(engine, "auto", "make f return 2", repo, parse_roles("codex,claude"))
+        )
+    assert found.winner == 0 and found.decided_by == "walkover"
+    winner = found.entries[0]
+    assert winner.report is not None and winner.report.proof == "none"
+    assert not winner.tested
+
+
+# --------------------------------------------------------------- what is shown
+def test_the_window_gets_the_proof(tmp_path: Path) -> None:
+    report = RunReport(1, "auto", "t", "done", verification=VerifyResult(True, "", ()))
+    report.proof = "none"
+    shown = views.run_report(report)
+    assert shown["proof"] == "none" and shown["checks"] == "no-tests"
+    assert "verified" not in shown, "the old field said true when nothing ran"
+    report.verification = VerifyResult(False, "1 failed", ("pytest",), 1)
+    assert views.run_report(report)["checks"] == "failed"
+    report.verification = None
+    assert views.run_report(report)["checks"] is None
+
+
+def test_the_terminal_json_and_history_agree(
+    tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_config(tmp_path)
+    command = ["run", "--cwd", str(repo), "--critic", "never", "make f return 2"]
+    assert main([*command[:-1], "--json", command[-1]]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["proof"] == "none"
+    assert found["verification"] == {"passed": False, "outcome": "no-tests", "commands": []}
+    assert main(command) == 0
+    out = capsys.readouterr().out
+    assert "proof: none" in out
+    assert main(["history", "--json"]) == 0
+    assert [row["proof"] for row in json.loads(capsys.readouterr().out)] == ["none", "none"]
+    assert main(["history"]) == 0
+    assert "none" in capsys.readouterr().out
+    assert main(["history", str(found["run_id"])]) == 0
+    assert "proof     none" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------------- merge
+def test_merging_unproven_work_needs_its_own_yes(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, critic="no-review", commands=[])
+    run_id = report.run_id or 0
+    with store:
+        (repo / "prompts.log").unlink(missing_ok=True)
+        target = asyncio.run(branches.merge_target(store, run_id))
+        assert target.proof == "none" and target.unproven
+        with pytest.raises(OrchestraError, match="nothing checked"):
+            asyncio.run(branches.merge(store, run_id, into="main"))
+        assert git(repo, "log", "--oneline").count("\n") == 0, "nothing was merged"
+        assert asyncio.run(branches.merge(store, run_id, into="main", accept_unproven=True))
+
+
+def test_a_run_from_before_the_proof_counts_as_unproven(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo)
+    with store:
+        run_id = report.run_id or 0
+        assert not asyncio.run(branches.merge_target(store, run_id)).unproven
+        store.set_meta(run_id, "proof", "")
+        target = asyncio.run(branches.merge_target(store, run_id))
+        assert target.proof is None and target.unproven

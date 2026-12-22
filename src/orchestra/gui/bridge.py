@@ -226,6 +226,7 @@ class Bridge:
                     "branch": snap.branch,
                     "commit": snap.commit,
                     "merged": meta.get("merged"),
+                    "proof": meta.get("proof") or None,
                     "parent": snap.parent,
                     "children": list(snap.children),
                     "steps": [
@@ -284,15 +285,19 @@ class Bridge:
             "into": target.into,
             "repo": str(target.branch.repo),
             "clean": target.clean,
+            "unproven": target.unproven,
         }
 
     @_safe
-    def merge(self, run_id: int, into: str) -> Json:
-        """Only after the person agreed in the window to merge into ``into``."""
+    def merge(self, run_id: int, into: str, accept_unproven: bool = False) -> Json:
+        """Only after the person agreed in the window to merge into ``into``, and in a
+        second question to a result that nothing checked."""
         settings = self._settings()
 
         async def go() -> str:
             with service.open_store(settings) as store:
-                return await branches.merge(store, int(run_id), into=str(into))
+                return await branches.merge(
+                    store, int(run_id), into=str(into), accept_unproven=accept_unproven is True
+                )
 
         return {"commit": self._host.call(go(), READ_TIMEOUT_S)}

@@ -25,6 +25,9 @@ Outcome = Literal[
     "success", "failed", "quota", "auth", "timeout", "invalid-output", "denied", "policy"
 ]
 
+#: What backs a finished run's result (ADR 0015).
+Proof = Literal["tests+review", "tests", "review", "none"]
+
 
 class Record(BaseModel):
     """Base for every record: unknown fields are errors, instances are immutable."""

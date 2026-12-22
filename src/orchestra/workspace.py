@@ -17,6 +17,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from orchestra.core.env import build_child_env, strip_proxy_credentials
 from orchestra.core.errors import OrchestraError
@@ -199,15 +200,36 @@ class VerifyResult:
 
     #: Exit code of the first failing command (``None`` when everything passed).
     returncode: int | None = None
+    #: The commands that ran to the end without a single test (:func:`ran_no_tests`).
+    empty: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
         return not self.commands
 
     @property
+    def nothing_ran(self) -> bool:
+        """Commands exist, but none of them had a test to run: neither good nor bad news."""
+        return bool(self.commands) and len(self.empty) == len(self.commands)
+
+    @property
     def no_tests(self) -> bool:
         """pytest exit 5 / "no tests ran": a failure that proves nothing."""
+        if self.empty:  # told apart per command already
+            return self.nothing_ran
         return self.returncode == 5 or "no tests ran" in self.log
+
+    @property
+    def proven(self) -> bool:
+        """The commands passed and at least one of them ran tests (ADR 0015)."""
+        return self.passed and len(self.empty) < len(self.commands)
+
+    @property
+    def outcome(self) -> Literal["passed", "failed", "no-tests"]:
+        """What to tell a person: "passed" only when something was really checked."""
+        if self.proven:
+            return "passed"
+        return "no-tests" if self.skipped or self.nothing_ran else "failed"
 
     @property
     def broken(self) -> str | None:
@@ -449,6 +471,47 @@ async def verify(
         return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
 
 
+def _is_pytest(command: Sequence[str]) -> bool:
+    return any(Path(part).stem.lower() in ("pytest", "unittest") for part in command)
+
+
+def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) -> bool:
+    """Whether a check ended normally without running any test.
+
+    pytest and unittest say so with exit code 5, which is a failure for any other
+    program. ``go test`` and ``cargo test`` succeed without tests, so their output
+    decides. Other tools are trusted: exit code 0 counts as a passed check."""
+    if returncode == 5:
+        return _is_pytest(command)
+    if returncode != 0:
+        return False
+    tool = Path(command[0]).stem.lower()
+    if tool == "go":
+        lines = output.splitlines()
+        tested = any(x.startswith("ok") and "[no tests to run]" not in x for x in lines)
+        return not tested and ("[no test files]" in output or "[no tests to run]" in output)
+    if tool == "cargo":
+        counts = re.findall(r"^running (\d+) tests?$", output, re.MULTILINE)
+        return bool(counts) and all(count == "0" for count in counts)
+    return "no tests ran" in output
+
+
+#: File names pytest collects by default.
+_PYTEST_FILES = (":(glob)**/test_*.py", ":(glob)**/*_test.py")
+
+
+async def tests_vanished(workspace: Workspace, result: VerifyResult) -> bool:
+    """pytest found nothing to run although the project had test files before the run:
+    the change removed or broke them, which is not the same as a project without tests."""
+    if not any(_is_pytest(command.split()) for command in result.empty):
+        return False
+    # `ls-tree` knows no glob pathspecs; `grep -l ""` lists the non-empty matching files
+    found = await git(workspace.repo, "grep", "-l", "-e", "", workspace.base, "--", *_PYTEST_FILES)
+    if found.returncode not in (0, 1):  # fail closed: a check that cannot tell
+        raise OrchestraError(f"git grep failed: {found.stderr_text.strip()}")
+    return found.returncode == 0
+
+
 async def _run_checks(
     workspace_path: Path,
     commands: Sequence[Sequence[str]],
@@ -458,6 +521,8 @@ async def _run_checks(
 ) -> VerifyResult:
     log_parts: list[str] = []
     shown: list[str] = []
+    empty: list[str] = []
+    no_tests_code: int | None = None
     for command in commands:
         argv = _resolve_argv(command, forbidden_roots)
         shown.append(" ".join(command))
@@ -465,11 +530,20 @@ async def _run_checks(
             ProcessSpec(argv=argv, env=env, cwd=workspace_path, timeout_s=timeout_s)
         )
         log_parts.append(f"$ {' '.join(command)}\n{result.stdout_text}{result.stderr_text}")
-        if not result.ok:
+        output = result.stdout_text + result.stderr_text
+        if not result.killed and ran_no_tests(command, result.returncode, output):
+            # says nothing about the code, so the next command still has its turn
+            empty.append(shown[-1])
+            no_tests_code = no_tests_code or result.returncode or None
+        elif not result.ok:
             status = "timed out" if result.killed else f"exit {result.returncode}"
             log_parts.append(f"[{status}]")
-            return VerifyResult(False, _tail("\n".join(log_parts)), tuple(shown), result.returncode)
-    return VerifyResult(True, _tail("\n".join(log_parts)), tuple(shown))
+            log = _tail("\n".join(log_parts))
+            return VerifyResult(False, log, tuple(shown), result.returncode, tuple(empty))
+    log = _tail("\n".join(log_parts))
+    if len(empty) == len(shown) and no_tests_code is not None:
+        return VerifyResult(False, log, tuple(shown), no_tests_code, tuple(empty))
+    return VerifyResult(True, log, tuple(shown), empty=tuple(empty))
 
 
 def _pathsep() -> str:

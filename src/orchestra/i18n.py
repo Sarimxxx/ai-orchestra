@@ -139,10 +139,14 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "какие CLI установлены и с входом, покажет 'orchestra doctor'",
     },
     "hint_no_tests": {
-        "en": "no tests ran, so nothing was checked: add tests, or set [verify] commands "
-        "in .orchestra.toml",
-        "ru": "тесты не запускались, значит ничего не проверено: добавьте тесты "
-        "или задайте [verify] commands в .orchestra.toml",
+        "en": "no test ran, so the code was never executed: add tests, or set [verify] commands "
+        "in your user config",
+        "ru": "ни один тест не запускался, код ни разу не выполнялся: добавьте тесты "
+        "или задайте [verify] commands в своём файле настроек",
+    },
+    "hint_unproven": {
+        "en": "nothing checked this result: read the whole diff before you merge it",
+        "ru": "этот результат никто не проверил: прочитайте весь diff, прежде чем вливать",
     },
 }
 

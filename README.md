@@ -124,6 +124,10 @@ flowchart LR
   exist before the fix.
 - **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
   Blocking findings go back to the worker, up to `max_fixes` times.
+- **Honest verdict.** A finished run says what backs it: `proof: tests+review`, `tests`,
+  `review` or `none`. "No test ran" is never shown as a pass, a critic that fails is replaced
+  once, and the window asks a second time before it merges work that nothing checked
+  ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
 - **Handoff.** A worker still stuck after its rounds hands the task, once, to an agent of
   another vendor that sees what went wrong and gets its own rounds (`--no-handoff` to keep
   one worker).

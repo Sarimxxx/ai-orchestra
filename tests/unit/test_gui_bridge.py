@@ -307,7 +307,16 @@ def test_diff_and_merge_through_the_bridge(host: Host, tmp_path: Path) -> None:
     assert shown["full"].startswith("git diff ")
     check = bridge.merge_check(run_id)
     assert (check["into"], check["clean"]) == ("main", True)
+    assert check["unproven"] is False
     assert not bridge.merge(run_id, "elsewhere")["ok"]
+    with service.open_store(Settings()) as store:
+        store.set_meta(run_id, "proof", "none")
+    assert bridge.merge_check(run_id)["unproven"] is True
+    assert bridge.run_detail(run_id)["run"]["proof"] == "none"
+    refused = bridge.merge(run_id, "main")
+    assert not refused["ok"], "nothing checked it: that needs its own yes"
+    with service.open_store(Settings()) as store:
+        store.set_meta(run_id, "proof", "review")
     merged = bridge.merge(run_id, "main")
     assert merged["ok"]
     assert git(repo, "rev-parse", "--short", "HEAD") == merged["commit"]

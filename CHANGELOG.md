@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed — phase 16: an honest verdict
+- A finished run says what backs its result: `proof` is `tests+review`, `tests`, `review` or
+  `none` (ADR 0015). It is shown by `run`, `batch`, `--race`, `--escalate`, `history`, their
+  `--json` output, the commit message and the window.
+- "No test ran" is no longer a pass. `run --json` reported `verification.passed: true` and
+  the window drew "✓ Checks passed" when there was nothing to run; now `passed` is true only
+  when tests ran, and the new `verification.outcome` is `passed`, `failed` or `no-tests`.
+  `go test` and `cargo test` that find no test count as `no-tests` too.
+- A Python project without tests no longer goes through useless repair rounds, and pytest
+  finding nothing no longer hides the other checks of a mixed project. If the project had
+  test files before the run, or the mode has to add a test, "no test ran" is a failure.
+- A critic that fails (limit, timeout, bad answer) is replaced once by one from another
+  vendor or another quota pool, never by the author's vendor.
+- Merging a result that nothing checked needs a second confirmation in the window. Runs from
+  before this version have no record and ask as well.
+- A race won by the only finisher, with no test behind it, is decided by `walkover`, not
+  `tests`.
+
+### Fixed — phase 16
+- With `critic = "on-failure"`, findings about a version that was repaired since no longer
+  block the repaired one.
+- `docs` mode asks its critic once, not twice.
+- The "no tests" hint named `.orchestra.toml`, where `[verify] commands` is not allowed; it
+  is the user config.
+
 ### Changed — phase 16: faster process start, parallel tests
 - On Windows every process ai-orchestra starts takes 0.07 to 0.1 s less (a `git` call:
   172 ms before, 67 ms now), and one run starts dozens of them. The suspended child is

@@ -5,8 +5,9 @@ Usage (as an executable override): ``python fake_cli.py <provider> <scenario> <r
 Scenarios: ``ok`` (normal, paid plan), ``free`` (as ``ok`` on a free plan), ``quota``
 (limit reached), ``auth`` (signed out / API key), ``credits`` (agy has Google AI credits),
 ``leaky`` (ignores read-only and writes the canary file), ``garbage`` (unparseable output),
-``hang`` (never answers). Successful runs answer with a JSON object holding the argv and
-the prompt so tests can assert exactly what the provider sent.
+``hang`` (never answers), ``no-review`` (claude, agy: only reviews hit the limit).
+Successful runs answer with a JSON object holding the argv and the prompt so tests can
+assert exactly what the provider sent.
 """
 
 from __future__ import annotations
@@ -89,11 +90,15 @@ def fake_edit(prompt: str, scenario: str) -> None:
         )
         return
     if "Add or extend automated tests" in prompt:
-        Path("test_extra.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        body = "# later\n" if scenario == "empty-tests" else "def test_ok():\n    assert True\n"
+        Path("test_extra.py").write_text(body, encoding="utf-8")
         return
     if "Write or update documentation" in prompt:
         Path("NOTES.md").write_text("# notes\n", encoding="utf-8")
         return
+    if scenario == "delete-tests":
+        for path in Path().glob("test_*.py"):
+            path.unlink()
     retry = "previous attempt was rejected" in prompt
     value = {"solve": 2, "buggy": 2 if retry else 3, "stubborn": 4 if retry else 3}.get(scenario, 2)
     Path("app.py").write_text(f"def f():\n    return {value}\n", encoding="utf-8")
@@ -122,6 +127,14 @@ def schema_arg(args: list[str], flag: str) -> dict | None:
     return json.loads(value)
 
 
+def no_review(scenario: str, args: list[str]) -> str:
+    """``no-review``: every call works, but a review hits the limit."""
+    if scenario != "no-review":
+        return scenario
+    schema = schema_arg(args, "--json-schema") or {}
+    return "quota" if "findings" in schema.get("properties", {}) else "solve"
+
+
 def claude(scenario: str, args: list[str]) -> int:
     if args == ["--version"]:
         print("2.1.346 (Claude Code)")
@@ -134,6 +147,7 @@ def claude(scenario: str, args: list[str]) -> int:
         print(json.dumps(status))
         return 0
     prompt = sys.stdin.read()
+    scenario = no_review(scenario, args)
     if writes(args) and scenario not in ("quota", "hang", "garbage"):
         fake_edit(prompt, scenario)
     if scenario == "hang":
@@ -274,6 +288,7 @@ def agy(scenario: str, args: list[str]) -> int:
         return 0
     line = sys.stdin.readline()
     prompt = json.loads(line)["message"]["content"]
+    scenario = no_review(scenario, args)
     if writes(args) and scenario not in ("quota", "hang", "garbage"):
         fake_edit(prompt, scenario)
     if scenario == "hang":

@@ -57,6 +57,9 @@ flowchart TB
    tools shipped in the repository are never run. Tests decide; claims count for nothing.
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
 7. Only the controller commits, on the run's branch. The user merges.
+8. A finished run records `proof` in `run_meta`: `tests+review`, `tests`, `review` or `none`
+   (ADR 0015). Only evidence about the final code counts; `branches.merge` refuses `none`
+   unless the person agreed to exactly that.
 
 ## Interaction points
 

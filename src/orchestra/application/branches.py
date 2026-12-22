@@ -3,7 +3,8 @@
 A run commits only in its own worktree, on its own ``orchestra/<id>-…`` branch; the
 project's checkout never changes by itself. Merging is the one step that writes to the
 person's branch, so :func:`merge` refuses unless the run is done, the checkout is clean
-and still on the branch the person agreed to merge into, and it never pushes.
+and still on the branch the person agreed to merge into, and it never pushes. Work that
+nothing checked (ADR 0015) needs a second, separate agreement.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ class RunBranch:
     status: str
     commit: str | None
     merged: str | None
+    #: What backs the result; ``None`` for a run from before this was recorded.
+    proof: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,15 @@ class MergeTarget:
     into: str
     clean: bool
 
+    @property
+    def proof(self) -> str | None:
+        return self.branch.proof
+
+    @property
+    def unproven(self) -> bool:
+        """Nothing checked the result, or nobody knows: fail closed."""
+        return self.proof is None or self.proof == "none"
+
 
 def run_branch(store: StateStore, run_id: int) -> RunBranch:
     """Raises ``KeyError`` for an unknown run, ``OrchestraError`` for one with no branch."""
@@ -63,6 +75,7 @@ def run_branch(store: StateStore, run_id: int) -> RunBranch:
         summary.status,
         meta.get("commit") or None,
         meta.get("merged") or None,
+        meta.get("proof") or None,
     )
 
 
@@ -114,14 +127,15 @@ async def merge_target(store: StateStore, run_id: int) -> MergeTarget:
     return MergeTarget(found, into, clean=not await has_uncommitted_changes(found.repo))
 
 
-async def merge(store: StateStore, run_id: int, *, into: str) -> str:
+async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: bool = False) -> str:
     """Merge the run's branch into the project's current branch with a merge commit.
 
     ``into`` is the branch the person agreed to; if the project moved to another
     branch since, nothing happens. A dirty checkout is refused (a merge could mix
     the person's unfinished work with the agents'), a conflict is undone with
     ``git merge --abort``, and nothing is pushed. The repository's own git hooks run,
-    as on a manual merge. Returns the new commit's short hash."""
+    as on a manual merge. A result nothing checked is refused unless the person agreed
+    to exactly that (``accept_unproven``). Returns the new commit's short hash."""
     target = await merge_target(store, run_id)
     found = target.branch
     if target.into != into:
@@ -131,6 +145,11 @@ async def merge(store: StateStore, run_id: int, *, into: str) -> str:
     if not target.clean:
         raise OrchestraError(
             "the project has uncommitted changes: commit or stash them, then merge"
+        )
+    if target.unproven and not accept_unproven:
+        raise OrchestraError(
+            f"nothing checked run {run_id} (no test ran and no critic reviewed it, or it is "
+            "older than this record): read its diff and confirm the merge separately"
         )
     task = store.meta(run_id).get("task", "").strip().splitlines()
     message = f"Merge orchestra run {run_id}: {task[0][:72] if task else found.branch}"

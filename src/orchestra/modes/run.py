@@ -6,6 +6,8 @@
   test log; up to ``max_fixes`` repair rounds; tests — not agents — decide success.
 * A worker still stuck after its rounds hands the task, once, to a worker of another
   vendor that sees the failure (``verify.handoff``); that worker gets its own rounds.
+* ``RunReport.proof`` says what backs a finished run: tests, a review, both or nothing
+  (ADR 0015).
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
   quota pause.
 """
@@ -24,7 +26,7 @@ from orchestra import autoroute, service
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import OrchestraError
-from orchestra.core.models import ProviderName
+from orchestra.core.models import Proof, ProviderName
 from orchestra.core.state import PARENT_KEY, StateStore
 from orchestra.events import (
     Activity,
@@ -57,7 +59,7 @@ from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.base import Access
 from orchestra.roles import RoleSpec, parse_role
 from orchestra.routing.load import ProviderLoad
-from orchestra.routing.router import Router
+from orchestra.routing.router import Router, pool_of
 from orchestra.schemas import Plan, Research, strict_json_schema
 from orchestra.workspace import (
     VerifyResult,
@@ -68,6 +70,7 @@ from orchestra.workspace import (
     has_uncommitted_changes,
     repo_root,
     slugify,
+    tests_vanished,
     verify,
     workspace_diff,
 )
@@ -80,6 +83,12 @@ MAX_PLAN_REVISIONS = 5
 
 #: Steps in which the worker edits files.
 WORK_STEPS = frozenset({"implement", "repro", "tests", "docs"})
+#: Steps after which a test must exist: "no tests ran" is then a failure of the worker.
+TEST_STEPS = frozenset({"tests", "expect-fail"})
+TESTS_MISSING = (
+    "No test ran, although this project or this task has tests: they were removed, renamed "
+    "or cannot be collected. Restore them so that the verification command runs them."
+)
 Emit = Callable[[str], None]
 
 WORKER_RULES = (
@@ -125,6 +134,8 @@ class RunReport:
     review: ReviewReport | None = None
     verification: VerifyResult | None = None
     notes: list[str] = field(default_factory=list)
+    #: What backs the result; ``None`` unless the run is done and wrote something.
+    proof: Proof | None = None
 
 
 @dataclass
@@ -147,6 +158,42 @@ class _Context:
     handoff_at: int | None = None
     #: What the stuck worker did, shown to the worker that took over.
     handoff_note: str = ""
+    #: Worker calls so far, and after how many of them the code was last checked and
+    #: reviewed: evidence about an older version of the code proves nothing.
+    edits: int = 0
+    verified_at: int | None = None
+    reviewed_at: int | None = None
+    #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
+    tests_missing: bool = False
+    #: A failed critic was already replaced (once per run).
+    critic_replaced: bool = False
+
+    @property
+    def checks_failed(self) -> bool:
+        """The checks give the worker something to fix; "no tests at all" does not."""
+        check = self.verification
+        if check is None:
+            return False
+        return self.tests_missing or not (check.passed or check.nothing_ran)
+
+    @property
+    def proof(self) -> Proof:
+        tests = (
+            self.verification is not None
+            and self.verified_at == self.edits
+            and self.verification.proven
+            and not self.tests_missing
+        )
+        review = (
+            self.review is not None and self.reviewed_at == self.edits and _answered(self.review)
+        )
+        if tests:
+            return "tests+review" if review else "tests"
+        return "review" if review else "none"
+
+
+def _answered(review: ReviewReport) -> bool:
+    return any(outcome.review is not None for outcome in review.outcomes)
 
 
 class RunEngine:
@@ -353,6 +400,7 @@ class RunEngine:
             hint=meta.get("hint", ""),
             handoff=meta.get("handoff.allowed", "1") == "1",
             handoff_note=meta.get("handoff.note", ""),
+            critic_replaced="critic.replaced" in meta,
         )
         if "handoff.at" in meta:
             ctx.handoff_at = int(meta["handoff.at"])
@@ -541,21 +589,28 @@ class RunEngine:
             )
             if not ok:
                 break
-        if ok and ctx.workspace is not None and ctx.verification is None:
-            # Resumed past the checks: their results lived only in the stopped process.
-            # Never commit what this process has not verified.
-            if "verify" in ctx.mode.steps:
-                await self._verify_step("verify", ctx)
-            if "review" in ctx.mode.steps:
-                await self._review(ctx)
         if ok and ctx.workspace is not None:
-            ok = await self._repair_loop(ctx, report)
+            ok = await self._deliver(ctx, report)
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
-        if ok and ctx.workspace is not None:
-            ok = await self._commit(ctx, report)
         report.status = "done" if ok else "failed"
         self.finish(ctx.run_id, report.status)
         return report
+
+    async def _deliver(self, ctx: _Context, report: RunReport) -> bool:
+        """Repair until the checks and the critic are content, commit, and say what backs
+        the result."""
+        # Resumed past the checks: their results lived only in the stopped process.
+        # Never commit what this process has not verified.
+        if "verify" in ctx.mode.steps and ctx.verified_at != ctx.edits:
+            await self._verify_step("verify", ctx)
+        if "review" in ctx.mode.steps and ctx.reviewed_at != ctx.edits:
+            await self._review(ctx, report)
+        if not await self._repair_loop(ctx, report) or not await self._commit(ctx, report):
+            return False
+        report.proof = ctx.proof
+        self.store.set_meta(ctx.run_id, "proof", ctx.proof)
+        self._say(ctx, f"[proof] {ctx.proof}")
+        return True
 
     async def _step(self, kind: str, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         if kind == "plan":
@@ -565,7 +620,7 @@ class RunEngine:
         if kind in ("baseline", "verify", "expect-fail"):
             return await self._verify_step(kind, ctx)
         if kind == "review":
-            return await self._review(ctx)
+            return await self._review(ctx, report)
         return await self._work(kind, ctx)
 
     def _workdir(self, ctx: _Context) -> Path:
@@ -693,6 +748,7 @@ class RunEngine:
             parts.append("The previous attempt was rejected. Fix every problem below.")
             parts.append(findings)
         before = await workspace_diff(ctx.workspace) if ctx.workspace else ""
+        ctx.edits += 1
         result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
         if not result.ok:
             return False, f"{result.error}: {result.error_message}"
@@ -726,7 +782,11 @@ class RunEngine:
             timeout_s=self.settings.verify.timeout_s,
             forbidden_roots=(repo, workdir),
         )
-        ctx.verification = result
+        ctx.verification, ctx.verified_at = result, ctx.edits
+        ctx.tests_missing = kind == "verify" and (
+            (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
+            or await tests_vanished(ctx.workspace, result)
+        )
         if broken := result.broken:
             raise OrchestraError(
                 f"the verification command cannot run: {broken}; install it there or set "
@@ -744,16 +804,25 @@ class RunEngine:
                 else "the new test passes — the bug was NOT reproduced",
             )
         if kind == "baseline" and not result.passed:
+            if result.nothing_ran:
+                return False, "no test ran; refactoring needs tests that pass before it"
             return False, "baseline is already failing; fix the tests before refactoring"
-        detail = (
-            "skipped (no commands)" if result.skipped else ("passed" if result.passed else "FAILED")
-        )
+        if result.skipped:
+            detail = "skipped (no commands)"
+        elif ctx.tests_missing:
+            detail = "FAILED: no test ran, although there should be tests"
+        elif result.nothing_ran:
+            detail = "no test ran"
+        else:
+            detail = "passed" if result.passed else "FAILED"
         # a failed `verify` is not fatal: the repair loop gets the log
         return True if kind == "verify" else result.passed, detail
 
-    async def _review(self, ctx: _Context) -> tuple[bool, str]:
+    async def _review(self, ctx: _Context, report: RunReport) -> tuple[bool, str]:
         policy = self.settings.verify.critic
-        failed = ctx.verification is not None and not ctx.verification.passed
+        # findings on an earlier version of the code neither block nor prove this one
+        ctx.review, ctx.reviewed_at = None, ctx.edits
+        failed = ctx.checks_failed
         if (
             "critic" not in ctx.roles
             or policy == "never"
@@ -765,27 +834,69 @@ class RunEngine:
         diff = await workspace_diff(ctx.workspace)
         if not diff.strip():
             return False, "the worker changed nothing"
+        critic = ctx.roles["critic"]
+        ctx.review = await self._ask_critic(ctx, diff, critic)
+        if not _answered(ctx.review) and (spare := await self._spare_critic(ctx, report, critic)):
+            self._say(ctx, f"    critic {critic} failed — asking {spare}")
+            with self._busy({"critic": spare}):
+                second = await self._ask_critic(ctx, diff, spare)
+            if _answered(second):
+                ctx.review = second
+                ctx.roles["critic"] = spare
+                self.store.set_meta(ctx.run_id, "role.critic", str(spare))
+                report.roles["critic"] = str(spare)
+                report.notes.append(f"critic {critic} failed; {spare} reviewed instead")
+            else:
+                report.notes.append(f"critics {critic} and {spare} both failed")
+        if not _answered(ctx.review):
+            return True, "no critic answered: this change is not reviewed"
+        return True, f"{len(ctx.review.findings)} finding(s)"
+
+    async def _ask_critic(self, ctx: _Context, diff: str, critic: RoleSpec) -> ReviewReport:
+        assert ctx.workspace is not None  # noqa: S101 - _review checked it
         worker = ctx.roles.get("worker")
         spec = ctx.task + (f"\n\nPlan:\n{ctx.plan.model_dump_json(indent=2)}" if ctx.plan else "")
         log = ctx.verification.log if ctx.verification else None
-        ctx.review = await run_review(
+        return await run_review(
             self.providers,
             diff,
             ctx.workspace.path,
-            [ctx.roles["critic"]],
+            [critic],
             spec=spec,
             test_log=log,
             author_vendor=worker.vendor if worker else None,
             record=service.make_recorder(self.store, ctx.run_id),
         )
-        reviewed = [o for o in ctx.review.outcomes if o.review is not None]
-        if not reviewed:
-            return True, "critic failed to answer; relying on tests"
-        return True, f"{len(ctx.review.findings)} finding(s)"
+
+    async def _spare_critic(
+        self, ctx: _Context, report: RunReport, failed: RoleSpec
+    ) -> RoleSpec | None:
+        """Another critic for one that gave no answer, once per run: never the author's
+        vendor, never the failed critic's pool, and another vendor before another pool."""
+        if ctx.critic_replaced:
+            return None
+        ctx.critic_replaced = True
+        self.store.set_meta(ctx.run_id, "critic.replaced", str(failed))
+        worker = ctx.roles.get("worker")
+        # A fresh router: the failure may have been this pool's limit.
+        router = await autoroute.make_router(
+            self.settings, self.providers, self.store, self.strategy, load=self.load
+        )
+        decision = router.decide(
+            "critic", exclude_vendors={worker.vendor} if worker else set(), unpinned=True
+        )
+        used = (failed.provider, pool_of(failed.with_defaults()))
+        others = [item.role for item in decision.ranked if (item.role.provider, item.pool) != used]
+        if not others:
+            report.notes.append(f"critic {failed} failed and no other critic is available")
+            return None
+        return min(others, key=lambda role: role.vendor == failed.vendor)
 
     def _needs_repair(self, ctx: _Context) -> str:
         problems = []
-        if ctx.verification is not None and not ctx.verification.passed:
+        if ctx.verification is not None and ctx.checks_failed:
+            if ctx.tests_missing:
+                problems.append(TESTS_MISSING)
             problems.append(data_block("TEST-LOG", ctx.verification.log))
         if ctx.review is not None and ctx.review.blocks_at(self.settings.verify.fail_on):
             findings = [item.finding.model_dump() for item in ctx.review.findings]
@@ -827,7 +938,7 @@ class RunEngine:
                     continue  # the new worker repairs first; nothing changed to check yet
                 await self._verify_step("verify", ctx)
                 if "review" in ctx.mode.steps:
-                    await self._review(ctx)
+                    await self._review(ctx, report)
         return True
 
     async def _handoff(self, ctx: _Context, report: RunReport, held: contextlib.ExitStack) -> bool:
@@ -908,9 +1019,11 @@ class RunEngine:
         worker = ctx.roles.get("worker")
         stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
         took_over = f" (took over from {stuck})" if stuck else ""
+        critic = f"critic {ctx.roles.get('critic')}" if "review" in ctx.proof else "not reviewed"
         message = (
             f"orchestra {report.mode}: {ctx.task.strip().splitlines()[0][:72]}\n\n"
-            f"Run {ctx.run_id}; worker {worker}{took_over}; critic {ctx.roles.get('critic')}."
+            f"Run {ctx.run_id}; worker {worker}{took_over}; {critic}.\n"
+            f"Proof: {ctx.proof}."
         )
         sha = await commit(ctx.workspace, message)
         report.commit = sha

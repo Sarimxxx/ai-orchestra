@@ -4,7 +4,8 @@ Two to four agents from *different* vendors solve the same task at the same time
 in its own worktree and branch, with the usual repair rounds driven by the tests.
 
 * One planner writes the plan once and every racer gets it (the plan is not raced).
-* Tests pick the winner: exactly one racer passed → it wins.
+* Tests pick the winner: exactly one racer passed → it wins. A lone finisher whose code
+  no test ran wins by ``walkover``, not by tests (ADR 0015).
 * A tie (several passed, or the mode has no tests) goes to a **blind judge**: it sees
   the diffs as candidates A, B, C in random order, never who wrote them, and comes from
   a vendor outside the tie when one is available. If it gives no valid answer, fewer
@@ -72,7 +73,7 @@ class RaceReport:
     task: str
     entries: list[RaceEntry] = field(default_factory=list)
     winner: int | None = None  # index into entries
-    decided_by: str | None = None  # tests | judge | fallback
+    decided_by: str | None = None  # tests | walkover | judge | fallback
     reason: str = ""
     judge: str | None = None
     plan: Plan | None = None
@@ -231,14 +232,7 @@ async def _measure(entry: RaceEntry, repo: Path, meta: dict[str, str]) -> None:
     if report is None:
         return
     entry.repairs = sum(1 for step in report.steps if step.kind.startswith("repair-"))
-    check = report.verification
-    entry.tested = (
-        report.status == "done"
-        and check is not None
-        and check.passed
-        and not check.skipped
-        and not check.no_tests
-    )
+    entry.tested = report.proof in ("tests", "tests+review")
     if report.status == "done" and report.branch and meta.get("base"):
         entry.diff = await branch_diff(repo, meta["base"], report.branch)
         entry.diff_lines = _diff_lines(entry.diff)
@@ -254,9 +248,11 @@ async def _decide(
         report.reason = "no racer finished with a change"
         return
     if len(pool) == 1:
-        report.winner, report.decided_by = pool[0], "tests"
+        report.winner, report.decided_by = pool[0], "tests" if tested else "walkover"
         report.reason = (
-            "the only racer that passed the tests" if tested else "the only racer that finished"
+            "the only racer that passed the tests"
+            if tested
+            else "the only racer that finished; no test checked it"
         )
         return
     if not tested:

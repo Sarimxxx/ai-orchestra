@@ -39,6 +39,12 @@ LOCK_FILES = frozenset(
         "yarn.lock",
     }
 )
+#: Changed lines of a lock file that are still shown as they are.
+LOCK_LINES = 200
+#: The host in a URL or in ``git@host:path``, without a login before it.
+_SOURCE = re.compile(
+    r"(?:\b[a-z][a-z0-9+.]*://(?:[^\s\"'/@]*@)?|\bgit@)([^\s\"'/:,)@]+(?::\d+)?)", re.IGNORECASE
+)
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -68,7 +74,8 @@ def split(diff: str) -> Iterator[FileDiff]:
     current = FileDiff()
     old = new = number = 0  # lines left in the hunk, and the next line's number
     for line in diff.split("\n"):
-        if old > 0 or new > 0:
+        # any other first character: the hunk's counts are wrong, it must not swallow a file
+        if (old > 0 or new > 0) and line[:1] in ("", " ", "+", "-", "\\"):
             current.body.append(line)
             tag, text = line[:1], line[1:].removesuffix("\r")
             if tag == "+":
@@ -83,6 +90,7 @@ def split(diff: str) -> Iterator[FileDiff]:
                 current.after.append((number, text))
                 old, new, number = old - 1, new - 1, number + 1
             continue
+        old = new = 0
         if line.startswith("diff --") or (line.startswith("--- ") and current.body):
             if current.head or current.body:
                 yield current
@@ -142,14 +150,25 @@ def _stray(current: FileDiff, line: str) -> None:
 
 
 def condense(diff: str) -> str:
-    """``diff`` with the content of lock files replaced by their numbers."""
+    """``diff`` with long changes of lock files replaced by their numbers and by the hosts
+    that are new in them: a package from another place is what a reviewer must notice."""
     parts = []
     for item in split(diff):
         body = item.body
-        if body and item.name.casefold() in LOCK_FILES:
+        long = len(item.added) + item.removed > LOCK_LINES
+        if long and item.name.casefold() in LOCK_FILES:
             body = [
                 f"[lock file: {len(item.added)} lines added, {item.removed} removed; "
-                "not shown here, open the file if it matters]"
+                "not shown here, open the file if it matters]",
+                f"[hosts in the new lines that the old ones do not name: {_new_hosts(item)}]",
             ]
         parts += [*item.head, *body]
     return "\n".join(parts)
+
+
+def _new_hosts(item: FileDiff) -> str:
+    old = {host.casefold() for line in item.before for host in _SOURCE.findall(line)}
+    new = {host.casefold() for _, line in item.added for host in _SOURCE.findall(line)}
+    found = sorted(host[:100] for host in new - old)
+    more = f" and {len(found) - 30} more" if len(found) > 30 else ""
+    return (", ".join(found[:30]) or "none") + more

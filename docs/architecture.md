@@ -57,8 +57,9 @@ flowchart TB
    tools shipped in the repository are never run. Tests decide; claims count for nothing.
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
    Before a critic of another vendor sees the diff, new secrets in it need a person's yes
-   (`_may_show`), else the run stops as in step 7; the content of lock files is replaced by
-   its line counts (`diffs.condense`).
+   (`_may_not_show`, per content and vendor), else the run stops as in step 7. So does a
+   change too large to review. Long lock file changes are cut to line counts and new hosts
+   (`diffs.condense`).
 7. `guard.check` looks at the exact tree to be committed, read from git's objects: secrets,
    CI, git hooks, agent and editor settings, invisible characters and foreign commits need a
    person's yes (`risky`), else the run stops with its worktree kept (`RunReport.held`).

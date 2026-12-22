@@ -187,8 +187,8 @@ class _Context:
     tests_missing: bool = False
     #: A failed critic was already replaced (once per run).
     critic_replaced: bool = False
-    #: The content with a possible secret that a person agreed to show to a critic.
-    shown_tree: str | None = None
+    #: The content with a possible secret and the critic a person agreed to show it to.
+    shown: set[tuple[str, str]] = field(default_factory=set)
 
     @property
     def checks_failed(self) -> bool:
@@ -874,13 +874,22 @@ class RunEngine:
             if not diff:
                 return False, "the worker changed nothing"
             ctx.reviewed_tree = await workspace_tree(ctx.workspace)
-            if not await self._may_show(ctx, ctx.workspace, report, diff, critic):
+            if risks := await self._may_not_show(ctx, ctx.workspace, report, diff, critic):
+                report.risks = risks
+                self._hold(ctx, report, "not reviewed: nobody agreed to show this to a critic")
                 return False, "stopped before the review: possible secrets in the change"
             ctx.review = await self._ask_critic(ctx, diff, critic)
-        except DiffTooLargeError as exc:  # the work may be fine: it is just not reviewed
-            report.notes.append(f"not reviewed: {exc}")
+        except DiffTooLargeError as exc:
+            if not await self._unreviewed(ctx, ctx.workspace, report, str(exc)):
+                return False, "stopped: the change is too large to review"
             return self._unanswered(ctx, earlier)
-        if not _answered(ctx.review) and (spare := await self._spare_critic(ctx, report, critic)):
+        spare = None
+        if not _answered(ctx.review):
+            spare = await self._spare_critic(ctx, report, critic)
+        if spare and await self._may_not_show(ctx, ctx.workspace, report, diff, spare):
+            report.notes.append(f"critic {critic} failed; you did not agree to show it to {spare}")
+            spare = None
+        if spare:
             self._say(ctx, f"    critic {critic} failed — asking {spare}")
             with self._busy({"critic": spare}):
                 second = await self._ask_critic(ctx, diff, spare)
@@ -898,29 +907,44 @@ class RunEngine:
         self.store.set_meta(ctx.run_id, "review.blocked", "1" if ctx.blocked else "0")
         return True, f"{len(ctx.review.findings)} finding(s)"
 
-    async def _may_show(
+    async def _may_not_show(
         self, ctx: _Context, workspace: Workspace, report: RunReport, diff: str, critic: RoleSpec
-    ) -> bool:
-        """A critic is another vendor: a new secret goes there only with a person's yes,
-        which covers exactly this content. Without one the run stops, like at the commit."""
+    ) -> list[str]:
+        """The new secrets that keep ``diff`` from ``critic``; empty: it may see the diff.
+
+        A critic is another vendor, so a person must say yes. The yes covers exactly this
+        content and this vendor: a critic that replaces a failed one is asked about too."""
         tree = ctx.reviewed_tree or ""
         head, _ = await head_commit(workspace)
         checked = await self._guard(ctx, workspace, tree, head)
         found = [item for item in checked if item.rule == "secret"]
         # the guard does not read very large files, but their changed lines are in the diff
         found = found or await asyncio.to_thread(guard.diff_secrets, diff)
-        if not found or tree == ctx.shown_tree:
-            return True
+        if not found or (tree, critic.vendor) in ctx.shown:
+            return []
         risks = [str(item) for item in found]
         question = "\n  - ".join(["This change contains:", *risks])
         question += f"\nShow it to the critic ({critic}) anyway? The commit is asked separately."
         if not await self._confirmed(ctx, "risky", workspace.branch, question):
-            report.risks = risks
-            self._hold(ctx, report, "not reviewed and not committed: nobody agreed to show this")
-            return False
-        ctx.shown_tree = tree
-        report.notes += [f"shown to the critic with your yes: {risk}" for risk in risks]
-        return True
+            return risks
+        ctx.shown.add((tree, critic.vendor))
+        report.notes += [f"shown to {critic} with your yes: {risk}" for risk in risks]
+        return []
+
+    async def _unreviewed(
+        self, ctx: _Context, workspace: Workspace, report: RunReport, why: str
+    ) -> bool:
+        """Whether to go on with a change that no critic can read. Its size is the worker's
+        doing, so it must not switch the review off: a person decides."""
+        report.notes.append(f"not reviewed: {why}")
+        if ctx.checks_failed:
+            return True  # a repair or a failure comes next, not the commit
+        question = f"No critic can review this change: {why}.\nGo on without a review?"
+        if await self._confirmed(ctx, "risky", workspace.branch, question):
+            return True
+        report.risks = ["the change is too large to review"]
+        self._hold(ctx, report, "not committed: nobody agreed to go on without a review")
+        return False
 
     def _hold(self, ctx: _Context, report: RunReport, why: str) -> None:
         """Stop for want of a person's yes to ``report.risks``."""

@@ -67,7 +67,9 @@ that answered had blocked the change, nobody has confirmed the repair, so the ru
 those findings and `--resume` asks a critic again.
 
 A change too large to review (over 400,000 characters without the content of lock files)
-counts as one that no critic answered: the work is kept, its `proof` has no `review`.
+is different: its size is the worker's doing and must not switch the review off. A person
+decides whether to go on without a review; with nobody to ask the run stops and keeps its
+worktree for `--resume`.
 
 ### `none` is not a failure
 The run stays `done`, exit code 0, and its branch is committed: a project without tests and

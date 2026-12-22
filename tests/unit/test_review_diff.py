@@ -17,10 +17,12 @@ from orchestra.core.state import StateStore
 from orchestra.modes import review
 from orchestra.modes.decisions import CallbackDecider
 from orchestra.modes.review import git_diff, run_review
+from orchestra.modes.run import RunEngine
+from orchestra.providers import Antigravity, ClaudeCode, Codex
 from orchestra.roles import RoleSpec
 from tests.unit.test_council_review import DIFF, fake_config, providers
 from tests.unit.test_guard import AWS, RANDOM, go
-from tests.unit.test_run import git, repo
+from tests.unit.test_run import git, make, repo, settings
 
 __all__ = ["fake_config", "repo"]
 
@@ -159,6 +161,27 @@ def test_lock_files_become_numbers() -> None:
     assert diffs.condense(code) == code
 
 
+def test_a_lock_file_cannot_hide_another_source() -> None:
+    url = '"resolved": "https://{}/p{}.tgz"'
+    old = [f"-{url.format('registry.npmjs.org', i)}" for i in range(150)]
+    new = [f"+{url.format('registry.npmjs.org', i)}" for i in range(149)]
+    new += [f"+{url.format('evil.example:8080', 1)}", "+git+ssh://me:pw@other.example/x"]
+    head = "diff --git a/yarn.lock b/yarn.lock\n--- a/yarn.lock\n+++ b/yarn.lock\n"
+    short = diffs.condense("\n".join([head + "@@ -1,150 +1,151 @@", *old, *new]))
+    assert "evil.example:8080" in short and "other.example" in short
+    assert "registry.npmjs.org" not in short and "pw" not in short
+    small = new_file("yarn.lock", url.format("evil.example", 1))
+    assert diffs.condense(small) == small, "a small change is shown as it is"
+
+
+def test_wrong_line_counts_do_not_swallow_the_next_file() -> None:
+    lock = new_file("yarn.lock", *("x" for _ in range(300))).replace("+1,300", "+1,9999")
+    first, second = diffs.split(lock + new_file(".env", "A=1"))
+    assert (first.path, second.path) == ("yarn.lock", ".env")
+    assert "+A=1" in diffs.condense(lock + new_file(".env", "A=1"))
+    assert guard.diff_secrets(lock + new_file(".env", "A=1"))
+
+
 def test_a_large_lock_file_does_not_stop_the_review(tmp_path: Path) -> None:
     lock = new_file("uv.lock", *("x" * 100 for _ in range(review.MAX_DIFF_CHARS // 100 + 1)))
     report = asyncio.run(run_review(providers(), lock + DIFF, tmp_path, [RoleSpec("codex")]))
@@ -230,9 +253,9 @@ def test_the_window_and_mcp_cannot_send_a_secret(
     monkeypatch.setattr(queries.autoroute, "make_router", router)
     monkeypatch.setattr(queries.autoroute, "pick_one", lambda *_a, **_kw: RoleSpec("codex"))
     (repo / "new.py").write_text(f"KEY = '{AWS}'\n", encoding="utf-8")
-    settings = Settings.model_validate({"state_dir": str(tmp_path / "state")})
+    chosen = Settings.model_validate({"state_dir": str(tmp_path / "state")})
     with pytest.raises(OrchestraError, match=r"nothing was sent.*new\.py"):
-        asyncio.run(queries.review(settings, repo))
+        asyncio.run(queries.review(chosen, repo))
 
 
 # -------------------------------------------------------------------------------- runs
@@ -259,14 +282,44 @@ def test_without_a_yes_no_critic_is_called(tmp_path: Path, repo: Path) -> None:
     assert (again.status, again.proof) == ("done", "tests+review"), again.notes
 
 
-def test_a_diff_too_large_to_review_does_not_lose_the_work(
+def test_a_change_too_large_to_review_needs_a_yes(
     tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(review, "MAX_DIFF_CHARS", 10)
-    report, store, _ = go(tmp_path, repo, "solve")
-    store.close()
-    assert (report.status, report.proof) == ("done", "tests"), report.notes
-    assert any("not reviewed: the diff has" in note for note in report.notes)
+    report, store, engine = go(tmp_path, repo, "solve")
+    with store:
+        assert report.held and report.commit is None, "size must not switch the review off"
+        assert report.risks == ["the change is too large to review"]
+        asked: list[str] = []
+        engine.decider = CallbackDecider(on_risky=lambda q: not asked.append(q))
+        again = asyncio.run(engine.resume(report.run_id or 0))
+    assert (again.status, again.proof) == ("done", "tests"), again.notes
+    assert len(asked) == 1 and "Go on without a review?" in asked[0]
+
+
+@pytest.mark.parametrize("agrees", [True, False])
+def test_a_yes_for_one_critic_does_not_cover_its_replacement(
+    tmp_path: Path, repo: Path, agrees: bool
+) -> None:
+    asked: list[str] = []
+
+    def answer(question: str) -> bool:
+        asked.append(question)
+        return len(asked) != 2 or agrees
+
+    agents: Any = {
+        "codex": make(Codex, "plant-secret"),
+        "antigravity": make(Antigravity, "no-review"),
+        "claude-code": make(ClaudeCode),
+    }
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        engine = RunEngine(
+            settings(tmp_path), agents, store, decider=CallbackDecider(on_risky=answer)
+        )
+        report = asyncio.run(engine.run("auto", "make f return 2", repo))
+    assert len(asked) == 3, asked  # the critic, its replacement, the commit
+    assert "antigravity" in asked[0] and "claude-code" in asked[1] and "Commit" in asked[2]
+    assert report.proof == ("tests+review" if agrees else "tests"), report.notes
 
 
 @pytest.mark.usefixtures("fake_config")

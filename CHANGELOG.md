@@ -13,10 +13,12 @@ All notable changes to this project are documented here. The format follows
 - A new secret in the diff stops the review before anything is sent. The message names the
   file and line, never the secret; in the terminal you can say yes. In `run` the same question
   comes before the critic, and with nobody to ask the run stops and waits for `--resume`.
-- Critics and the race's judge get line counts instead of the content of lock files
-  (`package-lock.json`, `uv.lock`, `Cargo.lock` …).
-- A change that is still too large to review no longer fails a finished run: the work is kept
-  and its `proof` has no `review`.
+  A yes is about one critic: its replacement from another vendor is asked about again.
+- Long changes of lock files (`package-lock.json`, `uv.lock`, `Cargo.lock` …, over 200 lines)
+  reach critics and the race's judge as line counts and the list of hosts that are new in them.
+- A change that is still too large to review no longer fails a finished run: you are asked
+  whether to go on without a review (its `proof` then has none). With nobody to ask the run
+  stops and waits for `--resume`.
 
 ### Added — phase 16: a guard before the commit
 - Before a run commits, `orchestra.guard` checks the exact content. New secrets, changes to CI,

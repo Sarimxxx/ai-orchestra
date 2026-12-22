@@ -41,10 +41,25 @@ LOCK_FILES = frozenset(
 )
 #: Changed lines of a lock file that are still shown as they are.
 LOCK_LINES = 200
-#: The host in a URL or in ``git@host:path``, without a login before it.
-_SOURCE = re.compile(
-    r"(?:\b[a-z][a-z0-9+.]*://(?:[^\s\"'/@]*@)?|\bgit@)([^\s\"'/:,)@]+(?::\d+)?)", re.IGNORECASE
+#: Public registries: one host serves everybody's packages, so only the host is compared.
+_REGISTRIES = frozenset(
+    {
+        "crates.io",
+        "files.pythonhosted.org",
+        "index.crates.io",
+        "proxy.golang.org",
+        "pypi.org",
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "rubygems.org",
+        "static.crates.io",
+    }
 )
+# No pattern starts with a repeated part: a line of a million letters must stay cheap.
+_URL = re.compile(r"://([^\s\"'/?#]+)([^\s\"'?#]*)")
+_SCP = re.compile(r"@([\w-]+(?:\.[\w-]+)+):([\w.~/-]+)")
+_SHORT = re.compile(r"\b(github|gitlab|bitbucket|gist):([\w.-]+(?:/[\w.-]+)?)", re.IGNORECASE)
+_ESCAPE = re.compile(r"\\u([0-9a-f]{4})", re.IGNORECASE)
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -150,7 +165,7 @@ def _stray(current: FileDiff, line: str) -> None:
 
 
 def condense(diff: str) -> str:
-    """``diff`` with long changes of lock files replaced by their numbers and by the hosts
+    """``diff`` with long changes of lock files replaced by their numbers and by the sources
     that are new in them: a package from another place is what a reviewer must notice."""
     parts = []
     for item in split(diff):
@@ -158,17 +173,28 @@ def condense(diff: str) -> str:
         long = len(item.added) + item.removed > LOCK_LINES
         if long and item.name.casefold() in LOCK_FILES:
             body = [
-                f"[lock file: {len(item.added)} lines added, {item.removed} removed; "
-                "not shown here, open the file if it matters]",
-                f"[hosts in the new lines that the old ones do not name: {_new_hosts(item)}]",
+                f"[lock file: {len(item.added)} lines added, {item.removed} removed; not shown "
+                "here and not checked for other packages from the same registry: open the file]",
+                f"[sources in the new lines that the old ones do not name: {_new_sources(item)}]",
             ]
         parts += [*item.head, *body]
     return "\n".join(parts)
 
 
-def _new_hosts(item: FileDiff) -> str:
-    old = {host.casefold() for line in item.before for host in _SOURCE.findall(line)}
-    new = {host.casefold() for _, line in item.added for host in _SOURCE.findall(line)}
-    found = sorted(host[:100] for host in new - old)
+def _new_sources(item: FileDiff) -> str:
+    old = {source for line in item.before for source in _sources(line)}
+    new = {source for _, line in item.added for source in _sources(line)}
+    found = sorted(source[:120] for source in new - old)
     more = f" and {len(found) - 30} more" if len(found) > 30 else ""
     return (", ".join(found[:30]) or "none") + more
+
+
+def _sources(line: str) -> Iterator[str]:
+    """Where a line of a lock file takes packages from: a registry's host, or a host with the
+    first two parts of the path, because anybody can have a repository on the same host."""
+    line = _ESCAPE.sub(lambda match: chr(int(match[1], 16)), line).replace("\\/", "/")
+    for host, path in (*_URL.findall(line), *_SCP.findall(line), *_SHORT.findall(line)):
+        # what comes before the last "@" is a login, however much it looks like a host
+        name = host.rpartition("@")[2].casefold()
+        parts = [part for part in path.split("/") if part][:2]
+        yield name if name in _REGISTRIES else "/".join([name, *parts])

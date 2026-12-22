@@ -13,9 +13,11 @@ All notable changes to this project are documented here. The format follows
 - A new secret in the diff stops the review before anything is sent. The message names the
   file and line, never the secret; in the terminal you can say yes. In `run` the same question
   comes before the critic, and with nobody to ask the run stops and waits for `--resume`.
-  A yes is about one critic: its replacement from another vendor is asked about again.
+  A yes is about one critic: its replacement is asked about again.
 - Long changes of lock files (`package-lock.json`, `uv.lock`, `Cargo.lock` …, over 200 lines)
-  reach critics and the race's judge as line counts and the list of hosts that are new in them.
+  reach critics and the race's judge as line counts and the list of sources that are new in
+  them: hosts, or repositories outside the public package registries. Another package from the
+  same registry is not detected, and the text for the critic says so.
 - A change that is still too large to review no longer fails a finished run: you are asked
   whether to go on without a review (its `proof` then has none). With nobody to ask the run
   stops and waits for `--resume`.

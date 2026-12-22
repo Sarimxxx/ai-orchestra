@@ -174,6 +174,30 @@ def test_a_lock_file_cannot_hide_another_source() -> None:
     assert diffs.condense(small) == small, "a small change is shown as it is"
 
 
+@pytest.mark.parametrize(
+    ("source", "shown"),
+    [
+        (r"https:\/\/evil.example\/p.tgz", "evil.example/p.tgz"),
+        (r"https:\u002f\u002fevil.example/p.tgz", "evil.example/p.tgz"),
+        ("https://registry.npmjs.org@evil.example/p.tgz", "evil.example/p.tgz"),
+        ("https://a:b@registry.npmjs.org@evil.example/p", "evil.example/p"),
+        (r"https://registry.npmjs.org\@evil.example/p", "evil.example/p"),
+        ("https://registry.npmjs.org:8443/p", "registry.npmjs.org:8443/p"),
+        ("git+https://github.com/evil/lib.git#abc", "github.com/evil/lib.git"),
+        ("ssh://deploy@github.com/evil/lib", "github.com/evil/lib"),
+        ("deploy@github.com:evil/lib.git", "github.com/evil/lib.git"),
+        ("github:evil/lib", "github/evil/lib"),
+        ("https://registry.npmjs.org/new/-/new-1.tgz", "none"),
+    ],
+)
+def test_new_sources_in_a_lock_file(source: str, shown: str) -> None:
+    old = ['-"resolved": "https://registry.npmjs.org/p/-/p-1.tgz"'] * 200
+    old += ['-"resolved": "git+https://github.com/good/lib.git#abc"']
+    head = "--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1,201 +1 @@"
+    short = diffs.condense("\n".join([head, *old, f'+"resolved": "{source}"']))
+    assert f"do not name: {shown}]" in short
+
+
 def test_wrong_line_counts_do_not_swallow_the_next_file() -> None:
     lock = new_file("yarn.lock", *("x" for _ in range(300))).replace("+1,300", "+1,9999")
     first, second = diffs.split(lock + new_file(".env", "A=1"))

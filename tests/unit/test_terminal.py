@@ -57,10 +57,10 @@ def test_invisible_unicode_tags_are_dropped_everywhere() -> None:
     from orchestra.core import progress
 
     # audit R14: "ASCII smuggling" in tag characters, variation selectors, zero-width
-    hidden = "a" + "".join(chr(c) for c in (0xE0041, 0xE0042, 0xFE0F, 0xE0100, 0x200B)) + "b"
-    assert terminal.block(hidden) == "ab"
-    assert progress.clean(hidden) == "a b"
-    assert prompts.data_block("X", hidden).count("ab") == 1
+    hidden = "y" + "".join(chr(c) for c in (0xE0041, 0xE0042, 0xFE0F, 0xE0100, 0x200B)) + "z"
+    assert terminal.block(hidden) == "yz"
+    assert progress.clean(hidden) == "y z"
+    assert prompts.data_block("X", hidden).count("yz") == 1  # not hex: the boundary is
 
 
 def test_a_denied_agent_gets_a_hint() -> None:

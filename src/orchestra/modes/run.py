@@ -913,21 +913,21 @@ class RunEngine:
         """The new secrets that keep ``diff`` from ``critic``; empty: it may see the diff.
 
         A critic is another vendor, so a person must say yes. The yes covers exactly this
-        content and this vendor: a critic that replaces a failed one is asked about too."""
+        content and this critic: one that replaces a failed critic is asked about too."""
         tree = ctx.reviewed_tree or ""
         head, _ = await head_commit(workspace)
         checked = await self._guard(ctx, workspace, tree, head)
         found = [item for item in checked if item.rule == "secret"]
         # the guard does not read very large files, but their changed lines are in the diff
         found = found or await asyncio.to_thread(guard.diff_secrets, diff)
-        if not found or (tree, critic.vendor) in ctx.shown:
+        if not found or (tree, str(critic)) in ctx.shown:
             return []
         risks = [str(item) for item in found]
         question = "\n  - ".join(["This change contains:", *risks])
         question += f"\nShow it to the critic ({critic}) anyway? The commit is asked separately."
         if not await self._confirmed(ctx, "risky", workspace.branch, question):
             return risks
-        ctx.shown.add((tree, critic.vendor))
+        ctx.shown.add((tree, str(critic)))
         report.notes += [f"shown to {critic} with your yes: {risk}" for risk in risks]
         return []
 

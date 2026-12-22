@@ -286,6 +286,7 @@ class Bridge:
             "repo": str(target.branch.repo),
             "clean": target.clean,
             "unproven": target.unproven,
+            "proof": target.proof,
             "head": target.head,
         }
 

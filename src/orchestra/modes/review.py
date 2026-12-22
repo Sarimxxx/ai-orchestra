@@ -78,8 +78,11 @@ async def git_diff(cwd: Path, *, base: str | None = None, staged: bool = False) 
     return await user_diff(cwd, f"{base}...HEAD")
 
 
-def build_prompt(diff: str, spec: str | None, test_log: str | None) -> str:
-    blocks = []
+def build_prompt(
+    diff: str, spec: str | None, test_log: str | None, concern: str | None = None
+) -> str:
+    """``concern`` is a question of the engine to the critic, before the data."""
+    blocks = [concern] if concern else []
     if spec:
         blocks.append(data_block("SPEC", spec))
     blocks.append(data_block("DIFF", diff))
@@ -96,6 +99,7 @@ async def run_review(
     *,
     spec: str | None = None,
     test_log: str | None = None,
+    concern: str | None = None,
     author_vendor: str | None = None,
     record: Recorder = no_record,
 ) -> ReviewReport:
@@ -111,7 +115,7 @@ async def run_review(
         raise OrchestraError("at least one critic is required")
     for critic in critics:
         ensure_independent_critic(critic, author_vendor)
-    prompt = build_prompt(diff, spec, test_log)
+    prompt = build_prompt(diff, spec, test_log, concern)
     schema = strict_json_schema(Review)
 
     async def one(critic: RoleSpec) -> CriticOutcome:

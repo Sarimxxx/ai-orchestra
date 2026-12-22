@@ -126,9 +126,10 @@ flowchart LR
   Blocking findings go back to the worker, up to `max_fixes` times. `orchestra review` also
   covers new files that git does not track yet.
 - **Honest verdict.** A finished run says what backs it: `proof: tests+review`, `tests`,
-  `review` or `none`. "No test ran" is never shown as a pass, a critic that fails is replaced
-  once, and the window asks a second time before it merges work that nothing checked
-  ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
+  `review`, `tests-changed` or `none`. If a change edits older tests or their settings, the
+  original ones run against the new code too, so weakening a test proves nothing. "No test
+  ran" is never shown as a pass, a critic that fails is replaced once, and the window asks a
+  second time before it merges work that nothing checked ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
 - **Guard.** Secrets, CI files, git hooks, agent settings and invisible characters in a
   change are committed only after you say yes; with nobody to ask, the run stops and waits
   for `--resume`. A new secret is not shown to the critic without your yes either.

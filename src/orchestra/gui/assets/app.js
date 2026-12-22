@@ -23,6 +23,8 @@ const I18N = {
     proof_tests: "Checked by tests; no review",
     proof_review: "Reviewed by a critic of another vendor; no test backs it",
     unseen: "Not reviewed, the critic saw only line counts: {names}",
+    proof_changed: "The tests pass only as this run changed them; the original ones do not",
+    merge_changed: "This result passes only the tests that the run itself changed.\nRead these edits first. Merge {branch} anyway?",
     proof_none: "Nothing checked this result: no test ran and no critic reviewed it",
     merge_unproven: "Nothing checked this result, or there is no record of it.\nRead the diff first. Merge {branch} anyway?",
     merge_anyway: "Merge unchecked work",
@@ -55,6 +57,8 @@ const I18N = {
     proof_tests: "Проверено тестами, ревью не было",
     proof_review: "Проверено критиком другого вендора, но не тестами",
     unseen: "Не проверено, критик видел только число строк: {names}",
+    proof_changed: "Тесты проходят только в изменённом виде, исходные не проходят",
+    merge_changed: "Этот результат проходит только те тесты, которые изменил сам запуск.\nСначала прочитайте эти правки. Всё равно влить {branch}?",
     proof_none: "Результат никто не проверил: тесты не запускались, ревью не было",
     merge_unproven: "Этот результат никто не проверил, или записи о проверке нет.\nСначала прочитайте diff. Всё равно влить {branch}?",
     merge_anyway: "Влить непроверенное",
@@ -277,6 +281,7 @@ function findingsView(findings) {
 const PROOFS = {
   "tests+review": ["✓ ", "proof_both"], tests: ["✓ ", "proof_tests"],
   review: ["○ ", "proof_review"], none: ["⚠ ", "proof_none"],
+  "tests-changed": ["⚠ ", "proof_changed"],
 };
 function proofView(proof) {
   if (!Object.hasOwn(PROOFS, proof)) return null;
@@ -511,7 +516,8 @@ async function mergeRun(runId) {
   if (!check.clean) { toast(t("merge_dirty")); return; }
   // the person agrees to this exact target; Python refuses if HEAD moved since
   if (!(await ask(t("merge_q", { branch: check.branch, into: check.into, repo: check.repo }), t("merge")))) return;
-  if (check.unproven && !(await ask(t("merge_unproven", { branch: check.branch }), t("merge_anyway")))) return;
+  const doubt = check.proof === "tests-changed" ? "merge_changed" : "merge_unproven";
+  if (check.unproven && !(await ask(t(doubt, { branch: check.branch }), t("merge_anyway")))) return;
   const result = await call("merge", runId, check.into, check.head, check.unproven);
   if (result.ok) {
     toast(t("merged", { commit: result.commit }), "info");

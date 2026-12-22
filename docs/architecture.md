@@ -57,6 +57,8 @@ flowchart TB
    tools shipped in the repository are never run. Tests decide; claims count for nothing.
    The test written by a `repro` step is locked (`repro.lock` in `run_meta`: a git tree and
    file names) and written back from git before every check (`workspace.put_back`).
+   If green checks follow an edit of older tests or runner settings (`originals.find`), they
+   run again in a clean worktree with the originals (`workspace.mixed_tree`, `base_copy`).
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
    Before a critic of another vendor sees the diff, new secrets in it need a person's yes
    (`_may_not_show`, per content and critic), else the run stops as in step 7. So does a
@@ -66,11 +68,11 @@ flowchart TB
    CI, git hooks, agent and editor settings, invisible characters and foreign commits need a
    person's yes (`risky`), else the run stops with its worktree kept (`RunReport.held`).
    So does a file outside a mode that only writes tests or docs (`scope.py`), and a
-   reproduction that could not be locked. Only that tree is committed. Then only the controller commits, on the run's branch, with
-   every git hook off. The user merges.
-8. A finished run records `proof` in `run_meta`: `tests+review`, `tests`, `review` or `none`
-   (ADR 0015). Only evidence about the final code counts; `branches.merge` refuses `none`
-   unless the person agreed to exactly that.
+   reproduction that could not be locked. Only that tree is committed, only by the
+   controller, on the run's branch, with every git hook off. The user merges.
+8. A finished run records `proof` in `run_meta`: `tests+review`, `tests`, `review`,
+   `tests-changed` or `none` (ADR 0015). Only evidence about the final code counts;
+   `branches.merge` refuses the last two unless the person agreed to exactly that.
 
 ## Interaction points
 

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 16: the original tests decide
+- When a change edits older tests or what steers the test runner (`conftest.py`, `pytest.ini`,
+  the scripts in `package.json`, a `pytest.py` …), the checks run once more in a clean worktree:
+  the new code with the tests and settings from before the run. If they fail, the new
+  `proof` level is `tests-changed`: the critic is asked about every edit, you see the names,
+  and a merge asks a second time. In `refactor` mode the run has to repair it.
+- Files that git ignores no longer back a result: if the worktree has some (apart from known
+  by-products), the content to commit is checked without them.
+- A run whose change makes every test skip, or removes them all, fails if the same checks ran
+  tests before the change. A project whose tests always skip on this machine is not blamed.
+- Maven runs with skipped tests do not count as tested. A changed `pom.xml`, Gradle or .NET
+  project file is noted.
+- Random passwords in addresses (`https://user:password@host`) count as secrets.
+
 ### Added — phase 16: the reproduction is locked
 - In `fix` mode the test that reproduces the bug is locked once it is written. Every check runs
   it as it was: edits to it are undone, and the log says so and names the git tree that keeps

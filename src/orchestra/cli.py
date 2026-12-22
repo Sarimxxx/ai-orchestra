@@ -1346,7 +1346,7 @@ def _print_escalation(found: escalate.EscalationReport) -> None:
     if winner is None or winner.report is None:
         print("\nEvery tier failed; the failed branches are kept for a look.")
         return
-    verb = "Finished" if winner.report.proof == "none" else "Solved"
+    verb = "Finished" if winner.report.proof in ("none", "tests-changed") else "Solved"
     print(f"\n{verb} on tier {winner.tier} by {winner.worker}.")
     _print_proof(winner.report)
     if winner.report.branch:
@@ -1535,6 +1535,8 @@ def _print_proof(report: RunReport) -> None:
     print(f"  proof: {report.proof}")
     if report.proof == "none":
         _hint(i18n.t("hint_unproven"))
+    if report.proof == "tests-changed":
+        _hint(i18n.t("hint_tests_changed"))
 
 
 def _print_run(report: RunReport) -> None:
@@ -1628,14 +1630,14 @@ def _cmd_history(args: argparse.Namespace) -> int:
         return 0
     print(
         f"{'id':>5}  {'started':<16}  {'mode':<14} {'status':<9} {'time':>7} {'calls':>5}  "
-        f"{'cost (5h window)':<26} {'proof':<12} branch"
+        f"{'cost (5h window)':<26} {'proof':<13} branch"
     )
     for run, cost in runs:
         print(
             f"{run.id:>5}  {history.local_time(run.created_at):<16}  {run.mode[:14]:<14} "
             f"{run.status[:9]:<9} {history.format_seconds(history.wall_seconds(run)):>7} "
             f"{run.calls:>5}  {cost.describe()[:26]:<26} "
-            f"{run.proof or '—':<12} {run.branch or ''}".rstrip()
+            f"{run.proof or '—':<13} {run.branch or ''}".rstrip()
         )
     return 0
 

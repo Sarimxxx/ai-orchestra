@@ -12,6 +12,8 @@
   agent settings and invisible characters need a person's yes, else the run stops. So does
   a file outside a mode that only writes tests or documentation (``orchestra.scope``).
 * The test that reproduces a bug is locked once written: every check runs it as it was.
+* If a change edits older tests or the settings of the test runner, the original ones run
+  against the new code too, in a clean worktree (``orchestra.originals``).
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
   quota pause.
 """
@@ -26,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from orchestra import autoroute, guard, scope, service
+from orchestra import autoroute, guard, originals, scope, service
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import DiffTooLargeError, OrchestraError
@@ -76,13 +78,15 @@ from orchestra.workspace import (
     has_uncommitted_changes,
     head_commit,
     hook_dirs,
+    is_pytest,
+    mixed_tree,
     put_back,
     repo_root,
     slugify,
-    tests_vanished,
     tree_changes,
     tree_entries,
     undo,
+    unrecorded,
     verify,
     workspace_diff,
     workspace_tree,
@@ -101,6 +105,17 @@ TEST_STEPS = frozenset({"tests", "expect-fail"})
 TESTS_MISSING = (
     "No test ran, although this project or this task has tests: they were removed, renamed "
     "or cannot be collected. Restore them so that the verification command runs them."
+)
+ORIGINALS_FAIL = (
+    "The checks pass only because this change edits tests, or settings of the test runner, that "
+    "existed before. The original tests fail with the new code; their log follows. This task "
+    "must not change behaviour: undo those edits and make the original tests pass."
+)
+JUDGE_EDITS = (
+    "This change edits tests, or settings of the test runner, that existed before "
+    "(EDITED-TESTS). The original ones do not pass with the new code (ORIGINAL-TEST-LOG). "
+    "Decide for every such edit whether the task itself requires it. If it does not, the code "
+    "may be wrong and the test bent to agree with it: report that as a finding of severity high."
 )
 Emit = Callable[[str], None]
 
@@ -214,6 +229,14 @@ class _Context:
     blocked: bool = False
     #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
     tests_missing: bool = False
+    #: Edited tests or runner settings without which the checks do not pass, and what the
+    #: original ones said.
+    changed_tests: tuple[str, ...] = ()
+    original: VerifyResult | None = None
+    #: Files git does not record without which the checks do not pass.
+    leans_on: tuple[str, ...] = ()
+    #: Changed build files that also run the tests: only a person can judge them.
+    build_files: tuple[str, ...] = ()
     #: The checks fail without the change too (documentation cannot repair that).
     failed_before: bool = False
     #: The reproduction test, once it is written.
@@ -229,7 +252,14 @@ class _Context:
         check = self.verification
         if check is None or self.failed_before:
             return False
-        return self.tests_missing or not (check.passed or check.nothing_ran)
+        if self.tests_missing or self.must_keep_tests:
+            return True
+        return not (check.passed or check.nothing_ran)
+
+    @property
+    def must_keep_tests(self) -> bool:
+        """The original tests fail in a mode that promises to keep them green."""
+        return bool(self.changed_tests) and "baseline" in self.mode.steps
 
     def proof(self, tree: str) -> Proof:
         """What backs exactly the content ``tree``."""
@@ -238,8 +268,11 @@ class _Context:
             and self.verified_tree == tree
             and self.verification.proven
             and not self.tests_missing
+            and not self.leans_on
         )
         review = self.review is not None and self.reviewed_tree == tree and _answered(self.review)
+        if tests and self.changed_tests:
+            return "tests-changed"
         if tests:
             return "tests+review" if review else "tests"
         return "review" if review else "none"
@@ -919,7 +952,9 @@ class RunEngine:
         return True if kind == "verify" else result.passed, self._checks_detail(ctx, result)
 
     @staticmethod
-    def _checks_detail(ctx: _Context, result: VerifyResult) -> str:
+    def _checks_detail(  # noqa: PLR0911 - one return per outcome
+        ctx: _Context, result: VerifyResult
+    ) -> str:
         if ctx.tests_missing:
             return "FAILED: no test ran, although there should be tests"
         if result.skipped:
@@ -928,6 +963,10 @@ class RunEngine:
             return "no test ran"
         if ctx.failed_before:
             return "FAILED, and without this change too: nothing to repair here"
+        if ctx.changed_tests:
+            return f"passed, but not with the original tests: {_names(ctx.changed_tests)}"
+        if ctx.leans_on:
+            return f"passed, but not without files git ignores: {_names(ctx.leans_on)}"
         return "passed" if result.passed else "FAILED"
 
     async def _run_checks(self, ctx: _Context, workspace: Workspace, kind: str) -> VerifyResult:
@@ -935,8 +974,11 @@ class RunEngine:
         workdir, repo = workspace.path, workspace.repo
         found = await self._commands(workdir, repo)
         commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
+        extra: list[str] = []
         for _attempt in range(2):
             await self._restore_reproduction(ctx, workspace)
+            if kind == "verify" and not _attempt:  # later there are files of the checks too
+                extra = [path for path in await unrecorded(workspace) if originals.matters(path)]
             ctx.verified_tree = await workspace_tree(workspace)
             result = await verify(
                 workdir,
@@ -950,24 +992,81 @@ class RunEngine:
                 break
         ctx.verification, ctx.verified_at = result, ctx.edits
         ctx.tests_missing = kind == "verify" and (
-            (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
-            or await tests_vanished(workspace, result)
+            result.nothing_ran
+            and (
+                not TEST_STEPS.isdisjoint(ctx.mode.steps)
+                or await self._had_tests(ctx, workspace, commands)
+            )
         )
+        ctx.changed_tests, ctx.leans_on, ctx.build_files, ctx.original = (), (), (), None
+        if kind == "verify" and result.proven:
+            await self._check_originals(ctx, workspace, commands, extra)
         ctx.failed_before = False
         if kind == "verify" and ctx.checks_failed and scope.of_steps(ctx.mode.steps) == {"docs"}:
             ctx.failed_before = await self._fails_without_change(workspace, commands)
         return result
 
-    async def _fails_without_change(self, workspace: Workspace, commands: list[list[str]]) -> bool:
-        """Whether the checks were red before the run. Documentation cannot repair that, so
-        it must neither cost repair rounds nor fail the run; it proves nothing either."""
-        async with base_copy(workspace) as path:
-            result = await verify(
+    async def _check_originals(
+        self, ctx: _Context, workspace: Workspace, commands: list[list[str]], extra: list[str]
+    ) -> None:
+        """Whether the green checks owe it to edited tests or to files outside the commit.
+
+        A second run in a clean worktree tells: the new code with the tests and settings
+        from before the run, or the exact content to commit if none of them changed."""
+        tree = ctx.verified_tree or ""
+        known = await tree_entries(workspace, workspace.base)
+        edits = originals.find(
+            await tree_changes(workspace, tree),
+            known,
+            ctx.checks,
+            ctx.lock.files if ctx.lock else (),
+        )
+        ctx.build_files = edits.build
+        if edits.paths:
+            shown = _names(edits.paths)
+            self._say(ctx, f"    tests or their settings changed ({shown}): running the originals")
+            old = await mixed_tree(workspace, tree, edits.put_back)
+            again = await self._verify_copy(workspace, old, ctx.checks)
+            if again.proven:
+                return
+            ran = not (again.skipped or again.nothing_ran)
+            shadows = edits.shadows or originals.shadow_modules(extra, known)
+            if ran or shadows or await self._had_tests(ctx, workspace, commands):
+                ctx.changed_tests, ctx.original = edits.paths, again
+                return
+            # a project that had no tests yet: there are no originals to compare with
+        if extra:
+            self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
+            if not (await self._verify_copy(workspace, tree, commands)).proven:
+                ctx.leans_on = tuple(extra)
+
+    async def _had_tests(
+        self, ctx: _Context, workspace: Workspace, commands: list[list[str]]
+    ) -> bool:
+        """Whether the checks ran any test before the change, green or red. Of ``commands``,
+        the checks of now, pytest could have found tests even if nothing asked for it."""
+        checks = ctx.checks or [command for command in commands if is_pytest(command)]
+        if not checks:
+            return False
+        result = await self._verify_copy(workspace, None, checks)
+        return not (result.nothing_ran or result.broken)
+
+    async def _verify_copy(
+        self, workspace: Workspace, tree: str | None, commands: list[list[str]]
+    ) -> VerifyResult:
+        """The checks in a clean worktree with ``tree``, or with the code from before the run."""
+        async with base_copy(workspace, tree) as path:
+            return await verify(
                 path,
                 commands,
                 timeout_s=self.settings.verify.timeout_s,
-                forbidden_roots=(workspace.repo, path),
+                forbidden_roots=(workspace.repo, workspace.path, path),
             )
+
+    async def _fails_without_change(self, workspace: Workspace, commands: list[list[str]]) -> bool:
+        """Whether the checks were red before the run. Documentation cannot repair that, so
+        it must neither cost repair rounds nor fail the run; it proves nothing either."""
+        result = await self._verify_copy(workspace, None, commands)
         return not (result.passed or result.nothing_ran or result.broken)
 
     async def _review(  # noqa: PLR0911 - one return per outcome
@@ -976,7 +1075,7 @@ class RunEngine:
         policy = self.settings.verify.critic
         # a review of an earlier version of the code does not prove this one
         earlier, ctx.review, ctx.reviewed_at = ctx.review, None, ctx.edits
-        failed = ctx.checks_failed
+        failed = ctx.checks_failed or bool(ctx.changed_tests)
         if (
             "critic" not in ctx.roles
             or policy == "never"
@@ -1092,6 +1191,11 @@ class RunEngine:
         worker = ctx.roles.get("worker")
         spec = ctx.task + (f"\n\nPlan:\n{ctx.plan.model_dump_json(indent=2)}" if ctx.plan else "")
         log = ctx.verification.log if ctx.verification else None
+        concern = None
+        if ctx.changed_tests and ctx.original is not None:
+            edited = data_block("EDITED-TESTS", "\n".join(ctx.changed_tests))
+            originals_log = data_block("ORIGINAL-TEST-LOG", ctx.original.log)
+            concern = "\n\n".join([JUDGE_EDITS, edited, originals_log])
         return await run_review(
             self.providers,
             diff,
@@ -1099,6 +1203,7 @@ class RunEngine:
             [critic],
             spec=spec,
             test_log=log,
+            concern=concern,
             author_vendor=worker.vendor if worker else None,
             record=service.make_recorder(self.store, ctx.run_id),
         )
@@ -1132,7 +1237,12 @@ class RunEngine:
         if ctx.verification is not None and ctx.checks_failed:
             if ctx.tests_missing:
                 problems.append(TESTS_MISSING)
-            problems.append(data_block("TEST-LOG", ctx.verification.log))
+            if ctx.must_keep_tests and ctx.original is not None:
+                problems.append(ORIGINALS_FAIL)
+                problems.append(data_block("EDITED-TESTS", "\n".join(ctx.changed_tests)))
+                problems.append(data_block("TEST-LOG", ctx.original.log))
+            else:
+                problems.append(data_block("TEST-LOG", ctx.verification.log))
         if ctx.review is not None and ctx.review.blocks_at(self.settings.verify.fail_on):
             findings = [item.finding.model_dump() for item in ctx.review.findings]
             problems.append(
@@ -1328,7 +1438,21 @@ class RunEngine:
         proof = ctx.proof(tree)
         if ctx.failed_before:
             report.notes.append("the checks fail without this change too: they prove nothing")
-        if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
+        if proof == "tests-changed":
+            report.notes.append(
+                "the original tests do not pass with this code, only the changed ones do; check "
+                f"every edit of {_names(ctx.changed_tests)}"
+            )
+        if ctx.build_files:
+            report.notes.append(
+                f"look at it: a build file that runs the tests changed: {_names(ctx.build_files)}"
+            )
+        if ctx.leans_on:
+            report.notes.append(
+                "the checks pass only with files that are not in the commit, so they do not "
+                f"count: {_names(ctx.leans_on)}"
+            )
+        elif ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
             report.notes.append("the code changed after the checks passed: they do not count")
         if "review" in proof and ctx.review is not None and ctx.review.unseen:
             unseen = _names(ctx.review.unseen)

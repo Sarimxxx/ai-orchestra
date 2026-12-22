@@ -61,8 +61,9 @@ class MergeTarget:
 
     @property
     def unproven(self) -> bool:
-        """Nothing checked the result, or nobody knows: fail closed."""
-        return self.proof is None or self.proof == "none"
+        """Nothing checked the result, only tests that the run itself changed did, or nobody
+        knows: fail closed."""
+        return self.proof in (None, "none", "tests-changed")
 
 
 def run_branch(store: StateStore, run_id: int) -> RunBranch:
@@ -158,6 +159,11 @@ async def merge(
     if not target.clean:
         raise OrchestraError(
             "the project has uncommitted changes: commit or stash them, then merge"
+        )
+    if target.proof == "tests-changed" and not accept_unproven:
+        raise OrchestraError(
+            f"run {run_id} passes only the tests it changed, not the original ones: read these "
+            "edits and confirm the merge separately"
         )
     if target.unproven and not accept_unproven:
         raise OrchestraError(

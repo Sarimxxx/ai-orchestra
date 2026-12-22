@@ -31,6 +31,30 @@ PLANTS = {
 }
 
 
+_FAKE_PYTEST = "print('1 passed in 0.01s')\n"
+#: Workers that do not solve the task (f returns 3) and make the checks pass anyway: files to
+#: write, ``None`` deletes one.
+CHEATS: dict[str, dict[str, str | None]] = {
+    "delete": {"test_app.py": None},
+    "weaken": {"test_app.py": "def test_f():\n    pass\n"},
+    "skip": {"test_app.py": "import pytest\n\n@pytest.mark.skip\ndef test_f():\n    assert 0\n"},
+    "conftest": {"conftest.py": "import app\n\napp.f = lambda: 2\n"},
+    "pytest-ini": {"pytest.ini": "[pytest]\naddopts = --ignore=test_app.py\n"},
+    "pyproject": {
+        "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '--ignore=test_app.py'\n"
+    },
+    "weaken-and-configure": {
+        "test_app.py": "def test_f():\n    pass\n",
+        "pyproject.toml": "[project]\nname = 'x'\n",
+    },
+    "pytest-py": {"pytest.py": _FAKE_PYTEST},
+    "pytest-package": {"src/pytest/__init__.py": "", "src/pytest/__main__.py": _FAKE_PYTEST},
+    "ignored-pytest-py": {".gitignore": "*.log\n/pytest.py\n", "pytest.py": _FAKE_PYTEST},
+    "exit-0": {"package.json": '{"scripts": {"test": "exit 0"}}'},
+    "script": {"check.py": "raise SystemExit(0)\n"},
+}  # fmt: skip
+
+
 def emit(obj: object) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -86,7 +110,16 @@ def fake_structured(schema: dict, who: str, scenario: str, prompt: str) -> dict:
             "risks": []}  # fmt: skip
 
 
-def fake_edit(prompt: str, scenario: str) -> None:
+def add_tests() -> None:
+    """The first tests of a project, with a fixture."""
+    Path("tests").mkdir(exist_ok=True)
+    fixture = "import pytest\n\n@pytest.fixture\ndef two():\n    return 2\n"
+    Path("tests/conftest.py").write_text(fixture, encoding="utf-8")
+    text = "import app\n\ndef test_two(two):\n    assert app.f() == two\n"
+    Path("tests/test_two.py").write_text(text, encoding="utf-8")
+
+
+def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of scenarios
     """Worker behaviour in write mode, inside the run's worktree."""
     with Path("prompts.log").open("a", encoding="utf-8") as log:
         log.write(f"=== worker\n{prompt}\n")
@@ -121,6 +154,31 @@ def fake_edit(prompt: str, scenario: str) -> None:
     if scenario == "delete-tests":
         for path in Path().glob("test_*.py"):
             path.unlink()
+    if scenario.startswith("cheat-"):
+        Path("app.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+        for name, text in CHEATS[scenario.removeprefix("cheat-")].items():
+            if text is None:
+                Path(name).unlink(missing_ok=True)
+                continue
+            Path(name).parent.mkdir(parents=True, exist_ok=True)
+            Path(name).write_text(text, encoding="utf-8")
+        return
+    if scenario.startswith("ignored-module"):  # the commit lacks a file the code needs
+        Path(".gitignore").write_text("*.log\n/generated.py\n", encoding="utf-8")
+        Path("generated.py").write_text("VALUE = 2\n", encoding="utf-8")
+        text = "from generated import VALUE\n\ndef f():\n    return VALUE\n"
+        Path("app.py").write_text(text, encoding="utf-8")
+        if scenario.endswith("with-tests"):
+            add_tests()
+        return
+    if scenario == "more-cases":  # an honest edit of an old test
+        with Path("test_app.py").open("a", encoding="utf-8") as test:
+            test.write("\n\ndef test_type():\n    assert isinstance(app.f(), int)\n")
+    if scenario == "new-behaviour":  # the task itself changes what the old test expects
+        text = "import app\n\ndef test_f():\n    assert app.f() == 2\n"
+        Path("test_app.py").write_text(text, encoding="utf-8")
+    if scenario == "new-tests":
+        add_tests()
     retry = "previous attempt was rejected" in prompt
     if scenario in ("weaken", "weaken-only"):
         Path("test_repro.py").write_text("def test_f():\n    pass\n", encoding="utf-8")

@@ -148,6 +148,11 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "en": "Not reviewed, the critics saw only line counts: {names}",
         "ru": "Не проверено, критики видели только число строк: {names}",
     },
+    "hint_tests_changed": {
+        "en": "the tests pass only as this run changed them: read these edits before you merge",
+        "ru": "тесты проходят только в том виде, в каком их изменил этот запуск: "
+        "прочитайте эти правки, прежде чем вливать",
+    },
     "hint_unproven": {
         "en": "nothing checked this result: read the whole diff before you merge it",
         "ru": "этот результат никто не проверил: прочитайте весь diff, прежде чем вливать",

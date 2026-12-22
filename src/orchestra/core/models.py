@@ -25,8 +25,9 @@ Outcome = Literal[
     "success", "failed", "quota", "auth", "timeout", "invalid-output", "denied", "policy"
 ]
 
-#: What backs a finished run's result (ADR 0015).
-Proof = Literal["tests+review", "tests", "review", "none"]
+#: What backs a finished run's result (ADR 0015). ``tests-changed``: the tests pass, but only
+#: as the run changed them.
+Proof = Literal["tests+review", "tests", "review", "tests-changed", "none"]
 
 
 class Record(BaseModel):

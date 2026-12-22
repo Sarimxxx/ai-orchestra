@@ -20,7 +20,7 @@ A tool whose main claim is an honest "done" has to say what stands behind it.
 
 ## Decision
 
-### Four levels
+### Five levels
 A finished writing run has a `proof`, stored in `run_meta`:
 
 | `proof` | Meaning |
@@ -28,6 +28,7 @@ A finished writing run has a `proof`, stored in `run_meta`:
 | `tests+review` | tests ran and passed, and a critic of another vendor reviewed the change |
 | `tests` | tests ran and passed; nobody reviewed the change |
 | `review` | a critic reviewed the change; no test backs it |
+| `tests-changed` | tests ran and passed, but only as this run changed them: the original ones do not pass |
 | `none` | nothing checked the result |
 
 Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `proof`
@@ -49,9 +50,9 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
 
 ### No test ran
 - It is neither a pass nor a failure: no repair rounds, no "checks passed".
-- It is a failure when there should be a test: the project had pytest or unittest files
-  before the run, or the mode has a `tests` or `expect-fail` step. Otherwise deleting the tests would be the
-  cheapest way out of a red run.
+- It is a failure when there should be a test: the same checks ran a test, green or red, on
+  the code from before the run, or the mode has a `tests` or `expect-fail` step. Otherwise
+  deleting or skipping the tests would be the cheapest way out of a red run.
 - The verification commands found before the first edit are stored and always run. An edit
   can add a check; removing `pyproject.toml` or `package.json` does not remove one. A task
   that drops a whole toolchain on purpose needs `[verify] commands`.
@@ -65,6 +66,30 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
   all the same; a reproduction inside a file that already existed cannot be, because the fix
   has to change that file, so a person decides.
 - The lock holds against a person as well: a wrong reproduction needs a new run.
+
+### The original tests decide
+An agent can turn a red check green without solving the task: delete or weaken a test, write
+`"test": "exit 0"`, add a `conftest.py` that patches the code, or a `pytest.py` that Python
+imports instead of pytest.
+- `originals.py` finds such edits by path and content: changed older tests; new or changed files
+  that only steer a runner (`conftest.py`, `pytest.ini`, `jest.config.*`, `Makefile`, `.npmrc` …);
+  the test sections of `package.json`, `pyproject.toml`, `setup.cfg`, `Cargo.toml` and
+  `deno.json`; scripts that a check command names; new top-level modules named like the runner
+  or a standard module.
+- If there is one and the checks are green, they run once more in a clean worktree: the new
+  code with the tests and settings from before the run, plus the locked reproduction. New
+  tests stay out, because they may need the new settings. Without such an edit there is no
+  second run.
+- If the originals pass, nothing changes. If not, the level is `tests-changed`: the critic is
+  asked directly whether the task needs every edit (also with `critic = "on-failure"`), a person
+  sees the names, a race does not count the racer as tested, and a merge needs the second yes.
+  It is not a failure: a task that changes behaviour has to change its tests.
+- In `refactor` it is one: that mode promises the same behaviour, so repair rounds start.
+- A project without a test before the run has no originals: its first tests count as `tests`,
+  unless the change put a module in the runner's place.
+- Files that git ignores can make checks pass too. If the worktree has any before the checks,
+  apart from known by-products (`node_modules`, `build`, `*.log` …), the exact content to commit
+  is checked in a clean worktree. If that fails, the checks do not count at all.
 
 ### Modes that write no code
 `test` and `docs` promise to leave the code alone. A change to any other file needs a
@@ -85,11 +110,11 @@ is different: its size is the worker's doing and must not switch the review off.
 decides whether to go on without a review; with nobody to ask the run stops and keeps its
 worktree for `--resume`.
 
-### `none` is not a failure
+### `none` and `tests-changed` are not failures
 The run stays `done`, exit code 0, and its branch is committed: a project without tests and
 a user without a second vendor must still be able to work. What changes is what is claimed:
 - the CLI, `--json`, the history, the commit message and the window all show the level;
-- `application.branches.merge` refuses `none` unless the caller passes `accept_unproven`,
+- `application.branches.merge` refuses both unless the caller passes `accept_unproven`,
   and the window asks for that in a second question of its own;
 - a run with no record (made before this ADR) is treated like `none`: fail closed;
 - a lone finisher of a race without tests wins by `walkover`.
@@ -100,20 +125,19 @@ a user without a second vendor must still be able to work. What changes is what 
 - Scripts that need tested work should check `proof`, not only the exit code.
 
 ## Limits
-- `tests` means "the tests that exist passed", not "the tests are good". The reproduction of
-  `fix` mode is locked, but an agent can still weaken an older test, the script behind
-  `npm test`, or what steers the runner (`conftest.py`, `pytest.py`). Running the original
-  tests is the next step of phase 16.
-- If an edit makes every test skip, the level drops to `review` or `none`, but the run does
-  not fail: a project whose tests all skip on this machine looks the same. Telling them
-  apart needs a run of the original tests (phase 16, step 6).
-- The proof covers what git records. The checks run in the worktree, so a file git ignores
-  (a generated module, a local config) can make them pass while the commit lacks it. Only a
-  run in a clean worktree shows that (phase 16, step 6); dropping the proof for any ignored
-  file would drop it for every build directory.
+- `tests` means "the tests that exist passed", not "the tests are good". Tests that the run
+  adds are the agent's own: only the critic and a person judge them.
+- Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
+  of them starts no second run. Neither does a new test file that patches the code for others.
+- Build files that also run the tests (`pom.xml`, Gradle, `*.csproj`) are not put back, because the
+  old one rarely builds the new code. The run only notes that they changed.
+- The clean worktree has no `node_modules` or `.env`, so where the checks need them, an edit of an
+  old test gives `tests-changed` even if the originals would pass. The project profile
+  (phase 17, step 4) has to prepare that worktree too.
+- A file that the code needs but git ignores goes unnoticed in a by-product folder
+  (`build/generated.py`), and so does one that the checks themselves write.
+- If a code change makes only some of the tests skip, nothing notices.
 - Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.
-- "The project had test files" goes by the default names (`test_*.py`, `*_test.py`).
-  With custom names, deleting every test gives `review` or `none`, not a failure.
 - After a handoff the critic may come from the stuck worker's vendor (ADR 0007), so it may
   see some of its own vendor's lines.

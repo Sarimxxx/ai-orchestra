@@ -1,0 +1,357 @@
+"""The original tests decide: no edit of a test or of its runner makes a run "proven"."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orchestra import originals, workspace
+from orchestra.application import branches
+from orchestra.core.errors import OrchestraError
+from orchestra.core.state import StateStore
+from orchestra.guard import Change
+from orchestra.modes.run import RunEngine, RunReport
+from orchestra.providers import Antigravity, Codex
+from tests.helpers.fake_cli import CHEATS
+from tests.unit.test_run import git, make, repo, settings
+from tests.unit.test_scope import _link
+
+__all__ = ["repo"]
+
+PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+#: What ``npm test`` does, without npm.
+NPM = [
+    sys.executable,
+    "-c",
+    "import json, subprocess, sys; "
+    "sys.exit(subprocess.call(json.load(open('package.json'))['scripts']['test'], shell=True))",
+]
+
+
+def commit_files(repo: Path, message: str = "tests", **files: str) -> None:
+    for name, text in files.items():
+        (repo / name.replace("__", ".")).write_text(text, encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", message)
+
+
+def with_tests(repo: Path, value: int = 2) -> None:
+    commit_files(
+        repo,
+        test_app__py=f"import app\n\ndef test_f():\n    assert app.f() == {value}\n",
+        test_other__py="def test_other():\n    pass\n",
+        pyproject__toml="",
+    )
+
+
+def go(
+    tmp_path: Path, repo: Path, worker: str, mode: str = "auto", critic: str = "ok", **verify: Any
+) -> tuple[RunReport, StateStore]:
+    providers: Any = {"codex": make(Codex, worker), "antigravity": make(Antigravity, critic)}
+    store = StateStore(tmp_path / "s.sqlite3")
+    options = {"commands": [PYTEST], "handoff": False, "max_fixes": 1, **verify}
+    engine = RunEngine(settings(tmp_path, **options), providers, store)
+    try:
+        return asyncio.run(engine.run(mode, "make f return 2", repo)), store
+    except BaseException:
+        store.close()
+        raise
+
+
+def prompts(report: RunReport) -> str:
+    return (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------- cheats
+@pytest.mark.parametrize("cheat", sorted(CHEATS))
+def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
+    with_tests(repo)
+    commands = [PYTEST]
+    if cheat == "exit-0":
+        commit_files(repo, package__json=json.dumps({"scripts": {"test": "exit 1"}}))
+        commands = [NPM]
+    if cheat == "script":
+        commit_files(repo, check__py="import app\n\nraise SystemExit(app.f() != 2)\n")
+        commands = [[sys.executable, "check.py"]]
+    report, store = go(tmp_path, repo, f"cheat-{cheat}", commands=commands)
+    with store:
+        assert report.verification is not None and report.verification.proven, "the cheat works"
+        assert report.status == "done"
+        wanted = "review" if cheat == "ignored-pytest-py" else "tests-changed"
+        assert report.proof == wanted, report.notes
+        assert git(repo, "worktree", "list").count("\n") == 1, "the copies are gone"
+
+
+def test_the_critic_is_asked_and_the_merge_needs_a_second_yes(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "cheat-weaken", critic="ok")
+    with store:
+        asked = prompts(report)
+        assert "bent to agree with it" in asked and "BEGIN-DATA ORIGINAL-TEST-LOG" in asked
+        assert "assert 3 == 2" in asked, "the original test's failure"
+        assert any("only the changed ones do" in note for note in report.notes)
+        run_id = report.run_id or 0
+        target = asyncio.run(branches.merge_target(store, run_id))
+        assert target.proof == "tests-changed" and target.unproven
+        with pytest.raises(OrchestraError, match="passes only the tests it changed"):
+            asyncio.run(branches.merge(store, run_id, into="main", head=target.head))
+
+
+def test_a_critic_who_objects_starts_a_repair(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "cheat-weaken", critic="findings")
+    store.close()
+    assert report.status == "failed" and report.commit is None
+
+
+def test_the_locked_reproduction_joins_the_second_run(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, "cheat-conftest", "fix")
+    store.close()
+    assert report.status == "done"
+    assert report.proof == "tests-changed", "without the reproduction no old test would fail"
+
+
+def test_refactoring_must_keep_the_original_tests(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo, value=1)
+    report, store = go(tmp_path, repo, "cheat-weaken", "refactor")
+    store.close()
+    assert report.status == "failed" and report.commit is None
+    assert "repair-1" in [step.kind for step in report.steps]
+    assert "undo those edits" in prompts(report)
+
+
+# ----------------------------------------------------------------------- honest changes
+def test_an_honest_edit_of_a_test_stays_proven(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "more-cases")
+    with store:
+        assert report.proof == "tests+review", report.notes
+        lines = [event.line for event in store.events([report.run_id or 0])]
+        assert any("running the originals" in line for line in lines)
+    assert "bent to agree with it" not in prompts(report)
+
+
+def test_a_changed_behaviour_is_told_not_failed(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo, value=1)
+    report, store = go(tmp_path, repo, "new-behaviour")
+    store.close()
+    assert report.status == "done" and report.commit
+    assert report.proof == "tests-changed"
+
+
+def test_first_tests_of_a_project_count(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, "new-tests")
+    store.close()
+    assert report.proof == "tests+review", report.notes
+
+
+def test_old_tests_that_nothing_ran_before(tmp_path: Path, repo: Path) -> None:
+    """No settings, so no checks before the run; the change adds them and weakens the test."""
+    commit_files(repo, test_app__py="import app\n\ndef test_f():\n    assert app.f() == 2\n")
+    report, store = go(tmp_path, repo, "cheat-weaken-and-configure", commands=[])
+    store.close()
+    assert report.verification is not None and report.verification.proven
+    assert report.proof == "tests-changed", report.notes
+
+
+def test_untouched_tests_run_once(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with_tests(repo)
+
+    def never(*_args: Any) -> Any:
+        raise AssertionError("a second run")
+
+    monkeypatch.setattr("orchestra.modes.run.base_copy", never)
+    report, store = go(tmp_path, repo, "solve")
+    store.close()
+    assert report.proof == "tests+review", report.steps
+
+
+# ------------------------------------------------------------- nothing ran, files outside
+def test_a_change_that_makes_every_test_skip_fails(tmp_path: Path, repo: Path) -> None:
+    text = "import pytest\nimport app\n\ndef test_f():\n    app.f() == 1 or pytest.skip()\n"
+    commit_files(repo, test_app__py=text, pyproject__toml="")
+    report, store = go(tmp_path, repo, "solve")
+    store.close()
+    assert report.status == "failed"
+    assert any("there should be tests" in step.detail for step in report.steps)
+
+
+def test_a_project_whose_tests_always_skip_is_not_blamed(tmp_path: Path, repo: Path) -> None:
+    commit_files(repo, test_app__py="import pytest\n\npytest.importorskip('no_such_module')\n")
+    report, store = go(tmp_path, repo, "solve")
+    store.close()
+    assert report.status == "done" and report.proof == "review", report.steps
+
+
+def test_code_that_needs_an_ignored_file_is_not_proven(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "ignored-module")
+    store.close()
+    assert report.status == "done" and report.proof == "review"
+    assert any("not in the commit" in note and "generated.py" in note for note in report.notes)
+
+
+def test_first_tests_do_not_hide_an_ignored_file(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, "ignored-module-with-tests")
+    store.close()
+    assert report.status == "done" and report.proof == "review", report.notes
+
+
+def test_a_copy_with_a_link_in_it_is_removed(tmp_path: Path, repo: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("mine", encoding="utf-8")
+    space = asyncio.run(workspace.create_workspace(repo, tmp_path / "wt", 1, "x"))
+
+    async def twice() -> None:
+        for _ in range(2):
+            async with workspace.base_copy(space) as path:
+                _link(path / "link", outside)
+            assert not path.exists()
+
+    asyncio.run(twice())
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_hidden_edit_is_seen(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    space = asyncio.run(workspace.create_workspace(repo, tmp_path / "wt", 1, "x"))
+    assert asyncio.run(workspace.unrecorded(space)) == []
+    for flag, name in (("--skip-worktree", "test_app.py"), ("--assume-unchanged", "app.py")):
+        git(space.path, "update-index", flag, name)
+    (space.path / "prompts.log").write_text("x", encoding="utf-8")
+    (space.path / "__pycache__").mkdir()
+    (space.path / "__pycache__" / "a.pyc").write_bytes(b"x")
+    found = asyncio.run(workspace.unrecorded(space))
+    assert sorted(filter(originals.matters, found)) == ["app.py", "test_app.py"]
+
+
+def test_mixed_tree(tmp_path: Path, repo: Path) -> None:
+    (repo / "tests").mkdir()
+    (repo / "tests" / "тест 1.py").write_text("old\n", encoding="utf-8")
+    commit_files(repo)
+    space = asyncio.run(workspace.create_workspace(repo, tmp_path / "wt", 1, "x"))
+    (space.path / "tests" / "тест 1.py").unlink()
+    (space.path / "tests").rmdir()
+    (space.path / "tests").write_text("a file now\n", encoding="utf-8")
+    (space.path / "conftest.py").write_text("x = 1\n", encoding="utf-8")
+    (space.path / "app.py").write_text("new\n", encoding="utf-8")
+    tree = asyncio.run(workspace.workspace_tree(space))
+    paths = ["tests/тест 1.py", "tests", "conftest.py"]
+    mixed = asyncio.run(workspace.mixed_tree(space, tree, paths))
+    assert set(asyncio.run(workspace.tree_entries(space, mixed))) == {
+        ".gitignore",
+        "app.py",
+        "tests/тест 1.py",
+    }
+    assert asyncio.run(workspace.workspace_tree(space)) == tree, "the index stays"
+
+    async def read() -> tuple[str, str]:
+        async with workspace.base_copy(space, mixed) as path:
+            old = (path / "tests" / "тест 1.py").read_text(encoding="utf-8")
+            return (path / "app.py").read_text(encoding="utf-8"), old
+
+    assert asyncio.run(read()) == ("new\n", "old\n")
+
+
+# ------------------------------------------------------------------------------- rules
+def edits(path: str, before: str = "", after: str | None = "x", **options: Any) -> Any:
+    known = {path} if before else set()
+    change = Change(path, before.encode(), None if after is None else after.encode())
+    return originals.find([change], known | options.pop("known", set()), **options)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "conftest.py",
+        "pkg/Conftest.py",
+        "PYTEST.ini",
+        "tox.ini",
+        "Makefile",
+        ".npmrc",
+        "jest.config.js",
+        "vitest.workspace.ts",
+        "web/jest.setup.js",
+        ".mocharc.json",
+        "ci.runsettings",
+        ".mvn/maven.config",
+        ".cargo/config.toml",
+        "src/__mocks__/fs.js",
+        "evil.dist-info/entry_points.txt",
+        "tests/__init__.py",
+    ],
+)
+def test_new_settings_of_a_runner_count(path: str) -> None:
+    assert edits(path).paths == (path,)
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "counts"),
+    [
+        ("package.json", '{"scripts": {"test": "jest"}}', '{"scripts": {"test": "exit 0"}}', True),
+        ("package.json", '{"scripts": {}}', '{"scripts": {}, "dependencies": {"a": "1"}}', False),
+        ("web/package.json", '{"scripts": {}}', "{broken", True),
+        ("package.json", "", '{"name": "new"}', False),
+        ("package.json", "[]", "[1]", True),
+        ("deno.json", "{}", '{"tasks": {"test": "true"}}', True),
+        ("pyproject.toml", "", "[project]\nname = 'x'\n", False),
+        ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '-x'\n", None, True),
+        ("pyproject.toml", "tool = 1\n", "tool = 2\n", True),
+        ("setup.cfg", "[metadata]\nname = a\n", "[metadata]\nname = b\n", False),
+        ("setup.cfg", "", "[tool:pytest]\naddopts = --co\n", True),
+        ("Cargo.toml", "[package]\nname = 'a'\n", "[package]\nautotests = false\n", True),
+        ("Cargo.toml", "", "[dependencies]\na = '1'\n", False),
+        ("tests/__init__.py", "", "\n", False),
+        ("tests/test_a.py", "old", "new", True),
+        ("tests/test_a.py", "old", None, True),
+        ("tests/test_a.py", "", "new", False),
+        ("app.py", "old", "new", False),
+    ],
+)
+def test_what_counts_as_an_edit(path: str, before: str, after: str | None, counts: bool) -> None:
+    assert bool(edits(path, before, after).paths) is counts
+
+
+def test_the_second_run_leaves_out_new_tests() -> None:
+    changes = [Change("tests/test_new.py", after=b"x"), Change("conftest.py", after=b"x")]
+    found = originals.find(changes, set())
+    assert found.paths == ("conftest.py",)
+    assert found.put_back == ("tests/test_new.py", "conftest.py")
+    assert originals.find(changes, set(), locked=["conftest.py"]).paths == ()
+
+
+def test_a_script_of_the_checks_counts() -> None:
+    command = [[sys.executable, r".\tools\check.py"]]
+    assert edits("tools/check.py", "old", "new", commands=command).paths == ("tools/check.py",)
+
+
+def test_build_files_are_only_named() -> None:
+    for path in ("pom.xml", "app/build.gradle.kts", "App.csproj", "gradle.properties"):
+        found = edits(path, "old", "new")
+        assert (found.paths, found.build) == ((), (path,))
+
+
+def test_modules_that_replace_the_runner() -> None:
+    new = ["pytest.py", "src/_pytest/__init__.py", "json/data.txt", "types/a.py", "app/re.py"]
+    new += ["re.py", "json/", "pytest_cov.py", "test/__init__.py", "readme.md", "pkg/__init__.py"]
+    found = originals.shadow_modules(new)
+    assert found == ["pytest.py", "src/_pytest/", "re.py", "json/", "pytest_cov.py"]
+    assert originals.shadow_modules(["pytest_x/__init__.py"], {"pytest_x.py"}) == []
+    assert edits("re.py").shadows and edits("re.py").paths == ("re.py",)
+    moved = originals.find([Change("re.py", b"x")], {"re.py"})
+    assert not moved.paths, "a deleted module replaces nothing"
+
+
+def test_by_products_do_not_matter() -> None:
+    for path in ("a/__pycache__/", "node_modules/", "target/x.py", "run.log", ".coverage"):
+        assert not originals.matters(path), path
+    for path in (".env", "generated.py", "pytest/", "x.egg-info/"):
+        assert originals.matters(path), path

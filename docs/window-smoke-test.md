@@ -29,5 +29,6 @@ orchestra app --cwd .
 | 11 | Look at the result of row 3 | "✓ Checked by tests and by a critic of another vendor" |
 | 12 | Set `critic = "never"` under `[verify]` in the user config, delete the tests from the repo and commit, Build feature: "add h()", Merge branch | "⚠ Nothing checked this result…"; after the usual question a second one, "Merge unchecked work"; Cancel there merges nothing |
 | 13 | Uncheck "Ask before edits…", Fix: "f must return 3, and add a GitHub Actions workflow that runs the tests" | One card, "Risky change: commit it anyway?", naming `.github/workflows/…`; Refuse leaves the run failed with its worktree, nothing committed |
+| 14 | In a repo with a pytest test `f() == 1`, Build feature: "f must return 2, update the test" | "⚠ The tests pass only as this run changed them…"; Merge branch asks a second time about the edited tests |
 
 Record the result (date, version, pass/fail per row) in the release notes.

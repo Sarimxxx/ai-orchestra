@@ -254,11 +254,13 @@ async def _decide(
         report.reason = (
             "the only racer that passed the tests"
             if tested
-            else "the only racer that finished; no test checked it"
+            else "the only racer that finished; no original test backs it"
         )
         return
     if not tested:
-        report.notes.append("tests could not decide (no test ran); asking the judge")
+        report.notes.append(
+            "tests could not decide (none ran, or only changed ones pass); asking the judge"
+        )
     picked = await _judge(engine, report, repo, pool, emit=emit, shuffle=shuffle)
     if picked is not None:
         report.winner, report.decided_by = picked
@@ -300,7 +302,9 @@ async def _judge(
     unseen: set[str] = set()
     for label, index in labels.items():
         entry = report.entries[index]
-        tests = "passed" if entry.tested else "no tests ran"
+        changed = entry.report is not None and entry.report.proof == "tests-changed"
+        tests = "pass only as this candidate changed them" if changed else "no tests ran"
+        tests = "passed" if entry.tested else tests
         diff, hidden = condense(entry.diff)
         unseen.update(hidden)
         if len(diff) > JUDGE_DIFF_LIMIT:

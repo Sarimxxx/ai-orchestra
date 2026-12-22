@@ -17,7 +17,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -30,6 +30,7 @@ from orchestra.core.process import (
     run_process,
 )
 from orchestra.core.resolve import resolve_executable
+from orchestra.core.scratch import rmtree
 from orchestra.guard import Change, visible
 
 MAX_LOG_CHARS = 20_000
@@ -418,6 +419,46 @@ async def put_back(workspace: Workspace, tree: str, paths: Sequence[str]) -> Non
         raise OrchestraError(f"cannot put back the locked test {wrong[0]}")
 
 
+async def mixed_tree(workspace: Workspace, tree: str, paths: Sequence[str]) -> str:
+    """A tree like ``tree``, but with ``paths`` as they were before the run: files the base
+    did not have are gone. Nothing in the worktree or its index changes."""
+    base = await tree_entries(workspace, workspace.base)
+    # removals first: a new file may stand where the base has a folder
+    gone = [f"0 {'0' * len(tree)}\t{path}\0" for path in paths if path not in base]
+    old = [f"{base[path]}\t{path}\0" for path in paths if path in base]
+    with tempfile.TemporaryDirectory(prefix="orchestra-index-") as folder:
+        env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+        await _wt_run(workspace, "read-tree", tree, env=env)
+        await _wt_run(
+            workspace,
+            *("update-index", "--add", "--replace", "-z", "--index-info"),
+            stdin="".join([*gone, *old]).encode(),
+            env=env,
+        )
+        return (await _wt_run(workspace, "write-tree", env=env)).stdout_text.strip()
+
+
+async def unrecorded(workspace: Workspace) -> list[str]:
+    """What the worktree has and :func:`workspace_tree` leaves out: ignored files, build
+    by-products, and tracked files that the index was told not to look at. A folder with
+    nothing else in it is one entry with a final ``/``."""
+    await _stage(workspace)
+    listed = await _wt_run(
+        workspace, "ls-files", "--others", "--directory", "--no-empty-directory", "-z"
+    )
+    flags = await _wt_run(workspace, "ls-files", "-v", "-z")
+    if listed.truncated or flags.truncated:
+        raise OrchestraError("the worktree has too many files to list")
+    found = [name for name in listed.stdout_text.split("\0") if name]
+    for entry in flags.stdout_text.split("\0"):
+        flag, path = entry[:1], entry[2:]
+        # lower case: "assume unchanged"; S: "skip", which a sparse checkout sets as well,
+        # but then the file is not there
+        if flag.islower() or (flag == "S" and os.path.lexists(workspace.path / path)):
+            found.append(path)
+    return found
+
+
 async def _blob_sizes(workspace: Workspace, blobs: Sequence[str]) -> dict[str, int]:
     if not blobs:
         return {}
@@ -499,15 +540,28 @@ async def remove_workspace(workspace: Workspace) -> None:
 
 
 @contextlib.asynccontextmanager
-async def base_copy(workspace: Workspace) -> AsyncIterator[Path]:
-    """A second worktree with the code as it was before the run, removed afterwards."""
+async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncIterator[Path]:
+    """A second, clean worktree, removed afterwards: the code as it was before the run, or
+    exactly the content of ``tree``."""
     path = workspace.path.with_name(f"{workspace.path.name}-base")
-    await git(workspace.repo, "worktree", "remove", "--force", str(path))  # of a killed process
+    await _remove_copy(workspace.repo, path)  # of a killed process
     await _add_worktree(workspace.repo, "--detach", str(path), workspace.base)
     try:
+        if tree is not None:
+            copy = replace(workspace, path=path, gitdir=None)
+            await _wt_run(copy, "read-tree", "--reset", "-u", tree)
         yield path
     finally:
-        await git(workspace.repo, "worktree", "remove", "--force", str(path))
+        await _remove_copy(workspace.repo, path)
+
+
+async def _remove_copy(repo: Path, path: Path) -> None:
+    await git(repo, "worktree", "remove", "--force", str(path))
+    # git leaves a folder with a junction in it (made by a check) and reports success
+    if path.exists():
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(rmtree, path)
+        await git(repo, "worktree", "prune")
 
 
 # ------------------------------------------------------------------ verification
@@ -521,8 +575,6 @@ class VerifyResult:
     returncode: int | None = None
     #: The commands that ran to the end without a single test (:func:`ran_no_tests`).
     empty: tuple[str, ...] = ()
-    #: Those of them whose runner found no test at all (pytest and unittest exit code 5).
-    uncollected: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
@@ -792,7 +844,8 @@ async def verify(
         return await _run_checks(workspace_path, commands, env, timeout_s, forbidden_roots)
 
 
-def _is_pytest(command: Sequence[str]) -> bool:
+def is_pytest(command: Sequence[str]) -> bool:
+    """pytest or unittest: they need no settings in the project to find tests."""
     return any(Path(part).stem.lower() in ("pytest", "unittest") for part in command)
 
 
@@ -804,7 +857,7 @@ def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) ->
     Maven succeed without tests, so their output decides. Other tools are trusted: exit
     code 0 counts as a passed check."""
     if returncode == 5:
-        return _is_pytest(command)
+        return is_pytest(command)
     return returncode == 0 and _nothing_tested(command, output)
 
 
@@ -815,8 +868,9 @@ def _nothing_tested(command: Sequence[str], output: str) -> bool:
         tested = any(x.startswith("ok") and "[no tests to run]" not in x for x in lines)
         return not tested and ("[no test files]" in output or "[no tests to run]" in output)
     if tool == "mvn":
-        return "No tests to run" in output and not re.search(r"Tests run: [1-9]", output)
-    if _is_pytest(command) and _all_skipped(output):
+        idle = "No tests to run" in output or "Tests are skipped." in output
+        return idle and not re.search(r"Tests run: [1-9]", output)
+    if is_pytest(command) and _all_skipped(output):
         return True
     if tool == "cargo":
         counts = re.findall(r"^running (\d+) tests?$", output, re.MULTILINE)
@@ -833,27 +887,6 @@ def _all_skipped(output: str) -> bool:
     return bool(summary) and not re.search(r"\d+ (passed|xfailed|xpassed)", summary[-1])
 
 
-#: File names each runner collects by default.
-_TEST_FILES = {
-    "pytest": (":(glob)**/test_*.py", ":(glob)**/*_test.py"),
-    "unittest": (":(glob)**/test*.py",),
-}
-
-
-async def tests_vanished(workspace: Workspace, result: VerifyResult) -> bool:
-    """pytest or unittest found nothing to run although the project had test files before the run:
-    the change removed or broke them, which is not the same as a project without tests."""
-    words = {Path(part).stem.lower() for command in result.uncollected for part in command.split()}
-    files = [spec for runner, specs in _TEST_FILES.items() if runner in words for spec in specs]
-    if not files:
-        return False
-    # `ls-tree` knows no glob pathspecs; `grep -l ""` lists the non-empty matching files
-    found = await git(workspace.repo, "grep", "-l", "-e", "", workspace.base, "--", *files)
-    if found.returncode not in (0, 1):  # fail closed: a check that cannot tell
-        raise OrchestraError(f"git grep failed: {found.stderr_text.strip()}")
-    return found.returncode == 0
-
-
 async def _run_checks(
     workspace_path: Path,
     commands: Sequence[Sequence[str]],
@@ -864,7 +897,7 @@ async def _run_checks(
     log_parts: list[str] = []
     shown: list[str] = []
     empty: list[str] = []
-    uncollected: list[str] = []
+    uncollected = False  # pytest or unittest found no test at all (exit code 5)
     for command in commands:
         argv = _resolve_argv(command, forbidden_roots)
         shown.append(" ".join(command))
@@ -876,25 +909,21 @@ async def _run_checks(
         if not result.killed and ran_no_tests(command, result.returncode, output):
             # says nothing about the code, so the next command still has its turn
             empty.append(shown[-1])
-            if result.returncode == 5:
-                uncollected.append(shown[-1])
+            uncollected = uncollected or result.returncode == 5
         elif not result.ok:
             status = "timed out" if result.killed else f"exit {result.returncode}"
             log_parts.append(f"[{status}]")
             log = _tail("\n".join(log_parts))
             code = result.returncode
-            return VerifyResult(
-                False, log, tuple(shown), code, tuple(empty), uncollected=tuple(uncollected)
-            )
+            return VerifyResult(False, log, tuple(shown), code, tuple(empty))
     log = _tail("\n".join(log_parts))
-    nothing = len(empty) == len(shown) and bool(uncollected)
+    nothing = len(empty) == len(shown) and uncollected
     return VerifyResult(
         not nothing,
         log,
         tuple(shown),
         5 if nothing else None,
         tuple(empty),
-        uncollected=tuple(uncollected),
     )
 
 

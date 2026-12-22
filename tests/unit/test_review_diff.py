@@ -183,7 +183,11 @@ def _hint(name: str, added: str) -> str:
         ("yarn.lock", r"https://registry.npmjs.org\@evil.example/p", r"\@evil.example/p"),
         ("yarn.lock", "https://registry.npmjs.org:8443/p", "registry.npmjs.org:8443/p"),
         ("yarn.lock", "http://registry.npmjs.org/p", "http://registry.npmjs.org/p"),
-        ("yarn.lock", "https://" + "a" * 500 + "@evil.example/p", "@evil.example/p"),
+        ("yarn.lock", "https://" + "a" * 500 + "@evil.example/" + "p" * 500, "@evil.example/p"),
+        ("yarn.lock", "https://x\\" + "a" * 500 + "@evil.example/" + "p" * 500, "@evil.example"),
+        ("yarn.lock", r"https://evil.example\@registry.npmjs.org/p", "evil.example"),
+        ("yarn.lock", "https://evil.example?@registry.npmjs.org/p", "evil.example"),
+        ("yarn.lock", "https://evil.example/@scope/p", "evil.example/@scope/p"),
         ("yarn.lock", "git+https://github.com/evil/lib.git#abc", "github.com/evil/lib.git"),
         ("yarn.lock", "deploy@github.com:evil/lib.git", "deploy@github.com:evil/lib.git"),
         ("yarn.lock", "github:evil/lib", "github:evil/lib"),
@@ -194,7 +198,13 @@ def _hint(name: str, added: str) -> str:
 def test_new_sources_in_a_lock_file(name: str, line: str, shown: str) -> None:
     hint = _hint(name, line)
     assert hint.startswith("[a hint, maybe incomplete") and shown in hint
-    assert len(hint) < 250
+    assert len(hint) < 500
+
+
+@pytest.mark.parametrize("start", ["https://", r"https:\/\/", r"https:\u002f\u002f"])
+def test_a_login_in_a_lock_file_stays_out(start: str) -> None:
+    hint = _hint("yarn.lock", f'"{start}me:pass-word@host@evil.example/p"')
+    assert "***@evil.example/p" in hint and "pass-word" not in hint
 
 
 @pytest.mark.parametrize(
@@ -255,6 +265,9 @@ def test_secrets_in_a_diff() -> None:
         "a file for credentials"
     ]
     assert guard.diff_secrets(new_file("a.py", f"password = '{RANDOM}'"))
+    [login] = guard.diff_secrets(new_file("yarn.lock", f"https://me:{RANDOM}@host.example/p"))
+    assert login.lines == (1,) and RANDOM not in str(login)
+    assert not guard.diff_secrets(new_file("a.py", "postgres://user:password@localhost/db"))
     assert guard.diff_secrets(f"@@@ -1,1 -1,1 +1,2 @@@\n++KEY = '{AWS}'\n"), "a merge's diff"
     removed = f"--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-KEY = '{AWS}'\n+KEY = env('{AWS}')\n"
     assert guard.diff_secrets(removed) == [], "git already has it"

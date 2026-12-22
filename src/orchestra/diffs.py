@@ -55,6 +55,11 @@ _WORD = re.compile(r"[^\s\"'`,;<>(){}\[\]]+")
 _HOST = re.compile(
     r"(?:[^\s@/]*@)?[\w-]+(?:\.[\w-]+)*\.[a-z][\w-]*[:/]|[a-z]+:[\w.-]+/", re.IGNORECASE
 )
+#: A login in an address, which may hold a password. It ends at the last "@" before the path;
+#: with ``\\ ? #`` in front of that "@" programs disagree which part is the host: all is shown.
+_LOGIN = re.compile(r"(:(?:\\?/|\\u002f){2})[^/\\?#\s]*@", re.IGNORECASE)
+#: Longer than any host name.
+_SHOWN = 260
 #: ``flake.lock`` names a repository in two fields.
 _FIELD = re.compile(r"\"(?:owner|repo|host)\"\s*:\s*\"[^\"]*\"")
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -192,8 +197,16 @@ def _hint(item: FileDiff) -> str:
 
 
 def _short(source: str) -> str:
-    """Both ends stay: what comes before an "@" is a login, however long it is."""
-    return source if len(source) <= 120 else f"{source[:60]}…{source[-60:]}"
+    """A long address without its middle, but with everything that may be a host: its start
+    and what follows an "@" further on."""
+    hosts = re.findall(rf"@[^/@]{{1,{_SHOWN}}}", source[_SHOWN:])
+    more = "…and more" if len(hosts) > 5 else ""
+    return (
+        source[:_SHOWN]
+        + "".join(f"…{host}" for host in hosts[:5])
+        + more
+        + ("…" if len(source) > _SHOWN else "")
+    )
 
 
 def _sources(line: str) -> Iterator[str]:
@@ -203,4 +216,4 @@ def _sources(line: str) -> Iterator[str]:
         # a backslash hides characters (JSON escapes), so such a word is shown too
         address = "://" in word or "\\" in word or _HOST.match(word)
         if address and not _REGISTRY.fullmatch(word):
-            yield word
+            yield _LOGIN.sub(r"\1***@", word)

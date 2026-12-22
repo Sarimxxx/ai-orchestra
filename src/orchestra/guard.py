@@ -417,16 +417,18 @@ _TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
 #: Every pattern here needs one of these; most lines have none, and this check is cheap.
 _HINT = re.compile(
     r"AKIA|ASIA|ABIA|ACCA|gh[pousr]_|github_pat_|\bgl[a-z]+-|\bsk-|AIza|GOCSPX|\bxox|\bxapp-"
-    r"|hooks\.slack|[rs]k_|npm_|pypi-|\bhf_|\bSG\.|:AA|\bdo[opr]_"
+    r"|://|hooks\.slack|[rs]k_|npm_|pypi-|\bhf_|\bSG\.|:AA|\bdo[opr]_"
     r"|(?i:key|secret|token|passw|credential|auth)"
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
-#: ``password = "…"`` in code, ``API_KEY=…`` in an env file: judged by its randomness.
+#: ``password = "…"`` in code, ``API_KEY=…`` in an env file, ``://user:password@host`` in an
+#: address: judged by its randomness.
 _ASSIGNED = re.compile(
     r"(?i:key|secret|token|passwd|password|credentials?|auth)[\w-]{0,20}[\"'`]?\s{0,5}"
     r"(?::=|=>|[:=])\s{0,5}[\"'`]([\w+/=.~-]{16,200})[\"'`]"
     r"|^\s{0,20}(?:export\s+)?[A-Z][A-Z0-9_]{0,40}(?:KEY|SECRET|TOKEN|PASSWORD)="
     r"([\w+/=.~-]{16,200})\s*$"
+    r"|://[^\s:/@]{0,80}:([\w+=.~!$%-]{16,200})@"
 )
 _PLACEHOLDER = re.compile(
     r"example|placeholder|change.?me|your|dummy|fake|sample|test|xxxx|1234567|abcdef", re.IGNORECASE
@@ -446,7 +448,7 @@ def _secrets(line: str, *, guess: bool) -> Iterator[tuple[str, str]]:
     if known or not guess:
         return
     for match in _ASSIGNED.finditer(line):
-        value = match[1] or match[2]
+        value = match[1] or match[2] or match[3]
         random = re.search(r"\d", value) and re.search(r"[A-Za-z]", value) and _entropy(value) > 3.5
         if random and not _PLACEHOLDER.search(value):
             yield "random text assigned to a key, token or password", value

@@ -211,7 +211,7 @@ def test_direct_quota_and_catalogs() -> None:
     assert len(asyncio.run(codex.catalog())) == 3
     agy = make(Antigravity)
     assert [s.pool for s in asyncio.run(agy.quota())] == ["Gemini Models", "Claude and GPT models"]
-    assert len(asyncio.run(agy.catalog())) == 20
+    assert len(asyncio.run(agy.catalog())) == 23
     assert asyncio.run(make(ClaudeCode).quota()) == []
 
 

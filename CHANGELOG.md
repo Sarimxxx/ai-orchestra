@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed — Gemini Helium
+- Antigravity catalog, quota, credits and read-only canary re-verified on agy 1.6.1:
+  `gemini-helium-{low,medium,high,xhigh}` joins the Gemini Models pool; the Argon
+  orchestrator is gone. Helium starts with Hydrogen's cost prior (0.3) until quota deltas
+  are measured; tiers and probe model are unchanged.
+
 ### Added — phase 15: the MCP server
 - `orchestra mcp`: a Model Context Protocol server over stdio for Claude Code, Codex,
   Antigravity, Claude Desktop or Cursor (`pip install "ai-orchestra[mcp]"`, then e.g.

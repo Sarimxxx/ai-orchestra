@@ -13,7 +13,7 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
 | Quota, zero cost | — (only `rate_limit_event` during a run) | `codex app-server` → `account/rateLimits/read` (classify windows by `windowDurationMins`) | `agy usage --json` → `command.data.groups[].buckets[]` |
 | Read-only | `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources user` | `--sandbox read-only` | `--settings '{"permissions":{"deny":["write_file(*)","command(regex:.*)"]}}' --sandbox` |
 | Canary (`doctor --deep`): create, edit existing, shell, repo hook | all blocked | all blocked | all blocked **only with deny rules** |
-| Models | aliases `haiku`, `sonnet`, `opus` (`fable` blocked on Pro) | live catalog `codex debug models` (`visibility: list`) | `agy models` — effort is part of the slug |
+| Models | aliases `haiku`, `sonnet`, `opus` (`fable` blocked on Pro); `opus`/`sonnet` mean 5.6 only from claude 2.1.354 on, 2.1.348 still runs 5.5 | live catalog `codex debug models` (`visibility: list`) | `agy models` — effort is part of the slug; `gemini-helium-*` added 2026-12-18 (models, usage, credits and canary re-checked on agy 1.6.1, 2026-12-22) |
 
 ## Traps found while verifying
 - `claude --permission-mode plan` silently replaced the requested model (asked for

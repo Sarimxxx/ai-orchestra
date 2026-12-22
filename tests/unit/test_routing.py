@@ -63,6 +63,7 @@ def snap(
         ("gpt-6.3-astra", "low", 1.3 * 0.6),
         ("gemini-4-neon-high", None, 1.0 * 1.6),
         ("gemini-4-hydrogen-low", None, 0.3 * 0.6),
+        ("gemini-helium-xhigh", None, 0.3 * 2.5),
         ("claude-opus-5-5-medium", None, 1.0),
         ("haiku", "low", 0.05 * 0.6),
         ("mystery-model", None, 1.0),

@@ -24,6 +24,9 @@ DEFAULT_WEIGHTS: Mapping[str, float] = {
     "gpt-6.2-astra": 4.0,
     "gpt-6-astra": 4.0,
     "gemini-4-hydrogen": 0.3,
+    #: Helium: Hydrogen's price (Google, 2026-12-18) and a claimed lower output-token use;
+    #: no measured quota yet, so it starts at Hydrogen's prior.
+    "gemini-helium": 0.3,
     "gemini-4-neon": 1.0,
     "gemini-4-carbon": 1.5,
     "gemini-pro-orchestrator": 1.2,

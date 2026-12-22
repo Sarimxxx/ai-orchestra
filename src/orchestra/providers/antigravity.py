@@ -7,14 +7,17 @@ Verified on agy 1.5.30 (2026-12-13):
   ``{"event":"user","message":{"content":...}}`` line on stdin, then EOF.
 * ``agy usage --json`` costs no tokens: ``command.data.groups[].buckets[]`` with
   ``window`` (``5h``/``weekly``), ``remaining_fraction`` and ``reset_time``.
-* ``agy models`` prints ``slug<TAB>label``; the effort is part of the slug.
+* ``agy models`` prints ``slug<TAB>label``; the effort is part of the slug. Re-checked on
+  agy 1.6.1 (2026-12-22): ``gemini-helium-{low,medium,high,xhigh}`` is new (no ``4`` in
+  the slug), ``gemini-pro-orchestrator-argon`` is gone.
 * ``agy login --status`` prints ``Signed in as <account> (Google OAuth).``; the account
   is never stored. Neither it nor ``agy usage`` names the plan (2026-12-16), so the plan
   comes from ``[providers.antigravity] plan`` or stays unknown.
 * ``agy -p "/credits" --output-format json`` is a headless report (agy 1.5.31+, no model
-  turn, re-checked on 1.5.32): ``command.data.remaining_credits``. Google AI credits can
+  turn, re-checked on 1.6.1): ``command.data.remaining_credits``. Google AI credits can
   pay for usage beyond the plan, so a positive balance is a paid-overflow warning.
-* Read-only needs explicit ``permissions.deny`` rules (see ``READ_ONLY_SETTINGS``).
+* Read-only needs explicit ``permissions.deny`` rules (see ``READ_ONLY_SETTINGS``; the
+  canary passed again on 1.6.1).
 """
 
 from __future__ import annotations

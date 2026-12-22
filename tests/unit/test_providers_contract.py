@@ -136,7 +136,14 @@ def test_agy_usage_errors() -> None:
 
 def test_agy_models() -> None:
     models = {m.id: m for m in parse_models((FIXTURES / "agy_models.txt").read_text("utf-8"))}
-    assert len(models) == 20
+    assert len(models) == 23
+    helium = models["gemini-helium-xhigh"]
+    assert (helium.family, helium.efforts, helium.pool) == (
+        "gemini-helium",
+        ("xhigh",),
+        "Gemini Models",
+    )
+    assert "gemini-pro-orchestrator-argon" not in models
     neon = models["gemini-4-neon-xhigh"]
     assert (neon.family, neon.efforts, neon.pool) == ("gemini-4-neon", ("xhigh",), "Gemini Models")
     assert models["claude-opus-5-5-high"].pool == "Claude and GPT models"

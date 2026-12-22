@@ -78,6 +78,10 @@ def test_documentation_files() -> None:
         "docs/conf.py",
         "docs/package.json",
         "docs/requirements.txt",
+        "docs/dev-requirements.txt",
+        "docs/requirements/base.txt",
+        "docs/constraints.txt",
+        "docs/CMakeLists.txt",
     ):
         assert not scope.is_doc(path), path
 
@@ -113,16 +117,11 @@ def test_put_back_does_not_trust_the_index(tmp_path: Path, repo: Path) -> None:
     assert test.read_text("utf-8") == "assert False\n"
 
 
-def test_put_back_a_deleted_folder_and_a_folder_in_its_place(tmp_path: Path, repo: Path) -> None:
+def test_put_back_a_deleted_folder(tmp_path: Path, repo: Path) -> None:
     space, tree = _locked(tmp_path, repo)
     test = space.path / "tests" / "test_a.py"
     test.unlink()
     test.parent.rmdir()
-    asyncio.run(workspace.put_back(space, tree, ["tests/test_a.py"]))
-    assert test.is_file()
-    test.unlink()
-    test.mkdir()
-    (test / "x.py").write_text("x", encoding="utf-8")
     asyncio.run(workspace.put_back(space, tree, ["tests/test_a.py"]))
     assert test.is_file()
 
@@ -133,6 +132,30 @@ def _link(link: Path, target: Path) -> None:
         subprocess.run(command, check=True, capture_output=True)
     else:
         link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_a_folder_in_place_of_a_file_is_never_emptied(
+    tmp_path: Path, repo: Path, inside: bool
+) -> None:
+    space, tree = _locked(tmp_path, repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "mine.txt").write_text("mine", encoding="utf-8")
+    test = space.path / "tests" / "test_a.py"
+    test.unlink()
+    if inside or sys.platform != "win32":  # a symlink itself is safe: git removes only it
+        test.mkdir()
+        _link(test / "deep", outside)
+    else:
+        _link(test, outside)
+    for work in (
+        workspace.put_back(space, tree, ["tests/test_a.py"]),
+        workspace.undo(space, ["tests/test_a.py"]),
+    ):
+        with pytest.raises(OrchestraError, match=r"in the place of the file tests/test_a\.py"):
+            asyncio.run(work)
+    assert (outside / "mine.txt").read_text("utf-8") == "mine"
 
 
 def test_nothing_goes_through_a_link_out_of_the_worktree(tmp_path: Path, repo: Path) -> None:

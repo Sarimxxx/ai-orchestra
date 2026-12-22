@@ -63,6 +63,8 @@ _DOC_ASSETS = (
     ".dot",
     ".drawio",
 )
+#: Text files that tools act on: packages to install, build scripts.
+_NOT_TEXT = re.compile(r"requirements|constraints|cmakelists\.txt$")
 _DOC_SUFFIXES = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".asciidoc")
 _DOC_NAMES = re.compile(
     r"(readme|changelog|changes|history|news|contributing|authors|license|licence|notice|copying"
@@ -84,7 +86,7 @@ def is_doc(path: str) -> bool:
         or bool(_DOC_NAMES.fullmatch(name))
         or (
             name.endswith(_DOC_ASSETS)
-            and not name.startswith("requirements")  # packages to install, not text
+            and not _NOT_TEXT.search("/".join((*folders, name)))
             and not _DOC_DIRS.isdisjoint(folders)
         )
     )

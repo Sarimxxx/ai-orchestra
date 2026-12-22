@@ -373,9 +373,21 @@ def _refuse_links(workspace: Workspace, paths: Sequence[str]) -> None:
             raise OrchestraError(f"the folder {shown} leads out of the worktree; stopped")
 
 
+def _refuse_to_replace(workspace: Workspace, paths: Sequence[str]) -> None:
+    """Stop unless git can write ``paths`` without emptying a folder. It would clear one that
+    stands in a file's place, and everything behind a junction in it or in its place."""
+    _refuse_links(workspace, paths)
+    for path in paths:
+        entry = workspace.path / path
+        if entry.is_dir() and not entry.is_symlink():  # git removes a symlink as such
+            raise OrchestraError(
+                f"a folder is in the place of the file {visible(path)}; stopped, remove it yourself"
+            )
+
+
 async def undo(workspace: Workspace, paths: Sequence[str]) -> None:
     """Put ``paths`` back as they were at the run's base; files it did not have go."""
-    _refuse_links(workspace, paths)
+    _refuse_to_replace(workspace, paths)
     if paths:
         await _wt_run(
             workspace,
@@ -394,7 +406,7 @@ async def put_back(workspace: Workspace, tree: str, paths: Sequence[str]) -> Non
     content is compared, so a file that cannot be put back stops the run."""
     if not paths:
         return
-    _refuse_links(workspace, paths)
+    _refuse_to_replace(workspace, paths)
     with tempfile.TemporaryDirectory(prefix="orchestra-index-") as folder:
         env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
         await _wt_run(workspace, "read-tree", tree, env=env)

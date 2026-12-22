@@ -326,7 +326,12 @@ async def commit(
 ) -> str | None:
     """Commit the worktree's changes; ``None`` if there was nothing to commit. ``tree`` and
     ``parent`` are the content and the last commit that were agreed to: anything else is
-    refused."""
+    refused, and so is a worktree that is not on the run's branch any more."""
+    on = await _wt_git(workspace, "rev-parse", "--symbolic-full-name", "HEAD")
+    if on != f"refs/heads/{workspace.branch}":
+        raise OrchestraError(
+            f"the worktree is not on branch {workspace.branch} any more; nothing was committed"
+        )
     if await workspace_tree(workspace) != tree and tree is not None:
         raise OrchestraError("the worktree changed just before the commit; nothing was committed")
     if parent is not None and (await head_commit(workspace))[0] != parent:

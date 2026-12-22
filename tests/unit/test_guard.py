@@ -167,6 +167,18 @@ def test_no_first_bytes_switch_the_checks_off(trick: bytes) -> None:
     assert len(found) == 3, found
 
 
+@pytest.mark.parametrize("start", [b"", b"\0\n"])
+def test_junk_bytes_do_not_hide_the_lines_around_them(start: bytes) -> None:
+    lines = f"\npassword = '{RANDOM}'\nadmin\u202e = 1\n".encode()
+    data = start + b"// " + b"\xff" * 5000 + lines
+    assert sorted(rules(Change("app.js", b"", data))) == ["invisible", "secret"]
+
+
+def test_junk_in_a_text_line_does_not_hide_it() -> None:
+    data = b"admin\xe2\x80\xae = 1 // " + b"\xff" * 500
+    assert rules(Change("app.js", b"", data)) == ["invisible"]
+
+
 def test_utf_16_without_its_mark() -> None:
     assert rules(Change("a.txt", b"", f"key {AWS}".encode("utf-16-le"))) == ["secret"]
 
@@ -430,6 +442,18 @@ def test_commit_takes_only_the_agreed_tree(tmp_path: Path, repo: Path) -> None:
         asyncio.run(workspace.commit(space, "m", tree=tree))
     with pytest.raises(OrchestraError, match="branch moved"):
         asyncio.run(workspace.commit(space, "m", parent="0" * 40))
+
+
+@pytest.mark.parametrize("switch", [("-b", "other"), ("--detach",)])
+def test_commit_goes_only_to_the_run_s_branch(
+    tmp_path: Path, repo: Path, switch: tuple[str, ...]
+) -> None:
+    space = _workspace(tmp_path, repo)
+    (space.path / "app.py").write_text("f = 2\n", encoding="utf-8")
+    git(space.path, "checkout", "-q", *switch)  # the same commit, another place to put it
+    with pytest.raises(OrchestraError, match="not on branch"):
+        asyncio.run(workspace.commit(space, "m", parent=space.base))
+    assert git(repo, "rev-parse", space.branch) == space.base
 
 
 def test_hook_folders(tmp_path: Path, repo: Path) -> None:

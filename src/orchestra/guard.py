@@ -287,9 +287,10 @@ def _views(data: bytes) -> list[str]:
     return views
 
 
-def _readable(text: str) -> bool:
-    """Mostly text, whatever single bytes were put in: only then guesses make sense."""
-    return text.count("\ufffd") * 10 <= len(text)
+def _readable(line: str) -> bool:
+    """Mostly text. Asked only about files with a NUL byte, and line by line, so that junk
+    in one place cannot hide the lines around it."""
+    return line.count("\ufffd") * 10 <= len(line)
 
 
 def _lines(text: str) -> list[str]:
@@ -311,14 +312,15 @@ def _content_findings(path: str, data: bytes, known: _Known) -> Iterator[Finding
         yield Finding("large-binary", path, _megabytes(len(data)))
     secrets: dict[str, set[int]] = {}
     hidden: set[int] = set()
+    plain = b"\0" not in data
     for view in _views(data):
-        readable = _readable(view)
         for number, key in _private_keys(view):
             if key not in known.keys:
                 secrets.setdefault("private key", set()).add(number)
         for number, line in enumerate(_lines(view), 1):
             if line in known.lines:
                 continue
+            readable = plain or _readable(line)
             for name, value in _secrets(line, guess=readable):
                 if not any(value in text for text in known.texts):
                     secrets.setdefault(name, set()).add(number)

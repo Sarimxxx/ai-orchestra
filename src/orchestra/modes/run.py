@@ -82,6 +82,7 @@ from orchestra.workspace import (
     mixed_tree,
     put_back,
     repo_root,
+    shows_tests,
     slugify,
     tree_changes,
     tree_entries,
@@ -235,8 +236,6 @@ class _Context:
     original: VerifyResult | None = None
     #: Files git does not record without which the checks do not pass.
     leans_on: tuple[str, ...] = ()
-    #: Changed build files that also run the tests: only a person can judge them.
-    build_files: tuple[str, ...] = ()
     #: The checks fail without the change too (documentation cannot repair that).
     failed_before: bool = False
     #: The reproduction test, once it is written.
@@ -974,11 +973,11 @@ class RunEngine:
         workdir, repo = workspace.path, workspace.repo
         found = await self._commands(workdir, repo)
         commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
-        extra: list[str] = []
+        hidden: list[str] = []  # what the commit will not have
         for _attempt in range(2):
             await self._restore_reproduction(ctx, workspace)
             if kind == "verify" and not _attempt:  # later there are files of the checks too
-                extra = [path for path in await unrecorded(workspace) if originals.matters(path)]
+                hidden = await unrecorded(workspace)
             ctx.verified_tree = await workspace_tree(workspace)
             result = await verify(
                 workdir,
@@ -998,44 +997,60 @@ class RunEngine:
                 or await self._had_tests(ctx, workspace, commands)
             )
         )
-        ctx.changed_tests, ctx.leans_on, ctx.build_files, ctx.original = (), (), (), None
+        ctx.changed_tests, ctx.leans_on, ctx.original = (), (), None
         if kind == "verify" and result.proven:
-            await self._check_originals(ctx, workspace, commands, extra)
+            await self._check_originals(ctx, workspace, result, commands, hidden)
         ctx.failed_before = False
         if kind == "verify" and ctx.checks_failed and scope.of_steps(ctx.mode.steps) == {"docs"}:
             ctx.failed_before = await self._fails_without_change(workspace, commands)
         return result
 
     async def _check_originals(
-        self, ctx: _Context, workspace: Workspace, commands: list[list[str]], extra: list[str]
+        self,
+        ctx: _Context,
+        workspace: Workspace,
+        result: VerifyResult,
+        commands: list[list[str]],
+        hidden: list[str],
     ) -> None:
-        """Whether the green checks owe it to edited tests or to files outside the commit.
+        """Whether the green checks (``result``) owe it to edited tests or to files that
+        are not in the commit.
 
         A second run in a clean worktree tells: the new code with the tests and settings
         from before the run, or the exact content to commit if none of them changed."""
         tree = ctx.verified_tree or ""
         known = await tree_entries(workspace, workspace.base)
-        edits = originals.find(
-            await tree_changes(workspace, tree),
-            known,
-            ctx.checks,
-            ctx.lock.files if ctx.lock else (),
-        )
-        ctx.build_files = edits.build
-        if edits.paths:
+        changes = await tree_changes(workspace, tree)
+        locked = ctx.lock.files if ctx.lock else ()
+        # first with the locked reproduction; if that is in an older test, also without it:
+        # the step that wrote it could have weakened the other tests in the file
+        variants = [originals.find(changes, known, ctx.checks, locked)]
+        if any(path in known for path in locked):
+            variants.append(originals.find(changes, known, ctx.checks))
+        backed = False
+        for edits in variants:
+            if not edits.paths:
+                continue
             shown = _names(edits.paths)
             self._say(ctx, f"    tests or their settings changed ({shown}): running the originals")
             old = await mixed_tree(workspace, tree, edits.put_back)
             again = await self._verify_copy(workspace, old, ctx.checks)
             if again.proven:
-                return
-            ran = not (again.skipped or again.nothing_ran)
-            shadows = edits.shadows or originals.shadow_modules(extra, known)
-            if ran or shadows or await self._had_tests(ctx, workspace, commands):
+                backed = True
+                continue
+            # Only a project that had no tests yet has no originals to compare with. Its first
+            # tests count if the runner shows that it ran some: "exit 0" does not.
+            first = (
+                (again.skipped or again.nothing_ran)
+                and not (edits.shadows or originals.shadow_modules(hidden, known))
+                and any(shows_tests(c) and " ".join(c) not in result.empty for c in commands)
+                and not await self._had_tests(ctx, workspace, commands)
+            )
+            if not first:
                 ctx.changed_tests, ctx.original = edits.paths, again
                 return
-            # a project that had no tests yet: there are no originals to compare with
-        if extra:
+        extra = [path for path in hidden if originals.matters(path)]
+        if extra and not backed:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
             if not (await self._verify_copy(workspace, tree, commands)).proven:
                 ctx.leans_on = tuple(extra)
@@ -1439,14 +1454,15 @@ class RunEngine:
         if ctx.failed_before:
             report.notes.append("the checks fail without this change too: they prove nothing")
         if proof == "tests-changed":
-            report.notes.append(
-                "the original tests do not pass with this code, only the changed ones do; check "
-                f"every edit of {_names(ctx.changed_tests)}"
+            compared = ctx.original is not None and not (
+                ctx.original.skipped or ctx.original.nothing_ran
             )
-        if ctx.build_files:
-            report.notes.append(
-                f"look at it: a build file that runs the tests changed: {_names(ctx.build_files)}"
+            why = (
+                "the original tests do not pass with this code, only the changed ones do"
+                if compared
+                else "no test from before this run backs the result, only checks it set up itself"
             )
+            report.notes.append(f"{why}; check every edit of {_names(ctx.changed_tests)}")
         if ctx.leans_on:
             report.notes.append(
                 "the checks pass only with files that are not in the commit, so they do not "

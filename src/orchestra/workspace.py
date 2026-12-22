@@ -849,6 +849,11 @@ def is_pytest(command: Sequence[str]) -> bool:
     return any(Path(part).stem.lower() in ("pytest", "unittest") for part in command)
 
 
+def shows_tests(command: Sequence[str]) -> bool:
+    """Whether :func:`ran_no_tests` can tell from this tool's output that no test ran."""
+    return is_pytest(command) or Path(command[0]).stem.lower() in ("cargo", "go", "mvn")
+
+
 def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) -> bool:
     """Whether a check ended normally without running any test.
 

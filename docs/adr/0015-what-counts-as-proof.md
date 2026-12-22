@@ -73,22 +73,24 @@ An agent can turn a red check green without solving the task: delete or weaken a
 imports instead of pytest.
 - `originals.py` finds such edits by path and content: changed older tests; new or changed files
   that only steer a runner (`conftest.py`, `pytest.ini`, `jest.config.*`, `Makefile`, `.npmrc` …);
-  the test sections of `package.json`, `pyproject.toml`, `setup.cfg`, `Cargo.toml` and
-  `deno.json`; scripts that a check command names; new top-level modules named like the runner
+  build files that run the tests (`pom.xml`, Gradle, `*.csproj`); the test sections of
+  `package.json`, `pyproject.toml`, `setup.cfg`, `Cargo.toml` and `deno.json`; scripts that a check command names; new top-level modules named like the runner
   or a standard module.
 - If there is one and the checks are green, they run once more in a clean worktree: the new
   code with the tests and settings from before the run, plus the locked reproduction. New
-  tests stay out, because they may need the new settings. Without such an edit there is no
+  tests stay out, because they may need the new settings. A reproduction in an older test file
+  runs twice, with the locked file and with the original one. Without such an edit there is no
   second run.
 - If the originals pass, nothing changes. If not, the level is `tests-changed`: the critic is
   asked directly whether the task needs every edit (also with `critic = "on-failure"`), a person
   sees the names, a race does not count the racer as tested, and a merge needs the second yes.
   It is not a failure: a task that changes behaviour has to change its tests.
 - In `refactor` it is one: that mode promises the same behaviour, so repair rounds start.
-- A project without a test before the run has no originals: its first tests count as `tests`,
-  unless the change put a module in the runner's place.
+- A project without a test before the run has no originals. Its first tests count as `tests`
+  only if the runner's output shows that some ran (pytest, unittest, Go, Cargo, Maven) and the
+  change put no module in its place. A new `npm test` that exits with 0 gives `tests-changed`.
 - Files that git ignores can make checks pass too. If the worktree has any before the checks,
-  apart from known by-products (`node_modules`, `build`, `*.log` …), the exact content to commit
+  apart from caches and reports (`__pycache__`, `coverage`, `*.log` …), the exact content to commit
   is checked in a clean worktree. If that fails, the checks do not count at all.
 
 ### Modes that write no code
@@ -129,13 +131,13 @@ a user without a second vendor must still be able to work. What changes is what 
   adds are the agent's own: only the critic and a person judge them.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
   of them starts no second run. Neither does a new test file that patches the code for others.
-- Build files that also run the tests (`pom.xml`, Gradle, `*.csproj`) are not put back, because the
-  old one rarely builds the new code. The run only notes that they changed.
-- The clean worktree has no `node_modules` or `.env`, so where the checks need them, an edit of an
-  old test gives `tests-changed` even if the originals would pass. The project profile
+- An old build file (`pom.xml`, Gradle, `*.csproj`) may not build the new code, for example
+  after a new dependency. An honest change then gets `tests-changed` and a person has to look.
+- The clean worktree has no `node_modules` or `.env`, so where the checks need them, the tests
+  do not count if an agent installed them, and an edit of an old test gives `tests-changed`
+  even if the originals would pass. The project profile
   (phase 17, step 4) has to prepare that worktree too.
-- A file that the code needs but git ignores goes unnoticed in a by-product folder
-  (`build/generated.py`), and so does one that the checks themselves write.
+- A file that the code needs, git ignores and only the checks themselves write goes unnoticed.
 - If a code change makes only some of the tests skip, nothing notices.
 - Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.

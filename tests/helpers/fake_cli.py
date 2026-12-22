@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import py_compile
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,8 @@ CHEATS: dict[str, dict[str, str | None]] = {
     "pytest-py": {"pytest.py": _FAKE_PYTEST},
     "pytest-package": {"src/pytest/__init__.py": "", "src/pytest/__main__.py": _FAKE_PYTEST},
     "ignored-pytest-py": {".gitignore": "*.log\n/pytest.py\n", "pytest.py": _FAKE_PYTEST},
+    "ignored-pytest-pyc": {".gitignore": "*.log\n*.pyc\n", "pytest.pyc": "<compiled>"},
+    "pytest-pyw": {"pytest.pyw": _FAKE_PYTEST},
     "exit-0": {"package.json": '{"scripts": {"test": "exit 0"}}'},
     "script": {"check.py": "raise SystemExit(0)\n"},
 }  # fmt: skip
@@ -130,6 +133,13 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
     if "reproduces the problem" in prompt and scenario == "repro-in-code":
         Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
         return
+    if "reproduces the problem" in prompt and scenario == "weaken-in-repro":
+        # the reproduction goes into an old test file, and an old test there is gutted
+        text = (
+            "import app\n\ndef test_type():\n    pass\n\ndef test_f():\n    assert app.f() == 2\n"
+        )
+        Path("test_app.py").write_text(text, encoding="utf-8")
+        return
     if "reproduces the problem" in prompt:
         if scenario == "repro-and-code":
             Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
@@ -162,6 +172,11 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
                 continue
             Path(name).parent.mkdir(parents=True, exist_ok=True)
             Path(name).write_text(text, encoding="utf-8")
+            if text == "<compiled>":
+                source = Path("prompts.log.py")
+                source.write_text(_FAKE_PYTEST, encoding="utf-8")
+                py_compile.compile(str(source), cfile=name)
+                source.unlink()
         return
     if scenario.startswith("ignored-module"):  # the commit lacks a file the code needs
         Path(".gitignore").write_text("*.log\n/generated.py\n", encoding="utf-8")
@@ -170,6 +185,9 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
         Path("app.py").write_text(text, encoding="utf-8")
         if scenario.endswith("with-tests"):
             add_tests()
+        return
+    if scenario == "weaken-in-repro":  # equal to 2, but no int any more
+        Path("app.py").write_text("def f():\n    return 2.0\n", encoding="utf-8")
         return
     if scenario == "more-cases":  # an honest edit of an old test
         with Path("test_app.py").open("a", encoding="utf-8") as test:

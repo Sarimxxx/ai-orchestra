@@ -82,7 +82,7 @@ def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
     with store:
         assert report.verification is not None and report.verification.proven, "the cheat works"
         assert report.status == "done"
-        wanted = "review" if cheat == "ignored-pytest-py" else "tests-changed"
+        wanted = "review" if cheat.startswith("ignored") else "tests-changed"
         assert report.proof == wanted, report.notes
         assert git(repo, "worktree", "list").count("\n") == 1, "the copies are gone"
 
@@ -114,6 +114,32 @@ def test_the_locked_reproduction_joins_the_second_run(tmp_path: Path, repo: Path
     store.close()
     assert report.status == "done"
     assert report.proof == "tests-changed", "without the reproduction no old test would fail"
+
+
+def test_the_reproduction_step_cannot_weaken_an_old_test(tmp_path: Path, repo: Path) -> None:
+    text = "import app\n\ndef test_type():\n    assert isinstance(app.f(), int)\n"
+    commit_files(repo, test_app__py=text, pyproject__toml="")
+    report, store = go(tmp_path, repo, "weaken-in-repro", "fix")
+    store.close()
+    assert report.status == "done", report.notes
+    assert report.proof == "tests-changed"
+
+
+@pytest.mark.parametrize("checks", [[], [PYTEST]])
+def test_a_first_check_must_show_that_tests_ran(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, checks: list[list[str]]
+) -> None:
+    """No test before the run, and the change brings ``"test": "exit 0"``."""
+
+    async def detect(path: Path, _repo: Path) -> list[list[str]]:
+        return [*checks, NPM] if (path / "package.json").exists() else checks
+
+    monkeypatch.setattr("orchestra.modes.run.detect_commands", detect)
+    report, store = go(tmp_path, repo, "cheat-exit-0", commands=[])
+    store.close()
+    assert report.verification is not None and report.verification.proven
+    assert report.proof == "tests-changed"
+    assert any("only checks it set up itself" in note for note in report.notes)
 
 
 def test_refactoring_must_keep_the_original_tests(tmp_path: Path, repo: Path) -> None:
@@ -284,6 +310,12 @@ def edits(path: str, before: str = "", after: str | None = "x", **options: Any) 
         "ci.runsettings",
         ".mvn/maven.config",
         ".cargo/config.toml",
+        ".yarnrc.yml",
+        ".yarn/releases/yarn.cjs",
+        "pnpm-workspace.yaml",
+        "pom.xml",
+        "app/build.gradle.kts",
+        "App.csproj",
         "src/__mocks__/fs.js",
         "evil.dist-info/entry_points.txt",
         "tests/__init__.py",
@@ -325,7 +357,8 @@ def test_the_second_run_leaves_out_new_tests() -> None:
     found = originals.find(changes, set())
     assert found.paths == ("conftest.py",)
     assert found.put_back == ("tests/test_new.py", "conftest.py")
-    assert originals.find(changes, set(), locked=["conftest.py"]).paths == ()
+    kept = originals.find(changes, set(), locked=["tests/test_new.py", "conftest.py"])
+    assert kept.put_back == ("conftest.py",), "settings are never taken on trust"
 
 
 def test_a_script_of_the_checks_counts() -> None:
@@ -333,17 +366,14 @@ def test_a_script_of_the_checks_counts() -> None:
     assert edits("tools/check.py", "old", "new", commands=command).paths == ("tools/check.py",)
 
 
-def test_build_files_are_only_named() -> None:
-    for path in ("pom.xml", "app/build.gradle.kts", "App.csproj", "gradle.properties"):
-        found = edits(path, "old", "new")
-        assert (found.paths, found.build) == ((), (path,))
-
-
 def test_modules_that_replace_the_runner() -> None:
     new = ["pytest.py", "src/_pytest/__init__.py", "json/data.txt", "types/a.py", "app/re.py"]
     new += ["re.py", "json/", "pytest_cov.py", "test/__init__.py", "readme.md", "pkg/__init__.py"]
     found = originals.shadow_modules(new)
     assert found == ["pytest.py", "src/_pytest/", "re.py", "json/", "pytest_cov.py"]
+    for path in ("pytest.pyc", "PYTEST.PYW", "src/pytest/__init__.pyc"):
+        assert originals.shadow_modules([path]), path
+    assert originals.shadow_modules(["pytest.md", "pytest.cfg.py"]) == []
     assert originals.shadow_modules(["pytest_x/__init__.py"], {"pytest_x.py"}) == []
     assert edits("re.py").shadows and edits("re.py").paths == ("re.py",)
     moved = originals.find([Change("re.py", b"x")], {"re.py"})
@@ -351,7 +381,7 @@ def test_modules_that_replace_the_runner() -> None:
 
 
 def test_by_products_do_not_matter() -> None:
-    for path in ("a/__pycache__/", "node_modules/", "target/x.py", "run.log", ".coverage"):
+    for path in ("a/__pycache__/", "a/__pycache__/x.pyc", "run.log", ".coverage"):
         assert not originals.matters(path), path
-    for path in (".env", "generated.py", "pytest/", "x.egg-info/"):
+    for path in (".env", "generated.py", "x.pyc", "node_modules/", "build/", "x.egg-info/"):
         assert originals.matters(path), path

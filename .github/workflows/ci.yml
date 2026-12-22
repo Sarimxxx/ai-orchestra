@@ -43,7 +43,7 @@ jobs:
         run: python -m mypy
 
       - name: Test
-        run: python -m pytest --cov --cov-report=
+        run: python -m pytest -n auto --dist worksteal --cov --cov-report=
 
       # Windows-only modules are not importable on POSIX, so they are omitted there.
       - name: Coverage gate (Windows)

@@ -6,7 +6,8 @@ inputs are in `docs/research/` (AI-generated — treat as leads, verify before r
 
 ## Commands (Windows PowerShell)
 - Setup: `python -m venv .venv; .venv\Scripts\python -m pip install -e ".[dev]"`
-- Tests: `.venv\Scripts\python -m pytest` (live CLI tests are opt-in: `-m live`)
+- Tests: `.venv\Scripts\python -m pytest -n auto --dist worksteal` (leave the flags out for one
+  test or `--pdb`; live CLI tests are opt-in: `-m live`)
 - Lint/format: `.venv\Scripts\python -m ruff check .` · `.venv\Scripts\python -m ruff format .`
 - Types: `.venv\Scripts\python -m mypy`
 

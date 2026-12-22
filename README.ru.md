@@ -275,8 +275,8 @@ MCP-инструмент), поэтому и то и другое можно с�
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e ".[dev]"
-.venv\Scripts\python -m pytest              # unit-тесты: без сети и без настоящих CLI
-.venv\Scripts\python -m pytest -m live      # ставит плагин в настоящие CLI (лимиты не тратит)
+.venv\Scripts\python -m pytest -n auto --dist worksteal  # unit-тесты: без сети и без настоящих CLI
+.venv\Scripts\python -m pytest -m live  # ставит плагин в настоящие CLI (лимиты не тратит)
 ```
 
 ## Лицензия

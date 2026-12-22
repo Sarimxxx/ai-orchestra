@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,8 @@ TOY = BenchTask(
     hidden={"test_toy_hidden.py": b"import app\n\n\ndef test_f():\n    assert app.f() == 2\n"},
     solution={"app.py": b"def f():\n    return 2\n"},
 )
+#: Every task ai-orchestra ships, in a fixed order (each pytest worker collects the same).
+SHIPPED = [*load_own(), *load_own(HARD_DIR, "hard")]
 
 
 def result(arm: str, task: str, *, solved: bool, status: str | None = None, **kw: object):
@@ -255,11 +258,25 @@ def test_paired_uses_solve_fractions_over_repeats() -> None:
 
 
 # -------------------------------------------------------------------------- judging
-def test_own_tasks_fail_as_given_and_pass_with_their_solution(tmp_path: Path) -> None:
-    """Every shipped task is neither trivial nor impossible, on every CI platform."""
-    checks = asyncio.run(self_check([*load_own(), *load_own(HARD_DIR, "hard")], tmp_path))
-    failures = [(c.task, c.starts_failing, c.solution_passes) for c in checks if not c.ok]
-    assert failures == []
+@pytest.mark.parametrize("task", SHIPPED, ids=lambda task: task.id)
+def test_a_shipped_task_fails_as_given_and_passes_with_its_solution(
+    task: BenchTask, tmp_path: Path
+) -> None:
+    """No shipped task is trivial or impossible, on every CI platform. One test per task,
+    so parallel workers (``pytest -n``) share them."""
+    [check] = asyncio.run(self_check([task], tmp_path))
+    assert (check.starts_failing, check.solution_passes) == (True, True)
+
+
+def test_self_check_keeps_the_order_and_names_bad_tasks(tmp_path: Path) -> None:
+    trivial = replace(TOY, id="own/trivial", files={**TOY.files, **(TOY.solution or {})})
+    impossible = replace(TOY, id="own/impossible", solution={"app.py": b"def f():\n    return 3\n"})
+    checks = asyncio.run(self_check([trivial, TOY, impossible], tmp_path))
+    assert [(c.task, c.starts_failing, c.solution_passes, c.ok) for c in checks] == [
+        ("own/trivial", False, True, False),
+        ("own/toy", True, True, True),
+        ("own/impossible", True, False, False),
+    ]
 
 
 def test_judge_ignores_the_agents_pytest_config(tmp_path: Path) -> None:

@@ -261,8 +261,8 @@ boundaries: [SECURITY.md](SECURITY.md). Verified CLI facts: [docs/providers.md](
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e ".[dev]"
-.venv\Scripts\python -m pytest              # unit tests: no network, no real CLIs
-.venv\Scripts\python -m pytest -m live      # installs the plugin into real CLIs (no quota)
+.venv\Scripts\python -m pytest -n auto --dist worksteal  # unit tests: no network, no real CLIs
+.venv\Scripts\python -m pytest -m live  # installs the plugin into real CLIs (no quota)
 ```
 
 ## License

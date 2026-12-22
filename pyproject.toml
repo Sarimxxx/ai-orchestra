@@ -39,6 +39,9 @@ dev = [
     "mcp>=2.3,<3",
     "pytest>=8.3",
     "pytest-cov>=6.0",
+    # Parallel test runs. 3.6.1 fixed a deadlock with pytest-cov; with psutil `-n auto`
+    # counts physical cores: one worker per logical CPU was slower (142 s against 134 s).
+    "pytest-xdist[psutil]>=3.6.1",
     "ruff>=0.8",
     "mypy>=1.13",
 ]

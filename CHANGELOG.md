@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed — phase 16: faster process start, parallel tests
+- On Windows every process ai-orchestra starts takes 0.07 to 0.1 s less (a `git` call:
+  172 ms before, 67 ms now), and one run starts dozens of them. The suspended child is
+  resumed with one call instead of a walk over every thread on the machine, and its exit
+  wakes the supervisor instead of a 50 ms poll. Supervision is unchanged: the child still
+  joins its Job Object before it executes anything.
+- Tests run in parallel: `pytest -n auto --dist worksteal` (`pytest-xdist` in `[dev]`, CI
+  too). The benchmark self-check is now one test per task.
+
 ### Changed — Gemini Helium
 - Antigravity catalog, quota, credits and read-only canary re-verified on agy 1.6.1:
   `gemini-helium-{low,medium,high,xhigh}` joins the Gemini Models pool; the Argon

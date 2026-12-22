@@ -16,6 +16,7 @@ import re
 import shutil
 import sys
 import tempfile
+import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -31,7 +32,7 @@ from orchestra.core.process import (
 )
 from orchestra.core.resolve import resolve_executable
 from orchestra.core.scratch import rmtree
-from orchestra.guard import Change, visible
+from orchestra.guard import Change, mask, visible
 
 MAX_LOG_CHARS = 20_000
 #: Build/test by-products never committed, even in repositories without a .gitignore.
@@ -127,6 +128,15 @@ class Workspace:
     #: file inside the worktree is the agent's to rewrite (``gitdir:`` → a fake dir with
     #: ``core.fsmonitor``), so the controller never follows it (audit R2).
     gitdir: Path | None = None
+    #: Where ``path`` led when the worktree was made. A junction put in its place later, say
+    #: to the user's own checkout, must not be followed.
+    real: Path | None = None
+
+
+def refuse_moved(workspace: Workspace) -> None:
+    """Stop if the worktree's folder is not the one the run created."""
+    if workspace.real is not None and workspace.path.resolve() != workspace.real:
+        raise OrchestraError(f"the worktree {workspace.path} was replaced; stopped")
 
 
 async def worktree_gitdir(repo: Path, path: Path) -> Path:
@@ -178,6 +188,7 @@ async def _wt_run(
     Hooks would run code the agent may have written: ``core.hooksPath`` is often relative
     (husky), so it names a folder in the worktree, and ``post-index-change`` fires on a
     plain ``git add``, before anybody was asked."""
+    refuse_moved(workspace)
     gitdir = workspace.gitdir or await worktree_gitdir(workspace.repo, workspace.path)
     with no_hooks() as options:
         pinned = [f"--git-dir={gitdir}", f"--work-tree={workspace.path}"]
@@ -218,7 +229,7 @@ async def create_workspace(repo: Path, root: Path, run_id: int, task: str) -> Wo
         raise OrchestraError(f"workspace {path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
     await _add_worktree(repo, "-b", branch, str(path), base)
-    return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path))
+    return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path), path.resolve())
 
 
 async def _add_worktree(repo: Path, *args: str) -> None:
@@ -369,8 +380,12 @@ def _refuse_links(workspace: Workspace, paths: Sequence[str]) -> None:
     junction is an ordinary folder: it would read, overwrite and delete the files behind it."""
     root = workspace.path.resolve()
     for folder in {(root / path).parent for path in paths}:
-        if not folder.resolve().is_relative_to(root):
-            shown = visible(folder.relative_to(root).as_posix())
+        shown = visible(folder.relative_to(root).as_posix())
+        try:
+            inside = folder.resolve().is_relative_to(root)
+        except (OSError, RuntimeError) as exc:  # a link to itself; RuntimeError before 3.13
+            raise OrchestraError(f"the folder {shown} cannot be followed; stopped") from exc
+        if not inside:
             raise OrchestraError(f"the folder {shown} leads out of the worktree; stopped")
 
 
@@ -543,25 +558,32 @@ async def remove_workspace(workspace: Workspace) -> None:
 async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncIterator[Path]:
     """A second, clean worktree, removed afterwards: the code as it was before the run, or
     exactly the content of ``tree``."""
-    path = workspace.path.with_name(f"{workspace.path.name}-base")
-    await _remove_copy(workspace.repo, path)  # of a killed process
+    stem = f"{workspace.path.name}-base-"
+    await _remove_old_copies(workspace.repo, workspace.path.with_name(stem))
+    # a new name: whatever else is in that folder is not ours to delete
+    path = workspace.path.with_name(stem + uuid.uuid4().hex[:8])
     await _add_worktree(workspace.repo, "--detach", str(path), workspace.base)
     try:
         if tree is not None:
-            copy = replace(workspace, path=path, gitdir=None)
+            copy = replace(workspace, path=path, gitdir=None, real=None)
             await _wt_run(copy, "read-tree", "--reset", "-u", tree)
         yield path
     finally:
-        await _remove_copy(workspace.repo, path)
+        await git(workspace.repo, "worktree", "remove", "--force", str(path))
+        # git leaves a folder with a junction in it (made by a check) and reports success
+        if path.exists():
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(rmtree, path)
+            await git(workspace.repo, "worktree", "prune")
 
 
-async def _remove_copy(repo: Path, path: Path) -> None:
-    await git(repo, "worktree", "remove", "--force", str(path))
-    # git leaves a folder with a junction in it (made by a check) and reports success
-    if path.exists():
-        with contextlib.suppress(OSError):
-            await asyncio.to_thread(rmtree, path)
-        await git(repo, "worktree", "prune")
+async def _remove_old_copies(repo: Path, stem: Path) -> None:
+    """Copies of a killed process. Only what git lists as a worktree of ``repo`` goes."""
+    listed = await git(repo, "worktree", "list", "--porcelain")
+    for line in listed.stdout_text.splitlines():
+        found = line.removeprefix("worktree ")
+        if found != line and _same_path(Path(found)).startswith(_same_path(stem)):
+            await git(repo, "worktree", "remove", "--force", found)
 
 
 # ------------------------------------------------------------------ verification
@@ -575,6 +597,8 @@ class VerifyResult:
     returncode: int | None = None
     #: The commands that ran to the end without a single test (:func:`ran_no_tests`).
     empty: tuple[str, ...] = ()
+    #: The commands whose output shows that tests ran and passed (:func:`shows_tests`).
+    tested: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
@@ -849,47 +873,51 @@ def is_pytest(command: Sequence[str]) -> bool:
     return any(Path(part).stem.lower() in ("pytest", "unittest") for part in command)
 
 
-def shows_tests(command: Sequence[str]) -> bool:
-    """Whether :func:`ran_no_tests` can tell from this tool's output that no test ran."""
-    return is_pytest(command) or Path(command[0]).stem.lower() in ("cargo", "go", "mvn")
+def shows_tests(  # noqa: PLR0911 - one return per tool
+    command: Sequence[str], output: str
+) -> bool | None:
+    """Whether the output of a green check shows that tests ran; ``None``: this tool's output
+    is not known. Exit code 0 alone says little: code that calls ``os._exit(0)`` ends pytest
+    with it before the first test."""
+    tool = Path(command[0]).stem.lower()
+    if is_pytest(command):
+        if ran := re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE):  # unittest
+            skipped = re.findall(r"^OK \(.*?skipped=(\d+)", output, re.MULTILINE)
+            return int(ran[-1]) > (int(skipped[-1]) if skipped else 0)
+        # with "-qq" (or "-q" here and in the project's settings) there is no summary
+        dots = re.search(r"^[.sxXFE]*[.xX][.sxXFE]*(\s+\[\s*\d+%\])?$", output, re.MULTILINE)
+        return bool(dots or re.search(r"\b[1-9]\d* (passed|xfailed|xpassed)\b", output))
+    if tool == "go":
+        lines = [x for x in output.splitlines() if x.startswith("ok") or "[no test files]" in x]
+        found = any(x.startswith("ok") and "[no tests to run]" not in x for x in lines)
+        return found if lines else None  # none: `go vet`
+    if tool == "cargo":
+        if "running " not in output and " passed" not in output:
+            return None  # a test harness of the project's own
+        return re.search(r"\b[1-9]\d* passed\b", output) is not None
+    if tool == "mvn":
+        counts = re.findall(r"Tests run: (\d+)(?:, [EF]\w+: \d+)*(?:, Skipped: (\d+))?", output)
+        return any(int(ran) > int(skipped or 0) for ran, skipped in counts)
+    return None
 
 
 def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) -> bool:
     """Whether a check ended normally without running any test.
 
     pytest and unittest say so with exit code 5, which is a failure for any other
-    program; they exit with 0 when every test was skipped. ``go test``, ``cargo test`` and
-    Maven succeed without tests, so their output decides. Other tools are trusted: exit
-    code 0 counts as a passed check."""
+    program. Otherwise they, ``go`` and ``cargo`` have to show a test that ran. Maven can be
+    told to be quiet, so there only a message about no tests counts. Other tools are
+    trusted: exit code 0 counts as a passed check."""
     if returncode == 5:
         return is_pytest(command)
-    return returncode == 0 and _nothing_tested(command, output)
-
-
-def _nothing_tested(command: Sequence[str], output: str) -> bool:
-    tool = Path(command[0]).stem.lower()
-    if tool == "go":
-        lines = output.splitlines()
-        tested = any(x.startswith("ok") and "[no tests to run]" not in x for x in lines)
-        return not tested and ("[no test files]" in output or "[no tests to run]" in output)
-    if tool == "mvn":
-        idle = "No tests to run" in output or "Tests are skipped." in output
-        return idle and not re.search(r"Tests run: [1-9]", output)
-    if is_pytest(command) and _all_skipped(output):
-        return True
-    if tool == "cargo":
-        counts = re.findall(r"^running (\d+) tests?$", output, re.MULTILINE)
-        return bool(counts) and all(count == "0" for count in counts)
-    return "no tests ran" in output
-
-
-def _all_skipped(output: str) -> bool:
-    """The last summary of pytest or unittest names skipped tests and none that ran."""
-    if ran := re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE):  # unittest
-        skipped = re.findall(r"^OK \(.*?skipped=(\d+)", output, re.MULTILINE)
-        return int(ran[-1]) <= (int(skipped[-1]) if skipped else 0)
-    summary = re.findall(r"^.*\b\d+ [a-z]+.* in \d+\.\d+s.*$", output, re.MULTILINE)
-    return bool(summary) and not re.search(r"\d+ (passed|xfailed|xpassed)", summary[-1])
+    if returncode != 0:
+        return False
+    shown = shows_tests(command, output)
+    if shown is None:
+        return "no tests ran" in output
+    if Path(command[0]).stem.lower() == "mvn" and not shown:
+        return any(x in output for x in ("No tests to run", "Tests are skipped.", "Tests run: "))
+    return not shown
 
 
 async def _run_checks(
@@ -902,6 +930,7 @@ async def _run_checks(
     log_parts: list[str] = []
     shown: list[str] = []
     empty: list[str] = []
+    tested: list[str] = []
     uncollected = False  # pytest or unittest found no test at all (exit code 5)
     for command in commands:
         argv = _resolve_argv(command, forbidden_roots)
@@ -915,6 +944,8 @@ async def _run_checks(
             # says nothing about the code, so the next command still has its turn
             empty.append(shown[-1])
             uncollected = uncollected or result.returncode == 5
+        elif result.ok and shows_tests(command, output):
+            tested.append(shown[-1])
         elif not result.ok:
             status = "timed out" if result.killed else f"exit {result.returncode}"
             log_parts.append(f"[{status}]")
@@ -929,6 +960,7 @@ async def _run_checks(
         tuple(shown),
         5 if nothing else None,
         tuple(empty),
+        tuple(tested),
     )
 
 
@@ -937,4 +969,6 @@ def _pathsep() -> str:
 
 
 def _tail(text: str) -> str:
+    # masked with some room, so that the cut does not leave the rest of a token
+    text = mask(text[-2 * MAX_LOG_CHARS :])
     return text if len(text) <= MAX_LOG_CHARS else "…(truncated)…\n" + text[-MAX_LOG_CHARS:]

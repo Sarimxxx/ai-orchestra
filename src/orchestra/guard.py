@@ -158,6 +158,14 @@ def diff_secrets(diff: str) -> list[Finding]:
     return found
 
 
+def mask(text: str) -> str:
+    """``text`` without tokens and private keys of a known form. The output of tests goes to
+    agents of several vendors and into the run's log, and nobody is asked about it."""
+    for name, pattern in _TOKENS:
+        text = pattern.sub(f"[{name} removed]", text)
+    return _KEY_BLOCK.sub("[private key removed]", text)
+
+
 # ------------------------------------------------------------------------------ paths
 #: Folders and files at the repository's root.
 _AT_ROOT: tuple[tuple[Rule, tuple[str, ...]], ...] = (
@@ -421,6 +429,10 @@ _HINT = re.compile(
     r"|(?i:key|secret|token|passw|credential|auth)"
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
+#: With its text, or up to the end if the end is missing.
+_KEY_BLOCK = re.compile(
+    _PRIVATE_KEY.pattern + r"[\s\S]{0,20000}?(?:-----END [A-Z0-9 ]{0,60}-----|\Z)"
+)
 #: ``password = "…"`` in code, ``API_KEY=…`` in an env file, ``://user:password@host`` in an
 #: address: judged by its randomness.
 _ASSIGNED = re.compile(

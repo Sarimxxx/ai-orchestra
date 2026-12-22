@@ -89,6 +89,9 @@ imports instead of pytest.
 - A project without a test before the run has no originals. Its first tests count as `tests`
   only if the runner's output shows that some ran (pytest, unittest, Go, Cargo, Maven) and the
   change put no module in its place. A new `npm test` that exits with 0 gives `tests-changed`.
+- Exit code 0 is not enough where the runner's output is known: pytest, unittest, Go and Cargo
+  have to show a test that ran. Code that calls `os._exit(0)` ends pytest with 0 before the
+  first test.
 - Files that git ignores can make checks pass too. If the worktree has any before the checks,
   apart from caches and reports (`__pycache__`, `coverage`, `*.log` …), the exact content to commit
   is checked in a clean worktree. If that fails, the checks do not count at all.

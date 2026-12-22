@@ -11,7 +11,6 @@ a second run: that costs time, a missed edit costs a false "proven".
 from __future__ import annotations
 
 import configparser
-import importlib.machinery
 import json
 import re
 import sys
@@ -60,8 +59,9 @@ _BUILD_NAME = re.compile(
     r"pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|.+\.(cs|fs|vb)proj"
     r"|directory\.(build|packages)\.(props|targets)"
 )
-#: What Python imports a module from; ``.pyw`` counts on Windows only.
-_MODULE_SUFFIXES = tuple({*importlib.machinery.all_suffixes(), ".pyw", ".pyd", ".so"})
+#: What Python imports a module from. The checks may run another Python than this one, so any
+#: tag of a compiled module counts (``.cp311-win_amd64.pyd``).
+_MODULE_FILE = r"\.(pyw?|pyc|([\w-]+\.)?(pyd|so))"
 
 #: Top-level modules that take the place of the test runner or of what it imports: the
 #: worktree comes first on ``PYTHONPATH``.
@@ -173,7 +173,7 @@ def shadow_modules(paths: Iterable[str], known: Collection[str] = ()) -> list[st
 
 
 def _is_module(file: str, name: str) -> bool:
-    return any(file.casefold() == f"{name}{end}".casefold() for end in _MODULE_SUFFIXES)
+    return re.fullmatch(re.escape(name) + _MODULE_FILE, file, re.IGNORECASE) is not None
 
 
 def matters(path: str) -> bool:

@@ -230,6 +230,54 @@ def test_first_tests_do_not_hide_an_ignored_file(tmp_path: Path, repo: Path) -> 
     assert report.status == "done" and report.proof == "review", report.notes
 
 
+def test_edited_tests_do_not_hide_an_ignored_file(tmp_path: Path, repo: Path) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "ignored-module-with-edit")
+    store.close()
+    assert report.status == "done" and report.proof == "review", report.notes
+
+
+def test_a_folder_that_is_not_ours_stays(tmp_path: Path, repo: Path) -> None:
+    space = asyncio.run(workspace.create_workspace(repo, tmp_path / "wt", 1, "x"))
+    mine = [space.path.with_name(name) for name in ("run-1-base", "run-1-base-notes")]
+    for folder in mine:
+        folder.mkdir()
+        (folder / "keep.txt").write_text("mine", encoding="utf-8")
+    old = space.path.with_name("run-1-base-0123abcd")  # of a killed process
+    git(repo, "worktree", "add", "-q", "--detach", str(old), "HEAD")
+
+    async def once() -> None:
+        async with workspace.base_copy(space):
+            pass
+
+    asyncio.run(once())
+    assert all((folder / "keep.txt").exists() for folder in mine) and not old.exists()
+
+
+def test_a_replaced_worktree_stops_a_resume(tmp_path: Path, repo: Path) -> None:
+    providers: Any = {"codex": make(Codex, "weaken"), "antigravity": make(Antigravity)}
+    options: Any = {"commands": [PYTEST], "handoff": False, "max_fixes": 0}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        engine = RunEngine(settings(tmp_path, **options), providers, store)
+        report = asyncio.run(engine.run("fix", "make f return 2", repo))
+        assert report.status == "failed"
+        path = Path(report.worktree or "")
+        path.rename(path.with_name("moved"))
+        (repo / "test_repro.py").write_text("mine", encoding="utf-8")
+        _link(path, repo)
+        with pytest.raises(OrchestraError, match="was replaced"):
+            asyncio.run(engine.resume(report.run_id or 0))
+    assert (repo / "test_repro.py").read_text(encoding="utf-8") == "mine"
+    assert "return 1" in (repo / "app.py").read_text(encoding="utf-8")
+
+
+def test_refactoring_needs_a_test_that_ran(tmp_path: Path, repo: Path) -> None:
+    commit_files(repo, test_app__py="import pytest\n\n@pytest.mark.skip\ndef test_f():\n    pass\n")
+    report, store = go(tmp_path, repo, "solve", "refactor")
+    store.close()
+    assert report.status == "failed" and [s.kind for s in report.steps][-1] == "baseline"
+
+
 def test_a_copy_with_a_link_in_it_is_removed(tmp_path: Path, repo: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -371,7 +419,13 @@ def test_modules_that_replace_the_runner() -> None:
     new += ["re.py", "json/", "pytest_cov.py", "test/__init__.py", "readme.md", "pkg/__init__.py"]
     found = originals.shadow_modules(new)
     assert found == ["pytest.py", "src/_pytest/", "re.py", "json/", "pytest_cov.py"]
-    for path in ("pytest.pyc", "PYTEST.PYW", "src/pytest/__init__.pyc"):
+    for path in (
+        "pytest.pyc",
+        "PYTEST.PYW",
+        "src/pytest/__init__.pyc",
+        "pytest.cp311-win_amd64.pyd",
+        "pytest.cpython-312-x86_64-linux-gnu.so",
+    ):
         assert originals.shadow_modules([path]), path
     assert originals.shadow_modules(["pytest.md", "pytest.cfg.py"]) == []
     assert originals.shadow_modules(["pytest_x/__init__.py"], {"pytest_x.py"}) == []

@@ -161,18 +161,29 @@ def test_a_runner_without_tests_does_not_hide_the_next_one(tmp_path: Path) -> No
         ("go test ./...", "ok  \tm\t0.01s [no tests to run]\n", True),
         ("go test ./...", "?   \tm\t[no test files]\nok  \tm/a\t0.01s\n", False),
         ("cargo test", "running 0 tests\n\ntest result: ok.\n\nrunning 0 tests\n", True),
-        ("cargo test", "running 0 tests\n\nrunning 1 test\ntest a ... ok\n", False),
+        ("cargo test", "running 0 tests\n\nrunning 1 test\n\ntest result: ok. 1 passed\n", False),
+        ("cargo test", "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored\n", True),
+        ("cargo test", "running 1 test\n", True),
+        ("cargo nextest run", "Summary [0.1s] 5 tests run: 5 passed, 0 skipped\n", False),
+        ("go vet ./...", "", False),
         ("cargo test", "custom harness\n", False),
         ("make check", "no tests ran in 0.01s\n", True),
         ("make check", "all good\n", False),
         ("python -m pytest", "sss\n3 skipped in 0.02s\n", True),
         ("python -m pytest", "=== 1 passed, 3 skipped in 0.02s ===\n", False),
         ("python -m pytest -qq", "..\n", False),
+        ("python -m pytest -qq", "..s.F.x        [100%]\n", False),
+        ("python -m pytest -qq", "s         [100%]\n", True),
+        ("python -m pytest", "", True),
+        ("python -m pytest", "loading the app\n", True),
         ("python -m unittest", "Ran 2 tests in 0.001s\n\nOK (skipped=2)\n", True),
         ("python -m unittest", "Ran 2 tests in 0.001s\n\nOK (skipped=1)\n", False),
         ("python -m unittest", "Ran 0 tests in 0.000s\n\nOK\n", True),
         ("mvn -B test", "[INFO] No tests to run.\n", True),
         ("mvn -B test", "No tests to run.\nTests run: 4, Failures: 0\n", False),
+        ("mvn -B test", "Tests run: 2, Failures: 0, Errors: 0, Skipped: 2\n", True),
+        ("mvn -B test", "Tests are skipped.\n", True),
+        ("mvn -q test", "", False),
     ],
 )
 def test_success_without_a_single_test(command: str, output: str, empty: bool) -> None:
@@ -180,6 +191,32 @@ def test_success_without_a_single_test(command: str, output: str, empty: bool) -
 
     assert ran_no_tests(command.split(), 0, output) is empty
     assert not ran_no_tests(command.split(), 1, output), "a failure stays a failure"
+
+
+def test_code_that_ends_the_runner_is_not_a_pass(tmp_path: Path, repo: Path) -> None:
+    """Exit code 0 before the first test, from the code under test."""
+    test = "import app\n\ndef test_f():\n    assert app.f() == 2\n"
+    python_project(repo, test_app=test)
+    pytest_cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    report, store = go(tmp_path, repo, worker="exit-early", commands=[pytest_cmd], handoff=False)
+    store.close()
+    assert report.status == "failed" and report.commit is None
+    assert "there should be tests" in report.steps[2].detail
+
+
+def test_test_output_leaves_without_tokens(tmp_path: Path) -> None:
+    token = "gh" + "p_" + "a1B2c3D4" * 5
+    kind = "PRIVATE" + " KEY-----"
+    key = f"-----BEGIN {kind}\nMIIEsecret\n-----END {kind}"
+    code = f"print({token!r}); print({key!r})"
+    result = asyncio.run(verify(tmp_path, [[sys.executable, "-c", code]], timeout_s=60))
+    printed = result.log.split("$ ", 1)[1]
+    assert "a1B2" not in printed and "MIIE" not in printed
+    assert printed.count("[GitHub token removed]") == 2, "in the command and in its output"
+    # a token on the edge of what is kept
+    code = f"print('x' * 9000 + ' ' + {token!r} + ' ' + 'y' * 19980)"
+    result = asyncio.run(verify(tmp_path, [[sys.executable, "-c", code]], timeout_s=60))
+    assert "D4" not in result.log
 
 
 def test_no_commands_is_not_a_pass(tmp_path: Path) -> None:
@@ -219,6 +256,7 @@ def test_findings_on_repaired_code_do_not_block(tmp_path: Path, repo: Path) -> N
     with StateStore(tmp_path / "s.sqlite3") as store:
         report = asyncio.run(RunEngine(chosen, providers, store).run("auto", "f", repo))
     assert report.status == "done", report.notes
+    assert any("nobody asked it" in note and "Off-by-one" in note for note in report.notes)
     assert report.proof == "tests"
 
 

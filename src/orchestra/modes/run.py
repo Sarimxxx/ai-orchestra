@@ -81,8 +81,8 @@ from orchestra.workspace import (
     is_pytest,
     mixed_tree,
     put_back,
+    refuse_moved,
     repo_root,
-    shows_tests,
     slugify,
     tree_changes,
     tree_entries,
@@ -439,6 +439,7 @@ class RunEngine:
                     ctx.workspace = await create_workspace(repo, root, run_id, task)
                 for key, value in (
                     ("worktree", str(ctx.workspace.path)),
+                    ("worktree.real", str(ctx.workspace.real or "")),
                     ("branch", ctx.workspace.branch),
                     ("base", ctx.workspace.base),
                     ("gitdir", str(ctx.workspace.gitdir or "")),
@@ -506,7 +507,9 @@ class RunEngine:
                 meta["base"],
                 # found from the repository side when the worktree was created
                 Path(meta["gitdir"]) if meta.get("gitdir") else None,
+                Path(meta["worktree.real"]) if meta.get("worktree.real") else None,
             )
+            refuse_moved(ctx.workspace)
             ctx.checks = (
                 json.loads(meta["checks"])
                 if "checks" in meta
@@ -943,7 +946,7 @@ class RunEngine:
                 if not result.passed
                 else "the new test passes — the bug was NOT reproduced",
             )
-        if kind == "baseline" and not result.passed:
+        if kind == "baseline" and not result.skipped and not result.proven:
             if result.nothing_ran:
                 return False, "no test ran; refactoring needs tests that pass before it"
             return False, "baseline is already failing; fix the tests before refactoring"
@@ -1027,7 +1030,6 @@ class RunEngine:
         variants = [originals.find(changes, known, ctx.checks, locked)]
         if any(path in known for path in locked):
             variants.append(originals.find(changes, known, ctx.checks))
-        backed = False
         for edits in variants:
             if not edits.paths:
                 continue
@@ -1036,21 +1038,21 @@ class RunEngine:
             old = await mixed_tree(workspace, tree, edits.put_back)
             again = await self._verify_copy(workspace, old, ctx.checks)
             if again.proven:
-                backed = True
                 continue
             # Only a project that had no tests yet has no originals to compare with. Its first
             # tests count if the runner shows that it ran some: "exit 0" does not.
             first = (
                 (again.skipped or again.nothing_ran)
                 and not (edits.shadows or originals.shadow_modules(hidden, known))
-                and any(shows_tests(c) and " ".join(c) not in result.empty for c in commands)
+                and result.tested
+                and not any(path in known and scope.is_test(path) for path in edits.paths)
                 and not await self._had_tests(ctx, workspace, commands)
             )
             if not first:
                 ctx.changed_tests, ctx.original = edits.paths, again
                 return
         extra = [path for path in hidden if originals.matters(path)]
-        if extra and not backed:
+        if extra:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
             if not (await self._verify_copy(workspace, tree, commands)).proven:
                 ctx.leans_on = tuple(extra)
@@ -1084,7 +1086,7 @@ class RunEngine:
         result = await self._verify_copy(workspace, None, commands)
         return not (result.passed or result.nothing_ran or result.broken)
 
-    async def _review(  # noqa: PLR0911 - one return per outcome
+    async def _review(  # noqa: PLR0911, PLR0912 - one return per outcome
         self, ctx: _Context, report: RunReport
     ) -> tuple[bool, str]:
         policy = self.settings.verify.critic
@@ -1096,6 +1098,12 @@ class RunEngine:
             or policy == "never"
             or (policy == "on-failure" and not failed)
         ):
+            if ctx.blocked and earlier is not None:
+                report.notes.append(
+                    "the critic objected to an earlier version, and by policy nobody asked it "
+                    "about the repair: "
+                    + "; ".join(guard.visible(item.finding.title) for item in earlier.findings[:5])
+                )
             return True, "skipped by policy"
         if ctx.workspace is None:
             return True, "skipped (nothing written)"

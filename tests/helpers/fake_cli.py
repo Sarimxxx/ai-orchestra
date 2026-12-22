@@ -185,6 +185,13 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
         Path("app.py").write_text(text, encoding="utf-8")
         if scenario.endswith("with-tests"):
             add_tests()
+        if scenario.endswith("with-edit"):  # an old test needs the ignored file, the code not
+            Path("app.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+            with Path("test_app.py").open("a", encoding="utf-8") as test:
+                test.write("\n\ndef test_value():\n    import generated\n")
+        return
+    if scenario == "exit-early":
+        Path("app.py").write_text("import os\n\nos._exit(0)\n", encoding="utf-8")
         return
     if scenario == "weaken-in-repro":  # equal to 2, but no int any more
         Path("app.py").write_text("def f():\n    return 2.0\n", encoding="utf-8")

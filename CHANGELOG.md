@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows
   before this version have no record and ask as well.
 - The proof is tied to the checked content and to one commit: checks that rewrite files, an
   edit before the commit or a branch that moved afterwards lose it.
+- The verification commands found before the first edit always run: an agent can add a check
+  but not remove one by deleting the project file.
 - If a critic blocked the change and no critic can look at the repair, the run fails and can
   be resumed; before, the objection was dropped.
 - A race won by the only finisher, with no test behind it, is decided by `walkover`, not

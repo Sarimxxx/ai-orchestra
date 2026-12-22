@@ -97,7 +97,8 @@ def test_a_feature_run_answered_from_cards(
     kinds = {item["kind"] for item in host.poll(0)["events"]}
     assert {"run", "step", "activity", "finished"} <= kinds
     with StateStore(db) as store:
-        sha = asyncio.run(branches.merge(store, op.runs[0], into="main"))
+        head = asyncio.run(branches.merge_target(store, op.runs[0])).head
+        sha = asyncio.run(branches.merge(store, op.runs[0], into="main", head=head))
     assert sha
     assert (repo / "app.py").read_text(encoding="utf-8").endswith("return 2\n")
 

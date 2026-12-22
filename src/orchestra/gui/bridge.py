@@ -286,18 +286,23 @@ class Bridge:
             "repo": str(target.branch.repo),
             "clean": target.clean,
             "unproven": target.unproven,
+            "head": target.head,
         }
 
     @_safe
-    def merge(self, run_id: int, into: str, accept_unproven: bool = False) -> Json:
-        """Only after the person agreed in the window to merge into ``into``, and in a
-        second question to a result that nothing checked."""
+    def merge(self, run_id: int, into: str, head: str, accept_unproven: bool = False) -> Json:
+        """Only after the person agreed in the window to merge commit ``head`` into
+        ``into``, and in a second question to a result that nothing checked."""
         settings = self._settings()
 
         async def go() -> str:
             with service.open_store(settings) as store:
                 return await branches.merge(
-                    store, int(run_id), into=str(into), accept_unproven=accept_unproven is True
+                    store,
+                    int(run_id),
+                    into=str(into),
+                    head=str(head),
+                    accept_unproven=accept_unproven is True,
                 )
 
         return {"commit": self._host.call(go(), READ_TIMEOUT_S)}

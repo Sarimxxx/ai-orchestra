@@ -134,12 +134,14 @@ async def merge_target(store: StateStore, run_id: int) -> MergeTarget:
     return MergeTarget(found, into, not await has_uncommitted_changes(found.repo), head)
 
 
-async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: bool = False) -> str:
+async def merge(
+    store: StateStore, run_id: int, *, into: str, head: str, accept_unproven: bool = False
+) -> str:
     """Merge the run's branch into the project's current branch with a merge commit.
 
-    ``into`` is the branch the person agreed to; if the project moved to another
-    branch since, nothing happens. A dirty checkout is refused (a merge could mix
-    the person's unfinished work with the agents'), a conflict is undone with
+    ``into`` and ``head`` are the branch and the run's commit (:class:`MergeTarget`) the
+    person agreed to; if either moved since, nothing happens. A dirty checkout is refused (a
+    merge could mix the person's unfinished work with the agents'), a conflict is undone with
     ``git merge --abort``, and nothing is pushed. The repository's own git hooks run,
     as on a manual merge. A result nothing checked is refused unless the person agreed
     to exactly that (``accept_unproven``). Returns the new commit's short hash."""
@@ -148,6 +150,10 @@ async def merge(store: StateStore, run_id: int, *, into: str, accept_unproven: b
     if target.into != into:
         raise OrchestraError(
             f"the project is on {target.into} now, not {into}: check again before merging"
+        )
+    if target.head != head:
+        raise OrchestraError(
+            f"branch {found.branch} moved since you agreed: look at it again before merging"
         )
     if not target.clean:
         raise OrchestraError(

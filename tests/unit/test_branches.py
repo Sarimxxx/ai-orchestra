@@ -63,6 +63,10 @@ def finished_run(store: StateStore, repo: Path, *, change: str = "x = 2\n") -> i
     return run_id
 
 
+def agreed(store: StateStore, run_id: int) -> str:
+    return store.meta(run_id)["proof.commit"]
+
+
 def test_diff_shows_the_runs_committed_work(repo: Path, store: StateStore) -> None:
     run_id = finished_run(store, repo)
     found = asyncio.run(branches.diff(store, run_id))
@@ -84,7 +88,7 @@ def test_merge_into_the_agreed_branch(repo: Path, store: StateStore) -> None:
     run_id = finished_run(store, repo)
     target = asyncio.run(branches.merge_target(store, run_id))
     assert (target.into, target.clean) == ("main", True)
-    sha = asyncio.run(branches.merge(store, run_id, into="main"))
+    sha = asyncio.run(branches.merge(store, run_id, into="main", head=agreed(store, run_id)))
     assert (repo / "app.py").read_text(encoding="utf-8") == "x = 2\n"
     assert git(repo, "rev-parse", "--short", "HEAD") == sha
     assert git(repo, "log", "-1", "--format=%s") == f"Merge orchestra run {run_id}: fix the value"
@@ -98,7 +102,7 @@ def test_merge_refuses_a_dirty_checkout(repo: Path, store: StateStore) -> None:
     (repo / "notes.txt").write_text("mine\n", encoding="utf-8")
     assert not asyncio.run(branches.merge_target(store, run_id)).clean
     with pytest.raises(OrchestraError, match="uncommitted changes"):
-        asyncio.run(branches.merge(store, run_id, into="main"))
+        asyncio.run(branches.merge(store, run_id, into="main", head=agreed(store, run_id)))
     assert (repo / "app.py").read_text(encoding="utf-8") == "x = 1\n"
 
 
@@ -108,7 +112,7 @@ def test_merge_refuses_when_the_project_moved_to_another_branch(
     run_id = finished_run(store, repo)
     git(repo, "switch", "-q", "-c", "other")
     with pytest.raises(OrchestraError, match="on other now, not main"):
-        asyncio.run(branches.merge(store, run_id, into="main"))
+        asyncio.run(branches.merge(store, run_id, into="main", head=agreed(store, run_id)))
 
 
 def test_merge_refuses_unfinished_or_missing_work(repo: Path, store: StateStore) -> None:
@@ -139,7 +143,7 @@ def test_a_conflicting_merge_is_undone(repo: Path, store: StateStore) -> None:
     (repo / "app.py").write_text("x = 99\n", encoding="utf-8")
     git(repo, "commit", "-q", "-am", "mine")
     with pytest.raises(OrchestraError, match="merge failed and was undone"):
-        asyncio.run(branches.merge(store, run_id, into="main"))
+        asyncio.run(branches.merge(store, run_id, into="main", head=agreed(store, run_id)))
     assert git(repo, "status", "--porcelain") == ""
     assert (repo / "app.py").read_text(encoding="utf-8") == "x = 99\n"
     assert "merged" not in store.meta(run_id)

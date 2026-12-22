@@ -288,10 +288,12 @@ def test_merging_unproven_work_needs_its_own_yes(tmp_path: Path, repo: Path) -> 
         (repo / "prompts.log").unlink(missing_ok=True)
         target = asyncio.run(branches.merge_target(store, run_id))
         assert target.proof == "none" and target.unproven
+        head = target.head
         with pytest.raises(OrchestraError, match="nothing checked"):
-            asyncio.run(branches.merge(store, run_id, into="main"))
+            asyncio.run(branches.merge(store, run_id, into="main", head=head))
         assert git(repo, "log", "--oneline").count("\n") == 0, "nothing was merged"
-        assert asyncio.run(branches.merge(store, run_id, into="main", accept_unproven=True))
+        merged = branches.merge(store, run_id, into="main", head=head, accept_unproven=True)
+        assert asyncio.run(merged)
 
 
 def test_a_run_from_before_the_proof_counts_as_unproven(tmp_path: Path, repo: Path) -> None:
@@ -310,8 +312,13 @@ def test_a_branch_that_moved_lost_its_proof(tmp_path: Path, repo: Path) -> None:
     (worktree / "app.py").write_text("def f():\n    return 3\n", encoding="utf-8")
     git(worktree, "commit", "-qam", "something later")
     with store:
-        target = asyncio.run(branches.merge_target(store, report.run_id or 0))
+        run_id = report.run_id or 0
+        target = asyncio.run(branches.merge_target(store, run_id))
         assert target.proof is None and target.unproven
+        agreed = store.meta(run_id)["proof.commit"]
+        late = branches.merge(store, run_id, into="main", head=agreed, accept_unproven=True)
+        with pytest.raises(OrchestraError, match="moved since you agreed"):
+            asyncio.run(late)
 
 
 # --------------------------------------------------------- evidence and content
@@ -345,10 +352,27 @@ def test_edits_while_the_commit_question_is_open_drop_the_proof(tmp_path: Path, 
 
 
 def test_removing_the_project_file_does_not_remove_the_checks(tmp_path: Path, repo: Path) -> None:
-    python_project(repo, test_app="def test_ok():\n    assert True\n")
+    python_project(repo, test_app="import app\n\ndef test_f():\n    assert app.f() == 1\n")
     report, store = go(tmp_path, repo, worker="delete-config", commands=[], max_fixes=0)
     store.close()
+    assert report.verification is not None and len(report.verification.commands) == 1
+    assert report.verification.outcome == "failed"
     assert report.status == "failed" and report.commit is None
+
+
+def test_resume_keeps_the_checks_found_before_the_edits(tmp_path: Path, repo: Path) -> None:
+    python_project(repo, test_app="import app\n\ndef test_f():\n    assert app.f() == 1\n")
+    report, store = go(tmp_path, repo, worker="delete-config", commands=[], max_fixes=0)
+    providers: Any = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
+    with store:
+        for known in (True, False):
+            if not known:  # a run from before the commands were recorded
+                store.set_meta(report.run_id or 0, "checks", "[]")
+                store._db.execute("DELETE FROM run_meta WHERE key = 'checks'")
+            engine = RunEngine(settings(tmp_path, commands=[], max_fixes=0), providers, store)
+            resumed = asyncio.run(engine.resume(report.run_id or 0))
+            assert resumed.status == "failed", known
+            assert resumed.verification is not None and resumed.verification.commands
 
 
 def test_an_open_objection_is_not_forgotten(tmp_path: Path, repo: Path) -> None:

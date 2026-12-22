@@ -169,8 +169,9 @@ class _Context:
     #: content, whoever changed it, proves nothing about the commit.
     verified_tree: str | None = None
     reviewed_tree: str | None = None
-    #: Verification commands existed before the first edit.
-    had_checks: bool = False
+    #: The verification commands found before the first edit: they always run, so an edit
+    #: can add a check but not remove one.
+    checks: list[list[str]] = field(default_factory=list)
     #: The last critic that answered blocked the change (kept for ``--resume``).
     blocked: bool = False
     #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
@@ -361,8 +362,8 @@ class RunEngine:
                     ("gitdir", str(ctx.workspace.gitdir or "")),
                 ):
                     self.store.set_meta(run_id, key, value)
-                ctx.had_checks = bool(await self._commands(ctx.workspace.path, repo))
-                self.store.set_meta(run_id, "checks.before", "1" if ctx.had_checks else "0")
+                ctx.checks = await self._commands(ctx.workspace.path, repo)
+                self.store.set_meta(run_id, "checks", json.dumps(ctx.checks))
             return await self._execute(ctx, report)
         except Exception:
             self._close_if_open(run_id)
@@ -411,7 +412,6 @@ class RunEngine:
             handoff=meta.get("handoff.allowed", "1") == "1",
             handoff_note=meta.get("handoff.note", ""),
             critic_replaced="critic.replaced" in meta,
-            had_checks=meta.get("checks.before") == "1",
             blocked=meta.get("review.blocked") == "1",
         )
         if "handoff.at" in meta:
@@ -424,6 +424,11 @@ class RunEngine:
                 meta["base"],
                 # found from the repository side when the worktree was created
                 Path(meta["gitdir"]) if meta.get("gitdir") else None,
+            )
+            ctx.checks = (
+                json.loads(meta["checks"])
+                if "checks" in meta
+                else await self._commands(ctx.workspace.repo, ctx.workspace.repo)
             )
         if "plan" in meta:
             ctx.plan = Plan.model_validate_json(meta["plan"])
@@ -818,7 +823,8 @@ class RunEngine:
     async def _run_checks(self, ctx: _Context, workspace: Workspace, kind: str) -> VerifyResult:
         """Run the verification commands and note which content they are evidence for."""
         workdir, repo = workspace.path, workspace.repo
-        commands = await self._commands(workdir, repo)
+        found = await self._commands(workdir, repo)
+        commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
         for _attempt in range(2):
             ctx.verified_tree = await workspace_tree(workspace)
             result = await verify(
@@ -833,8 +839,7 @@ class RunEngine:
                 break
         ctx.verification, ctx.verified_at = result, ctx.edits
         ctx.tests_missing = kind == "verify" and (
-            (result.skipped and ctx.had_checks)
-            or (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
+            (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
             or await tests_vanished(workspace, result)
         )
         return result

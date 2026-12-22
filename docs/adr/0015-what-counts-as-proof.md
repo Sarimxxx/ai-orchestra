@@ -45,13 +45,16 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
   was checked and reviewed, so a check that rewrites files, or a person who edits the
   worktree before the commit, loses it. Checks that wrote files run once more on the result.
 - **The proof belongs to one commit**, stored as `proof.commit`. `merge` merges exactly the
-  commit it looked at, and a branch that moved since counts as `none`.
+  commit the person agreed to, and a branch that moved since the run counts as `none`.
 
 ### No test ran
 - It is neither a pass nor a failure: no repair rounds, no "checks passed".
 - It is a failure when there should be a test: the project had pytest or unittest files
-  before the run, the verification commands themselves disappeared, or the mode has a `tests` or `expect-fail` step. Otherwise deleting the tests would be the
+  before the run, or the mode has a `tests` or `expect-fail` step. Otherwise deleting the tests would be the
   cheapest way out of a red run.
+- The verification commands found before the first edit are stored and always run. An edit
+  can add a check; removing `pyproject.toml` or `package.json` does not remove one. A task
+  that drops a whole toolchain on purpose needs `[verify] commands`.
 - `refactor` still refuses to start without a test that ran, unless there is no verification
   command at all.
 
@@ -81,6 +84,13 @@ a user without a second vendor must still be able to work. What changes is what 
 - `tests` means "the tests that exist passed", not "the tests are good". An agent can still
   weaken a test or the script behind `npm test`; freezing the checks is the next step of
   phase 16.
+- If an edit makes every test skip, the level drops to `review` or `none`, but the run does
+  not fail: a project whose tests all skip on this machine looks the same. Telling them
+  apart needs a run of the original tests (phase 16, step 6).
+- The proof covers what git records. The checks run in the worktree, so a file git ignores
+  (a generated module, a local config) can make them pass while the commit lacks it. Only a
+  run in a clean worktree shows that (phase 16, step 6); dropping the proof for any ignored
+  file would drop it for every build directory.
 - Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.
 - "The project had test files" goes by the default names (`test_*.py`, `*_test.py`).

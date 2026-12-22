@@ -504,7 +504,7 @@ async function mergeRun(runId) {
   // the person agrees to this exact target; Python refuses if HEAD moved since
   if (!(await ask(t("merge_q", { branch: check.branch, into: check.into, repo: check.repo }), t("merge")))) return;
   if (check.unproven && !(await ask(t("merge_unproven", { branch: check.branch }), t("merge_anyway")))) return;
-  const result = await call("merge", runId, check.into, check.unproven);
+  const result = await call("merge", runId, check.into, check.head, check.unproven);
   if (result.ok) {
     toast(t("merged", { commit: result.commit }), "info");
     refreshHistory();

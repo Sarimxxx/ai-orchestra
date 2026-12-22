@@ -27,6 +27,7 @@ from pathlib import Path
 
 from orchestra import autoroute, service
 from orchestra.core.errors import NoAgentError, OrchestraError
+from orchestra.diffs import condense
 from orchestra.modes.common import checked
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.run import WORK_STEPS, RunEngine, RunReport
@@ -298,9 +299,9 @@ async def _judge(
     for label, index in labels.items():
         entry = report.entries[index]
         tests = "passed" if entry.tested else "no tests ran"
-        diff = entry.diff[:JUDGE_DIFF_LIMIT]
-        if len(entry.diff) > JUDGE_DIFF_LIMIT:
-            diff += "\n[diff cut]"
+        diff = condense(entry.diff)
+        if len(diff) > JUDGE_DIFF_LIMIT:
+            diff = diff[:JUDGE_DIFF_LIMIT] + "\n[diff cut]"
         parts.append(f"Candidate {label}: tests {tests}, {entry.repairs} repair round(s).")
         parts.append(data_block(f"CANDIDATE-{label}", diff))
     emit(f"race: blind judge {judge} compares {', '.join(labels)} …")

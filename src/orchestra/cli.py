@@ -791,6 +791,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 spec=_read_spec(args.spec),
                 test_log=test_log,
                 author_vendor=author_vendor,
+                ask=None if args.json else _ask_yes,
             )
         )
     if args.json:

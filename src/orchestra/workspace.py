@@ -9,18 +9,20 @@ reviews and merges the branch themselves.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from orchestra.core.env import build_child_env, strip_proxy_credentials
-from orchestra.core.errors import OrchestraError
+from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.process import (
     DEFAULT_MAX_OUTPUT_BYTES,
     ProcessResult,
@@ -73,6 +75,8 @@ _HOOK_EVENTS = (
     "post-index-change",
     "reference-transaction",
 )
+#: A diff in one known form, whatever the user's git config says about prefixes.
+DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
 #: What the guard reads: one file at most, and all files together.
 READ_LIMIT = 5 * 1024 * 1024
 READ_TOTAL = 100 * 1024 * 1024
@@ -85,11 +89,13 @@ async def git(
     timeout_s: float = 120.0,
     stdin: bytes | None = None,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    env: Mapping[str, str] | None = None,
 ) -> ProcessResult:
+    """Run git; ``env`` adds variables for this call."""
     exe = resolve_executable("git")
     spec = ProcessSpec(
         argv=exe.argv(*args),
-        env=build_child_env(),
+        env=build_child_env(extra=env),
         cwd=cwd,
         timeout_s=timeout_s,
         stdin=stdin,
@@ -146,6 +152,19 @@ def _same_path(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+@contextlib.contextmanager
+def no_hooks() -> Iterator[list[str]]:
+    """Options for a git command that must start no program: hooks and fsmonitor off.
+
+    git reads an empty ``core.hooksPath`` as the root folder, so the path is a new empty
+    folder. Hooks defined in the config (git 2.54+) ignore that path and are switched off
+    per event."""
+    with tempfile.TemporaryDirectory(prefix="orchestra-nohooks-") as empty:
+        options = ["core.fsmonitor=false", f"core.hooksPath={empty}"]
+        options += [f"hook.{event}.enabled=false" for event in _HOOK_EVENTS]
+        yield [part for option in options for part in ("-c", option)]
+
+
 async def _wt_run(
     workspace: Workspace,
     *args: str,
@@ -156,17 +175,12 @@ async def _wt_run(
 
     Hooks would run code the agent may have written: ``core.hooksPath`` is often relative
     (husky), so it names a folder in the worktree, and ``post-index-change`` fires on a
-    plain ``git add``, before anybody was asked. git reads an empty value as the root
-    folder, so the path is a new empty folder. Hooks defined in the config (git 2.54+)
-    ignore that path and are switched off per event."""
+    plain ``git add``, before anybody was asked."""
     gitdir = workspace.gitdir or await worktree_gitdir(workspace.repo, workspace.path)
-    with tempfile.TemporaryDirectory(prefix="orchestra-nohooks-") as empty:
-        options = ["core.fsmonitor=false", f"core.hooksPath={empty}"]
-        options += [f"hook.{event}.enabled=false" for event in _HOOK_EVENTS]
+    with no_hooks() as options:
         pinned = [f"--git-dir={gitdir}", f"--work-tree={workspace.path}"]
-        pinned += [part for option in options for part in ("-c", option)]
         result = await git(
-            workspace.path, *pinned, *args, stdin=stdin, max_output_bytes=max_output_bytes
+            workspace.path, *pinned, *options, *args, stdin=stdin, max_output_bytes=max_output_bytes
         )
     if not result.ok:
         raise OrchestraError(f"git {' '.join(args[:2])} failed: {result.stderr_text.strip()}")
@@ -214,11 +228,67 @@ async def _stage(workspace: Workspace) -> None:
     await _wt_git(workspace, "add", "-A", "--", ".", *JUNK_PATHSPECS)
 
 
-async def workspace_diff(workspace: Workspace) -> str:
+async def workspace_diff(workspace: Workspace, *, whole: bool = False) -> str:
+    """The run's change as text; ``whole`` refuses one that was cut at the output limit."""
     await _stage(workspace)
-    return await _wt_git(
-        workspace, "diff", "--cached", "--no-color", "--no-ext-diff", workspace.base
-    )
+    found = await _wt_run(workspace, "diff", "--cached", *DIFF_OPTIONS, workspace.base)
+    if whole and found.truncated:
+        raise DiffTooLargeError("the diff is too large to read")
+    return found.stdout_text.strip()
+
+
+async def user_diff(cwd: Path, *span: str) -> str:
+    """``git diff <span>`` for the whole repository around ``cwd``."""
+    root = await repo_root(cwd)
+    return await _user_diff(root, span)
+
+
+async def uncommitted_diff(cwd: Path) -> str:
+    """Everything in the user's working tree that ``HEAD`` does not have, new files too.
+
+    ``git diff HEAD`` leaves out files git does not track yet. They are marked as "to be
+    added" in a copy of the index: the user's own index stays as it is, and the content of
+    these files is not stored in the repository. Ignored files and build by-products stay out."""
+    root = await repo_root(cwd)
+    index = Path(await _git_ok(root, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    with tempfile.TemporaryDirectory(prefix="orchestra-index-") as folder, no_hooks() as options:
+        copy = Path(folder) / "index"
+        if index.is_file():
+            shutil.copyfile(index, copy)
+        env = {"GIT_INDEX_FILE": str(copy)}
+        options += ["-c", "core.splitIndex=false"]
+        listed = await git(
+            root,
+            *options,
+            *("ls-files", "--others", "--exclude-standard", "-z", "--", ".", *JUNK_PATHSPECS),
+            env=env,
+        )
+        if not listed.ok or listed.truncated:
+            why = listed.stderr_text.strip() or "too many new files"
+            raise OrchestraError(f"git ls-files failed: {why}")
+        # a name that ends with "/" is another git repository: its files are not ours
+        new = [name for name in listed.stdout.split(b"\0") if name and not name.endswith(b"/")]
+        if new:
+            added = await git(
+                root,
+                "--literal-pathspecs",
+                *options,
+                *("add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"),
+                stdin=b"\0".join(new),
+                env=env,
+            )
+            if not added.ok:
+                raise OrchestraError(f"git add failed: {added.stderr_text.strip()}")
+        return await _user_diff(root, ("HEAD",), env)
+
+
+async def _user_diff(root: Path, span: Sequence[str], env: Mapping[str, str] | None = None) -> str:
+    found = await git(root, "-c", "core.quotePath=false", "diff", *DIFF_OPTIONS, *span, env=env)
+    if not found.ok:
+        raise OrchestraError(f"git diff failed: {found.stderr_text.strip()}")
+    if found.truncated:
+        raise DiffTooLargeError("the diff is too large to read; review a narrower range")
+    return found.stdout_text
 
 
 async def workspace_tree(workspace: Workspace) -> str:
@@ -344,7 +414,7 @@ async def commit(
 
 async def branch_diff(repo: Path, base: str, branch: str) -> str:
     """What ``branch`` changed since ``base`` (a finished run's committed work)."""
-    return await _git_ok(repo, "diff", "--no-color", "--no-ext-diff", base, branch, "--")
+    return await _git_ok(repo, "diff", *DIFF_OPTIONS, base, branch, "--")
 
 
 async def remove_workspace(workspace: Workspace) -> None:

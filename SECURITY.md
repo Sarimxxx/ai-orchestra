@@ -43,8 +43,10 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   or editor settings, and invisible characters are committed only after a person's yes. It
   finds accidents and simple tricks, not every leak: secrets are known token formats and
   random text assigned to a key-like name, files over 5 MB are not read and
-  need the same yes, and scripts in `package.json` or build files count as code. The critic
-  sees the diff before the guard does.
+  need the same yes, and scripts in `package.json` or build files count as code.
+- **New secrets are not sent to a critic** (another vendor) without a person's yes, in `run`
+  and in `orchestra review`. This covers what the change adds: agents can still read every
+  file in the project folder, ignored ones such as `.env` included.
 - The controller runs git in the worktree with **every hook off**: a relative
   `core.hooksPath` names files the agent can write.
 - The **window** (`orchestra app`, ADR 0013) opens no port and starts no server. Its page

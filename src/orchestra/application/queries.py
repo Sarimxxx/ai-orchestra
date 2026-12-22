@@ -76,7 +76,7 @@ async def council(
 @dataclass(frozen=True, slots=True)
 class ReviewOutcome:
     report: ReviewReport
-    #: What was reviewed, in git's words (``HEAD`` or ``<base>...HEAD``).
+    #: What was reviewed: ``HEAD`` (the uncommitted changes) or ``<base>...HEAD``.
     target: str
 
 
@@ -87,12 +87,15 @@ async def review(
     base: str | None = None,
     strategy: Strategy | None = None,
 ) -> ReviewOutcome:
-    """A critic reviews the uncommitted changes (or ``base...HEAD``) of ``cwd``."""
+    """A critic reviews the uncommitted changes, new files included, or ``base...HEAD``.
+
+    Nobody can be asked here, so a new secret in the diff stops the review."""
     refuse_nested("review")
     diff = await git_diff(cwd, base=base)
     target = "HEAD" if base is None else f"{base}...HEAD"
     if not diff.strip():
-        raise OrchestraError(f"nothing to review: git diff {target} is empty")
+        what = "no uncommitted changes" if base is None else f"git diff {target} is empty"
+        raise OrchestraError(f"nothing to review: {what}")
     providers = service.build_providers(settings)
     with service.open_store(settings) as store:
         router = await autoroute.make_router(settings, providers, store, strategy)

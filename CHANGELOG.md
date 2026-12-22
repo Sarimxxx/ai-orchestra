@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed — phase 16: the critic sees new files, not new secrets
+- `orchestra review`, the window's Review button and the MCP tool also review files that git
+  does not track yet; before, a new feature could be "nothing to review". Your index is not
+  changed. Ignored files, `node_modules` and caches stay out.
+- A new secret in the diff stops the review before anything is sent. The message names the
+  file and line, never the secret; in the terminal you can say yes. In `run` the same question
+  comes before the critic, and with nobody to ask the run stops and waits for `--resume`.
+- Critics and the race's judge get line counts instead of the content of lock files
+  (`package-lock.json`, `uv.lock`, `Cargo.lock` …).
+- A change that is still too large to review no longer fails a finished run: the work is kept
+  and its `proof` has no `review`.
+
 ### Added — phase 16: a guard before the commit
 - Before a run commits, `orchestra.guard` checks the exact content. New secrets, changes to CI,
   git hooks and the settings of agents or editors (`CLAUDE.md`, `.claude/`, `.mcp.json`,

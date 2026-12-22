@@ -30,6 +30,10 @@ class UnsafeExecutableError(OrchestraError):
     """Refused to launch a target, e.g. a .cmd/.bat shim that would run through cmd.exe."""
 
 
+class DiffTooLargeError(OrchestraError):
+    """The change is too big to be reviewed in one piece."""
+
+
 class ProcessSpawnError(OrchestraError):
     """The operating system failed to start or supervise a child process."""
 

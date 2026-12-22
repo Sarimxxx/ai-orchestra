@@ -66,6 +66,9 @@ well, the run goes on and its `proof` has no `review`. The exception: if the las
 that answered had blocked the change, nobody has confirmed the repair, so the run fails with
 those findings and `--resume` asks a critic again.
 
+A change too large to review (over 400,000 characters without the content of lock files)
+counts as one that no critic answered: the work is kept, its `proof` has no `review`.
+
 ### `none` is not a failure
 The run stays `done`, exit code 0, and its branch is committed: a project without tests and
 a user without a second vendor must still be able to work. What changes is what is claimed:

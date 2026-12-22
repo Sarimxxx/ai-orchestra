@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Literal
 
+from orchestra import diffs
 from orchestra.core import progress
 from orchestra.prompts import INVISIBLE
 from orchestra.schemas import Plan
@@ -119,6 +120,30 @@ def check(
             found += _content_findings(change.path, change.after, known)
     found += _outside(changes, plan)
     return sorted(found, key=lambda finding: not finding.blocks)
+
+
+def diff_secrets(diff: str) -> list[Finding]:
+    """New secrets in the text of a diff, before it goes to an agent of another vendor.
+
+    A secret that the diff removes, moves or shows as context is not new: git has it."""
+    files = list(diffs.split(diff))
+    known = _Known(["\n".join(item.before) for item in files])
+    found = []
+    for item in files:
+        if not item.deleted and _secret_file(_fold(item.path).rsplit("/", 1)[-1]):
+            found.append(Finding("secret", item.path, "a file for credentials"))
+        secrets: dict[str, list[int]] = {}
+        for number, line in item.added:
+            for name, value in _secrets(line, guess=True):
+                if not any(value in text for text in known.texts):
+                    secrets.setdefault(name, []).append(number)
+        for at, key in _private_keys("\n".join(line for _, line in item.after)):
+            if key not in known.keys:
+                secrets.setdefault("private key", []).append(item.after[at - 1][0])
+        for name, numbers in secrets.items():
+            lines = tuple(dict.fromkeys(number for number in numbers if number))
+            found.append(Finding("secret", item.path or "the diff", name, lines))
+    return found
 
 
 # ------------------------------------------------------------------------------ paths

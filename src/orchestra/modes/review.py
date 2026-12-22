@@ -12,16 +12,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestra.core.env import build_child_env
-from orchestra.core.errors import OrchestraError
+from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.models import ProviderName
-from orchestra.core.process import ProcessSpec, run_process
-from orchestra.core.resolve import resolve_executable
+from orchestra.diffs import condense
 from orchestra.modes.common import Recorder, checked, no_record, run_role
 from orchestra.prompts import compose, data_block
 from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.roles import RoleSpec, ensure_independent_critic
 from orchestra.schemas import SEVERITY_RANK, Finding, Review, strict_json_schema
+from orchestra.workspace import uncommitted_diff, user_diff
 
 MAX_DIFF_CHARS = 400_000
 _GIT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,199}$")
@@ -66,22 +65,15 @@ class ReviewReport:
 
 
 async def git_diff(cwd: Path, *, base: str | None = None, staged: bool = False) -> str:
-    args = ["diff", "--no-color", "--no-ext-diff"]
+    """What to review: the uncommitted changes with new files, only the ``staged`` ones, or
+    the commits since ``base``."""
     if staged:
-        args.append("--cached")
-    elif base is not None:
-        if not _GIT_REF.fullmatch(base):
-            raise OrchestraError(f"invalid git ref {base!r}")
-        args.append(f"{base}...HEAD")
-    else:
-        args.append("HEAD")
-    git = resolve_executable("git")
-    result = await run_process(
-        ProcessSpec(argv=git.argv(*args), env=build_child_env(), cwd=cwd, timeout_s=60)
-    )
-    if not result.ok:
-        raise OrchestraError(f"git diff failed: {result.stderr_text.strip()}")
-    return result.stdout_text
+        return await user_diff(cwd, "--cached")
+    if base is None:
+        return await uncommitted_diff(cwd)
+    if not _GIT_REF.fullmatch(base):
+        raise OrchestraError(f"invalid git ref {base!r}")
+    return await user_diff(cwd, f"{base}...HEAD")
 
 
 def build_prompt(diff: str, spec: str | None, test_log: str | None) -> str:
@@ -107,8 +99,9 @@ async def run_review(
 ) -> ReviewReport:
     if not diff.strip():
         raise OrchestraError("the diff is empty; nothing to review")
+    diff = condense(diff)
     if len(diff) > MAX_DIFF_CHARS:
-        raise OrchestraError(
+        raise DiffTooLargeError(
             f"the diff has {len(diff):,} characters (limit {MAX_DIFF_CHARS:,}); "
             "review a narrower range instead of truncating it"
         )

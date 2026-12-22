@@ -123,14 +123,15 @@ flowchart LR
 - **Tests decide.** The agent's claims count for nothing. For a bug fix, a failing test must
   exist before the fix.
 - **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
-  Blocking findings go back to the worker, up to `max_fixes` times.
+  Blocking findings go back to the worker, up to `max_fixes` times. `orchestra review` also
+  covers new files that git does not track yet.
 - **Honest verdict.** A finished run says what backs it: `proof: tests+review`, `tests`,
   `review` or `none`. "No test ran" is never shown as a pass, a critic that fails is replaced
   once, and the window asks a second time before it merges work that nothing checked
   ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
 - **Guard.** Secrets, CI files, git hooks, agent settings and invisible characters in a
   change are committed only after you say yes; with nobody to ask, the run stops and waits
-  for `--resume`.
+  for `--resume`. A new secret is not shown to the critic without your yes either.
 - **Handoff.** A worker still stuck after its rounds hands the task, once, to an agent of
   another vendor that sees what went wrong and gets its own rounds (`--no-handoff` to keep
   one worker).

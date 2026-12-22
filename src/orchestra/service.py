@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from orchestra import guard
 from orchestra.core.config import ProviderSettings, Settings
 from orchestra.core.env import build_child_env, find_leaks
 from orchestra.core.errors import OrchestraError
@@ -456,7 +457,18 @@ async def review(
     spec: str | None,
     test_log: str | None,
     author_vendor: str | None,
+    ask: Callable[[str], bool] | None = None,
 ) -> ReviewReport:
+    """Critics review ``diff``. New secrets in it stop the review before anything is sent,
+    unless ``ask`` puts the question to a person and the answer is yes."""
+    if secrets := await asyncio.to_thread(guard.diff_secrets, diff):
+        listed = "\n  - ".join(["The diff contains:", *map(str, secrets)])
+        names = ", ".join(map(str, critics))
+        if ask is None or not ask(f"{listed}\nSend it to {names} anyway?"):
+            raise OrchestraError(
+                "not reviewed, nothing was sent: " + "; ".join(map(str, secrets)) + ". "
+                "Remove it, or add a file with local credentials to .gitignore"
+            )
     run_id = store.start_run("review")
     try:
         report = await run_review(

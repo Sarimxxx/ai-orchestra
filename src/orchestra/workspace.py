@@ -84,6 +84,7 @@ DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=
 READ_LIMIT = 5 * 1024 * 1024
 READ_TOTAL = 100 * 1024 * 1024
 _SUBMODULE = "160000"
+_COPY_ID = re.compile(r"[0-9a-f]{8}")
 
 
 async def git(
@@ -579,11 +580,13 @@ async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncItera
 
 
 async def _remove_old_copies(repo: Path, stem: Path) -> None:
-    """Copies of a killed process. Only what git lists as a worktree of ``repo`` goes."""
+    """Copies of a killed process: worktrees of ``repo`` with a name that only
+    :func:`base_copy` gives."""
     listed = await git(repo, "worktree", "list", "--porcelain")
     for line in listed.stdout_text.splitlines():
         found = line.removeprefix("worktree ")
-        if found != line and _same_path(Path(found)).startswith(_same_path(stem)):
+        same = Path(found).name[:-8] == stem.name and _COPY_ID.fullmatch(found[-8:])
+        if found != line and same and _same_path(Path(found).parent) == _same_path(stem.parent):
             await git(repo, "worktree", "remove", "--force", found)
 
 
@@ -945,16 +948,21 @@ async def _run_checks(
         counted = Path(pycache) / f"result-{number}.json"
         wrapped = pytest_run.wraps(argv)
         if wrapped:
-            work = (workspace_path / "src", workspace_path)
-            argv = pytest_run.wrap(argv, counted, (*forbidden_roots, workspace_path), work, pycache)
+            roots = (*forbidden_roots, workspace_path)
+            argv = pytest_run.wrap(argv, counted, roots, workspace_path)
         shown.append(" ".join(command))
         result = await run_process(
             ProcessSpec(argv=argv, env=env, cwd=workspace_path, timeout_s=timeout_s)
         )
         log_parts.append(f"$ {' '.join(command)}\n{result.stdout_text}{result.stderr_text}")
-        output = result.stdout_text + result.stderr_text
-        if wrapped:
-            found = pytest_run.read(counted)
+        output = (result.stdout_text + result.stderr_text).replace("\r\n", "\n")
+        found = pytest_run.read(counted) if wrapped else None
+        if wrapped and result.ok and found is None:
+            # the code ended the process with exit code 0, before pytest was done
+            log_parts.append("[pytest was ended before it could finish: exit 0 is no result]")
+            log = _tail("\n".join(log_parts))
+            return VerifyResult(False, log, tuple(shown), 1, tuple(empty))
+        if found is not None:
             plugins.update(found.plugins)
             ran = found.passed > 0
             nothing_ran = result.returncode == 5 or (result.returncode == 0 and not ran)

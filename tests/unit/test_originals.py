@@ -258,6 +258,9 @@ def test_edited_tests_do_not_hide_an_ignored_file(tmp_path: Path, repo: Path) ->
 
 def test_a_folder_that_is_not_ours_stays(tmp_path: Path, repo: Path) -> None:
     space = asyncio.run(workspace.create_workspace(repo, tmp_path / "wt", 1, "x"))
+    theirs = space.path.with_name("run-1-base-my-notes")
+    git(repo, "worktree", "add", "-q", "--detach", str(theirs), "HEAD")
+    (theirs / "unsaved.txt").write_text("mine", encoding="utf-8")
     mine = [space.path.with_name(name) for name in ("run-1-base", "run-1-base-notes")]
     for folder in mine:
         folder.mkdir()
@@ -271,6 +274,7 @@ def test_a_folder_that_is_not_ours_stays(tmp_path: Path, repo: Path) -> None:
 
     asyncio.run(once())
     assert all((folder / "keep.txt").exists() for folder in mine) and not old.exists()
+    assert (theirs / "unsaved.txt").exists(), "a worktree of the person, not a copy of ours"
 
 
 def test_a_replaced_worktree_stops_a_resume(tmp_path: Path, repo: Path) -> None:
@@ -418,6 +422,12 @@ def test_new_settings_of_a_runner_count(path: str) -> None:
             '{"scripts": {"test": "run-s unit:*", "unit:a": "true"}}',
             True,
         ),
+        (
+            "package.json",
+            '{"scripts": {"test": "npm run unit", "unit": "jest", "preunit": "a"}}',
+            '{"scripts": {"test": "npm run unit", "unit": "jest", "preunit": "b"}}',
+            True,
+        ),
         ("api_spec.py", "old", "new", False),
         ("app.spec.ts", "old", "new", True),
         ("_test.py", "old", "new", True),
@@ -446,6 +456,12 @@ def test_task_files_count_where_a_check_can_use_them() -> None:
     assert not edits("Makefile", "old", "new", commands=[["cargo", "test"]]).paths
 
 
+def test_tests_under_a_name_of_their_own() -> None:
+    old = "from billing import f\n\ndef test_f():\n    assert f() == 2\n"
+    assert edits("billing_spec.py", old, old.replace("2", "1")).paths == ("billing_spec.py",)
+    assert not edits("db.py", "def test_connection(url):\n    return ping(url)\n", "x").paths
+
+
 def test_the_second_run_leaves_out_new_tests() -> None:
     changes = [Change("tests/test_new.py", after=b"x"), Change("conftest.py", after=b"x")]
     found = originals.find(changes, set())
@@ -455,12 +471,21 @@ def test_the_second_run_leaves_out_new_tests() -> None:
     assert kept.put_back == ("conftest.py",), "settings are never taken on trust"
 
 
+def test_a_file_too_large_to_read_counts() -> None:
+    for path in ("__init__.py", "tests/__init__.py", "package.json"):
+        change = Change(path, b"{}", None, 9_000_000, "too large: 9 MB")
+        assert originals.find([change], set()).paths == (path,)
+
+
 def test_a_script_of_the_checks_counts() -> None:
     command = [[sys.executable, r".\tools\check.py"]]
     assert edits("tools/check.py", "old", "new", commands=command).paths == ("tools/check.py",)
     module = [[sys.executable, "-m", "tools.check"]]
-    for path in ("tools/check.py", "tools/check/__main__.py", "src/tools/check.py"):
+    for path in ("tools/check.py", "tools/check/__main__.py", "src/tools/__init__.py"):
         assert edits(path, "old", "new", commands=module).paths == (path,)
+    for command in ([*PYTEST, "-p", "help.plug"], [*PYTEST, "-phelp.plug"]):
+        for path in ("help/plug.py", "src/help/plug/__init__.py"):
+            assert edits(path, "old", "new", commands=[command]).paths == (path,)
     script = [["npm", "run", "verify"]]
     before, after = '{"scripts": {"verify": "jest"}}', '{"scripts": {"verify": "true"}}'
     assert edits("package.json", before, after, commands=script).paths

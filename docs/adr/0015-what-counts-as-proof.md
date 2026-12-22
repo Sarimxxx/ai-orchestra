@@ -135,6 +135,7 @@ a user without a second vendor must still be able to work. What changes is what 
 ## Limits
 - `tests` means "the tests that exist passed", not "the tests are good". Tests that the run
   adds are the agent's own: only the critic and a person judge them.
+- A helper outside the test folders that old tests import is code too, unless a check names it.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
   of them starts no second run. Neither does a new test file that patches the code for others.
 - An old build file (`pom.xml`, Gradle, `*.csproj`) may not build the new code, for example

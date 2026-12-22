@@ -365,6 +365,8 @@ class Host:
             else:
                 op.result = await work(context)
                 status = "failed" if op.result.get("ok") is False else "done"
+                if op.result.get("status") == "cancelled":  # ``orchestra cancel`` elsewhere
+                    status = "cancelled"
         except asyncio.CancelledError:
             status = "cancelled"
         except OrchestraError as exc:

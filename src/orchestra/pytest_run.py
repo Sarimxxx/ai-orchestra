@@ -17,15 +17,20 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-#: Arguments: the result file, the project's folders (JSON), the import folders (JSON), then
-#: pytest's own. It runs in the project's Python, which may be older than ours.
+#: Starts :data:`_LAUNCH` from its file. As ``-c`` and not as a script: a process that the
+#: tests spawn runs the main script again. The current folder leaves the path first of all.
+_START = (
+    "import sys; sys.path[:] = [x for x in sys.path if x not in ('', '.')]; "
+    "exec(open(sys.argv[1], encoding='utf-8').read())"
+)
+#: Arguments: this file, its settings (JSON), then pytest's own. It runs in the project's
+#: Python, which may be older than ours.
 _LAUNCH = """
-import sys
-# first of all: the current folder is on the path already
-sys.path[:] = [item for item in sys.path if item not in ("", ".")]
 import importlib.util, json, os
-result, roots, work = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
-sys.argv[1:4] = []
+with open(sys.argv[2], encoding="utf-8") as text:
+    settings = json.load(text)
+result, roots, work = settings["result"], settings["roots"], settings["work"]
+del sys.argv[1:3]
 
 def own(name):
     # Is this module the project's (an editable install)? Then the worktree's copy counts.
@@ -55,7 +60,8 @@ try:
     plugins = sorted({item.value.split(":")[0].split(".")[0].strip() for item in found})
 except Exception:
     pass
-if not own("pytest"):
+# a project that develops pytest or a part of it is tested as it is in the worktree
+if not any(map(own, ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"))):
     import pytest
 sys.path[:0] = work
 import pytest
@@ -77,9 +83,9 @@ sys.exit(code)
 
 @dataclass(frozen=True, slots=True)
 class Counted:
-    """What pytest reported; the default is a run that never came to its end."""
+    """What pytest reported."""
 
-    passed: int = 0
+    passed: int
     #: Top-level modules of the installed plugins that pytest loads by itself.
     plugins: tuple[str, ...] = ()
 
@@ -92,22 +98,26 @@ def wraps(command: Sequence[str]) -> bool:
     return command[at + 1] == "pytest" and "-c" not in command[1:at]
 
 
-def wrap(
-    argv: Sequence[str], result: Path, roots: Sequence[Path], work: Sequence[Path], pycache: str
-) -> tuple[str, ...]:
+def wrap(argv: Sequence[str], result: Path, roots: Sequence[Path], work: Path) -> tuple[str, ...]:
     """``argv`` (:func:`wraps`) as a start of the real pytest that counts into ``result``.
+    What it needs is written next to that file: Windows limits the length of a command.
 
     ``-E``: with ``PYTHONPATH`` in effect the worktree could replace a module that Python
     imports while it starts. Programs that the tests start still get the variable."""
+    launcher, settings = result.with_suffix(".py"), result.with_suffix(".settings")
+    launcher.write_text(_LAUNCH, encoding="utf-8")
+    # the order of ``python -m pytest`` there: the current folder, then PYTHONPATH
+    folders = {"roots": [str(root) for root in roots], "work": [str(work), str(work / "src")]}
+    settings.write_text(json.dumps({"result": str(result), **folders}), encoding="utf-8")
     at = list(argv).index("-m")
-    options = ("-E", "-B", "-X", "utf8", "-X", f"pycache_prefix={pycache}")
-    folders = [json.dumps([str(path) for path in paths]) for paths in (roots, work)]
-    return (*argv[:at], *options, "-c", _LAUNCH, str(result), *folders, *argv[at + 2 :])
+    options = ("-E", "-B", "-X", "utf8", "-X", f"pycache_prefix={result.parent}")
+    return (*argv[:at], *options, "-c", _START, str(launcher), str(settings), *argv[at + 2 :])
 
 
-def read(result: Path) -> Counted:
+def read(result: Path) -> Counted | None:
+    """``None``: pytest never came to its end."""
     try:
         data = json.loads(result.read_text(encoding="utf-8"))
         return Counted(int(data["passed"]), tuple(map(str, data["plugins"])))
     except (OSError, ValueError, KeyError, TypeError):
-        return Counted()
+        return None

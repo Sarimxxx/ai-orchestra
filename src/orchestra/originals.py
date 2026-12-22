@@ -88,6 +88,9 @@ _RUNNER_MODULES = (
     }
 ) - {"test"}
 
+_TEST_CODE = re.compile(rb"^\s{0,8}(?:async +)?def test|^class Test", re.MULTILINE)
+_CHECKS = re.compile(rb"^\s*assert\b|\b(?:pytest|unittest)\b", re.MULTILINE)
+
 #: Caches and reports that no check reads back. Folders with code in them are not here, even
 #: usual ones: a planted ``node_modules/jest`` passes every test.
 _BY_PRODUCTS = frozenset(
@@ -141,13 +144,13 @@ def find(
     paths, put_back = [], []
     for change in changes:
         path = change.path
-        test = scope.is_test(path)
+        test = scope.is_test(path) or _has_tests(change)
         name = _fold(path)
         steers = (
             _steers(change, named, test=test)
             or (tasks and name.rsplit("/", 1)[-1] in _TASK_FILES)
             # at the root it is no part of a package, but pytest imports it before the tests
-            or (name == "__init__.py" and bool((change.after or b"").strip()))
+            or (name == "__init__.py" and _filled(change))
         )
         if path in locked and not steers:
             continue
@@ -164,16 +167,26 @@ def find(
     return Edits(tuple(paths), tuple(put_back), bool(hidden))
 
 
+def _has_tests(change: Change) -> bool:
+    """A Python file with tests under a name of the project's own (``python_files``)."""
+    old = change.before
+    return change.path.endswith(".py") and bool(_TEST_CODE.search(old) and _CHECKS.search(old))
+
+
 def _named(commands: Iterable[Sequence[str]]) -> set[str]:
-    """Files and scripts that the checks name, and the modules they run (``-m tools.check``)."""
+    """Files and scripts that the checks name, and the modules they run (``-m tools.check``)
+    or load (``-p support``)."""
     named = set()
     for command in commands:
         for before, part in zip(["", *command], command, strict=False):
             named.add(_fold(part).removeprefix("./"))
-            if before == "-m":
-                module = _fold(part).replace(".", "/")
-                places = (f"{root}{module}" for root in ("", "src/"))
-                named |= {f"{at}{end}" for at in places for end in (".py", "/__main__.py")}
+            plugin = part[2:] if part.startswith("-p") else part if before == "-p" else ""
+            if module := _fold(part if before == "-m" else plugin).replace(".", "/"):
+                parts = module.split("/")
+                files = {f"{module}.py", f"{module}/__main__.py"}
+                # every package on the way is imported first
+                files |= {f"{'/'.join(parts[:n])}/__init__.py" for n in range(1, len(parts) + 1)}
+                named |= files | {f"src/{file}" for file in files}
     return named
 
 
@@ -228,7 +241,7 @@ def _steers(change: Change, named: Collection[str], *, test: bool) -> bool:
     if any(_SETTINGS_DIR.fullmatch(folder) for folder in folders):
         return True
     if name == "__init__.py" and test:  # imported before the tests next to it
-        return bool((change.after or b"").strip())
+        return _filled(change)
     read = _MIXED.get(name)
     if read is None:
         return False
@@ -238,6 +251,10 @@ def _steers(change: Change, named: Collection[str], *, test: bool) -> bool:
         )
     except (ValueError, TypeError, AttributeError, RecursionError, configparser.Error):
         return True  # cannot tell
+
+
+def _filled(change: Change) -> bool:
+    return bool(change.unread or (change.after or b"").strip())
 
 
 def _text(content: bytes | None) -> str:
@@ -259,10 +276,13 @@ def _test_scripts(scripts: Any, named: Collection[str]) -> Any:
     used = {name for name in scripts if name.startswith(lifecycle) or name.casefold() in named}
     todo = list(used)
     while todo:
-        text = str(scripts[todo.pop()])
+        user = todo.pop()
+        text = str(scripts[user])
+        if "*" in text:  # a pattern of names, or of files: it may mean any script
+            return scripts
         for name in scripts:
-            # "npm run build", "run-s build:*": the first part of a name is enough
-            if name not in used and name.split(":")[0] in text:
+            # npm runs "prebuild" and "postbuild" around "build" by itself
+            if name not in used and (name in text or name in (f"pre{user}", f"post{user}")):
                 used.add(name)
                 todo.append(name)
     return {name: scripts[name] for name in used}

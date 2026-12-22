@@ -28,8 +28,8 @@ All notable changes to this project are documented here. The format follows
 - pytest is started so that the project cannot stand in for it, and its results are counted in a
   file, not read from its output. unittest, Go and Cargo have to show a test that ran: exit
   code 0 from ignored tests only does not count. Neither does Maven with skipped tests. `refactor` needs at least one test that ran before it starts.
-- Tokens and private keys of a known form are removed from the output of tests before it goes
-  into the log, to a critic or to another worker.
+- Tokens, private keys and random text assigned to a password or a key are removed from the
+  output of tests before it goes into the log, to a critic or to another worker.
 - A run stops if its worktree was replaced by a link to another folder, and temporary copies
   get a name of their own, so nothing else next to the worktrees is ever deleted.
 - With `critic = "on-failure"` the run says so when nobody asked the critic about a repair.

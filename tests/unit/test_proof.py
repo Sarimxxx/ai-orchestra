@@ -201,7 +201,8 @@ def test_code_that_ends_the_runner_is_not_a_pass(tmp_path: Path, repo: Path) -> 
     report, store = go(tmp_path, repo, worker="exit-early", commands=[pytest_cmd], handoff=False)
     store.close()
     assert report.status == "failed" and report.commit is None
-    assert "there should be tests" in report.steps[2].detail
+    assert report.verification is not None
+    assert "ended before it could finish" in report.verification.log
 
 
 def test_test_output_leaves_without_tokens(tmp_path: Path) -> None:
@@ -213,10 +214,20 @@ def test_test_output_leaves_without_tokens(tmp_path: Path) -> None:
     printed = result.log.split("$ ", 1)[1]
     assert "a1B2" not in printed and "MIIE" not in printed
     assert printed.count("[GitHub token removed]") == 2, "in the command and in its output"
+    made_up = "q8Zr2Lm9Xc4Vb7Nk1Pw6Tj3H"
+    code = f"print('DB_' + 'PASSWORD=' + {made_up[:12]!r} + {made_up[12:]!r})"
+    result = asyncio.run(verify(tmp_path, [[sys.executable, "-c", code]], timeout_s=60))
+    assert made_up not in result.log and "DB_PASSWORD=[secret removed]" in result.log
     # a token on the edge of what is kept
     code = f"print('x' * 9000 + ' ' + {token!r} + ' ' + 'y' * 19980)"
     result = asyncio.run(verify(tmp_path, [[sys.executable, "-c", code]], timeout_s=60))
     assert "D4" not in result.log
+
+
+def test_quiet_output_with_windows_line_ends(tmp_path: Path) -> None:
+    code = "import sys; sys.stdout.buffer.write(b'.x.      [100%]\\r\\n')"
+    quiet = [sys.executable, "-c", code, "pytest"]
+    assert asyncio.run(verify(tmp_path, [quiet], timeout_s=60)).proven
 
 
 def test_no_commands_is_not_a_pass(tmp_path: Path) -> None:

@@ -249,6 +249,15 @@ def test_call_timeout_cancels_wait(host: Host) -> None:
     assert host.decider.questions() == []
 
 
+def test_a_run_cancelled_elsewhere_is_not_a_failure(host: Host) -> None:
+    async def work(_ctx: Context) -> dict[str, Any]:
+        return {"ok": False, "type": "run", "status": "cancelled"}
+
+    op_id = host.submit("run", "x", work)
+    wait_for(lambda: host.operation(op_id).status != "running")
+    assert host.operation(op_id).status == "cancelled"
+
+
 def test_a_change_that_must_finish_survives_the_timeout(host: Host) -> None:
     done = []
 

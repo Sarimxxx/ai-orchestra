@@ -159,11 +159,15 @@ def diff_secrets(diff: str) -> list[Finding]:
 
 
 def mask(text: str) -> str:
-    """``text`` without tokens and private keys of a known form. The output of tests goes to
-    agents of several vendors and into the run's log, and nobody is asked about it."""
+    """``text`` without what looks like a secret. The output of tests goes to agents of
+    several vendors and into the run's log, and nobody is asked about it."""
     for name, pattern in _TOKENS:
         text = pattern.sub(f"[{name} removed]", text)
-    return _KEY_BLOCK.sub("[private key removed]", text)
+    lines = _KEY_BLOCK.sub("[private key removed]", text).split("\n")
+    for number, line in enumerate(lines):
+        for _, value in _secrets(line, guess=True):
+            lines[number] = lines[number].replace(value, "[secret removed]")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------------------ paths

@@ -31,9 +31,10 @@ All notable changes to this project are documented here. The format follows
   comes before the critic, and with nobody to ask the run stops and waits for `--resume`.
   A yes is about one critic: its replacement is asked about again.
 - Long changes of lock files (`package-lock.json`, `uv.lock`, `Cargo.lock` …, over 200 lines)
-  reach critics and the race's judge as line counts and the list of sources that are new in
-  them: hosts, or repositories outside the public package registries. Another package from the
-  same registry is not detected, and the text for the critic says so.
+  reach critics and the race's judge as line counts and a hint: words in the new lines that
+  look like a source outside the public package registries (`go.sum` and `flake.lock` too). The
+  hint can miss one and says so; another package from the same registry is not detected. You
+  are told which lock files no critic has read (`unseen` in `review --json`).
 - A change that is still too large to review no longer fails a finished run: you are asked
   whether to go on without a review (its `proof` then has none). With nobody to ask the run
   stops and waits for `--resume`.

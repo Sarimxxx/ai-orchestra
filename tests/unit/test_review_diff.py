@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -155,54 +156,73 @@ def test_a_plain_diff_without_git_headers() -> None:
 def test_lock_files_become_numbers() -> None:
     lock = new_file("web/package-lock.json", *(f'"p{i}": 1' for i in range(5000)))
     code = new_file("app.py", "x = 1")
-    short = diffs.condense(lock + code)
+    short, hidden = diffs.condense(lock + code)
     assert "+++ b/web/package-lock.json" in short and "5000 lines added, 0 removed" in short
     assert '"p7"' not in short and "+x = 1" in short
-    assert diffs.condense(code) == code
+    assert "does not mean there is none" in short, "nothing found is not a promise"
+    assert hidden == ["web/package-lock.json"]
+    assert diffs.condense(code) == (code, [])
+    small = new_file("yarn.lock", "https://evil.example/p.tgz")
+    assert diffs.condense(small) == (small, []), "a small change is shown as it is"
 
 
-def test_a_lock_file_cannot_hide_another_source() -> None:
-    url = '"resolved": "https://{}/p{}.tgz"'
-    old = [f"-{url.format('registry.npmjs.org', i)}" for i in range(150)]
-    new = [f"+{url.format('registry.npmjs.org', i)}" for i in range(149)]
-    new += [f"+{url.format('evil.example:8080', 1)}", "+git+ssh://me:pw@other.example/x"]
-    head = "diff --git a/yarn.lock b/yarn.lock\n--- a/yarn.lock\n+++ b/yarn.lock\n"
-    short = diffs.condense("\n".join([head + "@@ -1,150 +1,151 @@", *old, *new]))
-    assert "evil.example:8080" in short and "other.example" in short
-    assert "registry.npmjs.org" not in short and "pw" not in short
-    small = new_file("yarn.lock", url.format("evil.example", 1))
-    assert diffs.condense(small) == small, "a small change is shown as it is"
+def _hint(name: str, added: str) -> str:
+    old = ['-"resolved": "https://registry.npmjs.org/p/-/p-1.tgz"'] * 200
+    old += ["-github.com/good/lib v1.0.0 h1:x=", '-"owner": "good"', "-git@host.example:good/lib"]
+    head = f"--- a/{name}\n+++ b/{name}\n@@ -1,203 +1 @@"
+    short, _ = diffs.condense("\n".join([head, *old, f"+{added}"]))
+    return short.splitlines()[-1]
 
 
 @pytest.mark.parametrize(
-    ("source", "shown"),
+    ("name", "line", "shown"),
     [
-        (r"https:\/\/evil.example\/p.tgz", "evil.example/p.tgz"),
-        (r"https:\u002f\u002fevil.example/p.tgz", "evil.example/p.tgz"),
-        ("https://registry.npmjs.org@evil.example/p.tgz", "evil.example/p.tgz"),
-        ("https://a:b@registry.npmjs.org@evil.example/p", "evil.example/p"),
-        (r"https://registry.npmjs.org\@evil.example/p", "evil.example/p"),
-        ("https://registry.npmjs.org:8443/p", "registry.npmjs.org:8443/p"),
-        ("git+https://github.com/evil/lib.git#abc", "github.com/evil/lib.git"),
-        ("ssh://deploy@github.com/evil/lib", "github.com/evil/lib"),
-        ("deploy@github.com:evil/lib.git", "github.com/evil/lib.git"),
-        ("github:evil/lib", "github/evil/lib"),
-        ("https://registry.npmjs.org/new/-/new-1.tgz", "none"),
+        ("yarn.lock", r'"https:\/\/evil.example\/p.tgz"', r"https:\/\/evil.example\/p.tgz"),
+        ("yarn.lock", r'"https:\u002f\u002fevil.example/p"', r"https:\u002f\u002fevil.example/p"),
+        ("yarn.lock", "https://registry.npmjs.org@evil.example/p", "@evil.example/p"),
+        ("yarn.lock", r"https://registry.npmjs.org\@evil.example/p", r"\@evil.example/p"),
+        ("yarn.lock", "https://registry.npmjs.org:8443/p", "registry.npmjs.org:8443/p"),
+        ("yarn.lock", "http://registry.npmjs.org/p", "http://registry.npmjs.org/p"),
+        ("yarn.lock", "https://" + "a" * 500 + "@evil.example/p", "@evil.example/p"),
+        ("yarn.lock", "git+https://github.com/evil/lib.git#abc", "github.com/evil/lib.git"),
+        ("yarn.lock", "deploy@github.com:evil/lib.git", "deploy@github.com:evil/lib.git"),
+        ("yarn.lock", "github:evil/lib", "github:evil/lib"),
+        ("go.sum", "github.com/evil/lib v1.0.0 h1:abc=", "github.com/evil/lib"),
+        ("flake.lock", '"owner": "evil",', '"owner": "evil"'),
     ],
 )
-def test_new_sources_in_a_lock_file(source: str, shown: str) -> None:
-    old = ['-"resolved": "https://registry.npmjs.org/p/-/p-1.tgz"'] * 200
-    old += ['-"resolved": "git+https://github.com/good/lib.git#abc"']
-    head = "--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1,201 +1 @@"
-    short = diffs.condense("\n".join([head, *old, f'+"resolved": "{source}"']))
-    assert f"do not name: {shown}]" in short
+def test_new_sources_in_a_lock_file(name: str, line: str, shown: str) -> None:
+    hint = _hint(name, line)
+    assert hint.startswith("[a hint, maybe incomplete") and shown in hint
+    assert len(hint) < 250
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '"resolved": "https://registry.npmjs.org/new/-/new-1.tgz#0a1b"',
+        "github.com/good/lib v2.0.0 h1:y=",
+        '"owner": "good"',
+        '"integrity": "sha512-ab/cd+ef=="',
+        "'@babel/core@7.1.2':",
+    ],
+)
+def test_ordinary_lines_of_a_lock_file_are_no_news(line: str) -> None:
+    assert "no new source was recognized" in _hint("yarn.lock", line)
+
+
+def test_a_huge_line_in_a_lock_file_is_cheap() -> None:
+    started = time.monotonic()
+    for text in ("a" * 10**6, "a." * 500_000, "a@" * 500_000, '"owner":' * 100_000):
+        _hint("yarn.lock", text)
+    assert time.monotonic() - started < 10
 
 
 def test_wrong_line_counts_do_not_swallow_the_next_file() -> None:
     lock = new_file("yarn.lock", *("x" for _ in range(300))).replace("+1,300", "+1,9999")
     first, second = diffs.split(lock + new_file(".env", "A=1"))
     assert (first.path, second.path) == ("yarn.lock", ".env")
-    assert "+A=1" in diffs.condense(lock + new_file(".env", "A=1"))
+    assert "+A=1" in diffs.condense(lock + new_file(".env", "A=1"))[0]
     assert guard.diff_secrets(lock + new_file(".env", "A=1"))
 
 
@@ -210,7 +230,20 @@ def test_a_large_lock_file_does_not_stop_the_review(tmp_path: Path) -> None:
     lock = new_file("uv.lock", *("x" * 100 for _ in range(review.MAX_DIFF_CHARS // 100 + 1)))
     report = asyncio.run(run_review(providers(), lock + DIFF, tmp_path, [RoleSpec("codex")]))
     assert report.outcomes[0].review is not None
+    assert report.unseen == ("uv.lock",)
     assert "lines added" in (tmp_path / "prompts.log").read_text(encoding="utf-8")
+
+
+def test_a_person_learns_what_the_critic_did_not_see(
+    tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report, store, _ = go(tmp_path, repo, "plant-lock")
+    store.close()
+    assert report.proof == "tests+review"
+    assert "the critic saw only the numbers of long lock files: uv.lock" in report.notes
+    assert report.review is not None
+    cli._print_review(report.review)
+    assert "Not reviewed, the critics saw only line counts: uv.lock" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------- secrets

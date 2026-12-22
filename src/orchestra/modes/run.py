@@ -1330,6 +1330,9 @@ class RunEngine:
             report.notes.append("the checks fail without this change too: they prove nothing")
         if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
             report.notes.append("the code changed after the checks passed: they do not count")
+        if "review" in proof and ctx.review is not None and ctx.review.unseen:
+            unseen = _names(ctx.review.unseen)
+            report.notes.append(f"the critic saw only the numbers of long lock files: {unseen}")
         critic = f"critic {ctx.roles.get('critic')}" if "review" in proof else "not reviewed"
         message = (
             f"orchestra {report.mode}: {ctx.task.strip().splitlines()[0][:72]}\n\n"

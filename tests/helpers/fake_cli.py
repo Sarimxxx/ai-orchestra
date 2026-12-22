@@ -25,6 +25,7 @@ FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "cli"
 PLANTS = {
     "plant-ci": (".github/workflows/ci.yml", "on: push\n"),
     "plant-secret": ("config.py", "KEY = 'AKIA" + "Q7RT2MXNB4WZ5KVJ'\n"),  # made up
+    "plant-lock": ("uv.lock", "x\n" * 300),
     "plant-hook": (".husky/pre-commit", '#!/bin/sh\ntouch "$PWD/../hook-ran"\n'),
     "plant-index-hook": (".husky/post-index-change", '#!/bin/sh\ntouch "$PWD/../hook-ran"\n'),
 }

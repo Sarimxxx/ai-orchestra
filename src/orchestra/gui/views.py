@@ -180,4 +180,5 @@ def review(outcome: ReviewOutcome) -> Json:
             }
             for item in report.findings
         ],
+        "unseen": [text(path) for path in report.unseen],
     }

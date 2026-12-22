@@ -25,6 +25,7 @@ from orchestra import (
     cleanup,
     escalate,
     estimate,
+    guard,
     hints,
     history,
     i18n,
@@ -811,6 +812,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
                     {**item.finding.model_dump(), "critics": list(item.critics)}
                     for item in report.findings
                 ],
+                "unseen": list(report.unseen),
             }
         )
     else:
@@ -830,6 +832,8 @@ def _print_review(report: ReviewReport) -> None:
             _hint(hints.for_result(outcome.result))
         else:
             print(f"[{outcome.critic}] {outcome.review.verdict}: {outcome.review.summary}")
+    if report.unseen:
+        print(i18n.t("lock_files_unseen", names=", ".join(map(guard.visible, report.unseen))))
     if not report.findings:
         print("\nNo findings.")
         return

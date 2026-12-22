@@ -144,6 +144,10 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "ru": "ни один тест не запускался, код ни разу не выполнялся: добавьте тесты "
         "или задайте [verify] commands в своём файле настроек",
     },
+    "lock_files_unseen": {
+        "en": "Not reviewed, the critics saw only line counts: {names}",
+        "ru": "Не проверено, критики видели только число строк: {names}",
+    },
     "hint_unproven": {
         "en": "nothing checked this result: read the whole diff before you merge it",
         "ru": "этот результат никто не проверил: прочитайте весь diff, прежде чем вливать",

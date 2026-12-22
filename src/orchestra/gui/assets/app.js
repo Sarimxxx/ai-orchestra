@@ -22,6 +22,7 @@ const I18N = {
     proof_both: "Checked by tests and by a critic of another vendor",
     proof_tests: "Checked by tests; no review",
     proof_review: "Reviewed by a critic of another vendor; no test backs it",
+    unseen: "Not reviewed, the critic saw only line counts: {names}",
     proof_none: "Nothing checked this result: no test ran and no critic reviewed it",
     merge_unproven: "Nothing checked this result, or there is no record of it.\nRead the diff first. Merge {branch} anyway?",
     merge_anyway: "Merge unchecked work",
@@ -53,6 +54,7 @@ const I18N = {
     proof_both: "Проверено тестами и критиком другого вендора",
     proof_tests: "Проверено тестами, ревью не было",
     proof_review: "Проверено критиком другого вендора, но не тестами",
+    unseen: "Не проверено, критик видел только число строк: {names}",
     proof_none: "Результат никто не проверил: тесты не запускались, ревью не было",
     merge_unproven: "Этот результат никто не проверил, или записи о проверке нет.\nСначала прочитайте diff. Всё равно влить {branch}?",
     merge_anyway: "Влить непроверенное",
@@ -318,6 +320,7 @@ function showResult(box, op) {
       box.append(el("div", { class: "section-title", text: c.role + (c.verdict ? " — " + c.verdict : "") }),
         el("pre", { class: "text", text: c.summary || c.error || "" }));
     }
+    if (r.unseen && r.unseen.length) box.append(el("div", { class: "text", text: "⚠ " + t("unseen", { names: r.unseen.join(", ") }) }));
     const found = findingsView(r.findings);
     if (found) box.append(found);
   } else if (r.type === "run") {

@@ -41,25 +41,22 @@ LOCK_FILES = frozenset(
 )
 #: Changed lines of a lock file that are still shown as they are.
 LOCK_LINES = 200
-#: Public registries: one host serves everybody's packages, so only the host is compared.
-_REGISTRIES = frozenset(
-    {
-        "crates.io",
-        "files.pythonhosted.org",
-        "index.crates.io",
-        "proxy.golang.org",
-        "pypi.org",
-        "registry.npmjs.org",
-        "registry.yarnpkg.com",
-        "rubygems.org",
-        "static.crates.io",
-    }
+#: A package from a public registry, in the plain form package managers write. Only an exact
+#: match is left out of the hint: an address written in any other way is shown as it is, so
+#: nothing here depends on reading a URL the way a package manager does.
+_REGISTRY = re.compile(
+    r"https://(?:crates\.io|files\.pythonhosted\.org|index\.crates\.io|proxy\.golang\.org"
+    r"|pypi\.org|registry\.npmjs\.org|registry\.yarnpkg\.com|rubygems\.org|static\.crates\.io)"
+    r"/[\w.@%/+~-]*(?:#[\w.=+/-]*)?"
 )
 # No pattern starts with a repeated part: a line of a million letters must stay cheap.
-_URL = re.compile(r"://([^\s\"'/?#]+)([^\s\"'?#]*)")
-_SCP = re.compile(r"@([\w-]+(?:\.[\w-]+)+):([\w.~/-]+)")
-_SHORT = re.compile(r"\b(github|gitlab|bitbucket|gist):([\w.-]+(?:/[\w.-]+)?)", re.IGNORECASE)
-_ESCAPE = re.compile(r"\\u([0-9a-f]{4})", re.IGNORECASE)
+_WORD = re.compile(r"[^\s\"'`,;<>(){}\[\]]+")
+#: ``go.sum`` and scp-like names (``git@host.example:me/lib``), and ``github:me/lib``.
+_HOST = re.compile(
+    r"(?:[^\s@/]*@)?[\w-]+(?:\.[\w-]+)*\.[a-z][\w-]*[:/]|[a-z]+:[\w.-]+/", re.IGNORECASE
+)
+#: ``flake.lock`` names a repository in two fields.
+_FIELD = re.compile(r"\"(?:owner|repo|host)\"\s*:\s*\"[^\"]*\"")
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -164,37 +161,46 @@ def _stray(current: FileDiff, line: str) -> None:
         current.after.append(new)
 
 
-def condense(diff: str) -> str:
-    """``diff`` with long changes of lock files replaced by their numbers and by the sources
-    that are new in them: a package from another place is what a reviewer must notice."""
-    parts = []
+def condense(diff: str) -> tuple[str, list[str]]:
+    """``diff`` with long changes of lock files replaced by their numbers and a hint about the
+    sources that are new in them, and the paths of these files: nobody reviewed them, and a
+    person should know that."""
+    parts, hidden = [], []
     for item in split(diff):
         body = item.body
         long = len(item.added) + item.removed > LOCK_LINES
         if long and item.name.casefold() in LOCK_FILES:
+            hidden.append(item.path)
             body = [
                 f"[lock file: {len(item.added)} lines added, {item.removed} removed; not shown "
                 "here and not checked for other packages from the same registry: open the file]",
-                f"[sources in the new lines that the old ones do not name: {_new_sources(item)}]",
+                _hint(item),
             ]
         parts += [*item.head, *body]
-    return "\n".join(parts)
+    return "\n".join(parts), hidden
 
 
-def _new_sources(item: FileDiff) -> str:
+def _hint(item: FileDiff) -> str:
     old = {source for line in item.before for source in _sources(line)}
     new = {source for _, line in item.added for source in _sources(line)}
-    found = sorted(source[:120] for source in new - old)
+    found = sorted(new - old)
+    if not found:
+        return "[no new source was recognized; that does not mean there is none]"
     more = f" and {len(found) - 30} more" if len(found) > 30 else ""
-    return (", ".join(found[:30]) or "none") + more
+    listed = ", ".join(map(_short, found[:30])) + more
+    return f"[a hint, maybe incomplete: sources that only the new lines name: {listed}]"
+
+
+def _short(source: str) -> str:
+    """Both ends stay: what comes before an "@" is a login, however long it is."""
+    return source if len(source) <= 120 else f"{source[:60]}…{source[-60:]}"
 
 
 def _sources(line: str) -> Iterator[str]:
-    """Where a line of a lock file takes packages from: a registry's host, or a host with the
-    first two parts of the path, because anybody can have a repository on the same host."""
-    line = _ESCAPE.sub(lambda match: chr(int(match[1], 16)), line).replace("\\/", "/")
-    for host, path in (*_URL.findall(line), *_SCP.findall(line), *_SHORT.findall(line)):
-        # what comes before the last "@" is a login, however much it looks like a host
-        name = host.rpartition("@")[2].casefold()
-        parts = [part for part in path.split("/") if part][:2]
-        yield name if name in _REGISTRIES else "/".join([name, *parts])
+    """The words of a lock file's line that look like the place a package comes from."""
+    yield from _FIELD.findall(line)
+    for word in _WORD.findall(line):
+        # a backslash hides characters (JSON escapes), so such a word is shown too
+        address = "://" in word or "\\" in word or _HOST.match(word)
+        if address and not _REGISTRY.fullmatch(word):
+            yield word

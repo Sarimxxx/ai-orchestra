@@ -54,6 +54,8 @@ class MergedFinding:
 class ReviewReport:
     outcomes: tuple[CriticOutcome, ...]
     findings: tuple[MergedFinding, ...]
+    #: Long lock files: the critics saw only their numbers (:func:`orchestra.diffs.condense`).
+    unseen: tuple[str, ...] = ()
 
     def worst_rank(self) -> int | None:
         ranks = [SEVERITY_RANK[item.finding.severity] for item in self.findings]
@@ -99,7 +101,7 @@ async def run_review(
 ) -> ReviewReport:
     if not diff.strip():
         raise OrchestraError("the diff is empty; nothing to review")
-    diff = condense(diff)
+    diff, unseen = condense(diff)
     if len(diff) > MAX_DIFF_CHARS:
         raise DiffTooLargeError(
             f"the diff has {len(diff):,} characters (limit {MAX_DIFF_CHARS:,}); "
@@ -121,7 +123,7 @@ async def run_review(
         return CriticOutcome(critic, result, review)
 
     outcomes = tuple(await asyncio.gather(*(one(critic) for critic in critics)))
-    return ReviewReport(outcomes, merge_findings(outcomes))
+    return ReviewReport(outcomes, merge_findings(outcomes), tuple(unseen))
 
 
 def merge_findings(outcomes: Sequence[CriticOutcome]) -> tuple[MergedFinding, ...]:

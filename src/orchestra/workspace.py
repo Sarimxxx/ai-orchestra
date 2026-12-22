@@ -30,7 +30,7 @@ from orchestra.core.process import (
     run_process,
 )
 from orchestra.core.resolve import resolve_executable
-from orchestra.guard import Change
+from orchestra.guard import Change, visible
 
 MAX_LOG_CHARS = 20_000
 #: Build/test by-products never committed, even in repositories without a .gitignore.
@@ -329,6 +329,8 @@ async def tree_changes(workspace: Workspace, tree: str) -> list[Change]:
         (*meta.lstrip(":").split()[:4], path)
         for meta, path in zip(fields[::2], fields[1::2], strict=False)
     ]
+    # before the content goes to a critic or a commit: is it the worktree's own?
+    _refuse_links(workspace, [path for *_, new, path in entries if new.strip("0")])
     blobs = [
         blob
         for old_mode, new_mode, old, new, _ in entries
@@ -361,8 +363,19 @@ async def tree_entries(workspace: Workspace, tree: str) -> dict[str, str]:
     return {path: meta for meta, path in pairs}
 
 
+def _refuse_links(workspace: Workspace, paths: Sequence[str]) -> None:
+    """Stop if a folder above one of ``paths`` leads out of the worktree. For git a Windows
+    junction is an ordinary folder: it would read, overwrite and delete the files behind it."""
+    root = workspace.path.resolve()
+    for folder in {(root / path).parent for path in paths}:
+        if not folder.resolve().is_relative_to(root):
+            shown = visible(folder.relative_to(root).as_posix())
+            raise OrchestraError(f"the folder {shown} leads out of the worktree; stopped")
+
+
 async def undo(workspace: Workspace, paths: Sequence[str]) -> None:
     """Put ``paths`` back as they were at the run's base; files it did not have go."""
+    _refuse_links(workspace, paths)
     if paths:
         await _wt_run(
             workspace,
@@ -381,10 +394,7 @@ async def put_back(workspace: Workspace, tree: str, paths: Sequence[str]) -> Non
     content is compared, so a file that cannot be put back stops the run."""
     if not paths:
         return
-    root = workspace.path.resolve()
-    for path in paths:  # a folder replaced by a link: never write outside the worktree
-        if not (root / path).parent.resolve().is_relative_to(root):
-            raise OrchestraError(f"{path} leads out of the worktree; nothing was written")
+    _refuse_links(workspace, paths)
     with tempfile.TemporaryDirectory(prefix="orchestra-index-") as folder:
         env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
         await _wt_run(workspace, "read-tree", tree, env=env)

@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows
   commit; with nobody to ask the run stops and waits for `--resume`.
 - `docs` mode runs the verification commands. If they fail without the change too, there are no
   repair rounds and the run can finish, but its `proof` has no tests.
+- A folder in the worktree that leads out of it (a Windows junction, which git follows) stops
+  the run: files behind it are not shown to a critic, committed, overwritten or deleted.
 - Repair rounds of `test` and `docs` modes ask for tests or documentation, not for an
   implementation.
 

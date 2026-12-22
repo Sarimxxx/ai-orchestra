@@ -42,7 +42,27 @@ _TEST_CLASS = re.compile(
 #: .NET keeps tests in a project of their own: ``App.Tests/``.
 _TEST_PROJECT = re.compile(r".+[._-]tests?")
 
+#: In these folders text, pages, pictures and data count too, but not code or settings:
+#: ``docs/conf.py`` and ``docs/package.json`` run when the documentation is built.
 _DOC_DIRS = frozenset({"doc", "docs", "documentation"})
+_DOC_ASSETS = (
+    ".txt",
+    ".html",
+    ".css",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".csv",
+    ".puml",
+    ".mmd",
+    ".dot",
+    ".drawio",
+)
 _DOC_SUFFIXES = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".asciidoc")
 _DOC_NAMES = re.compile(
     r"(readme|changelog|changes|history|news|contributing|authors|license|licence|notice|copying"
@@ -62,7 +82,11 @@ def is_doc(path: str) -> bool:
     return (
         name.endswith(_DOC_SUFFIXES)
         or bool(_DOC_NAMES.fullmatch(name))
-        or not _DOC_DIRS.isdisjoint(folders)
+        or (
+            name.endswith(_DOC_ASSETS)
+            and not name.startswith("requirements")  # packages to install, not text
+            and not _DOC_DIRS.isdisjoint(folders)
+        )
     )
 
 

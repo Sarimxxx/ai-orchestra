@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -67,9 +68,17 @@ def test_not_test_files(path: str) -> None:
 
 
 def test_documentation_files() -> None:
-    for path in ("README.md", "LICENSE", "docs/conf.py", "a/b/guide.rst", "CHANGES.txt"):
+    for path in ("README.md", "LICENSE", "docs/img/a.png", "a/b/guide.rst", "CHANGES.txt"):
         assert scope.is_doc(path), path
-    for path in ("app.py", "requirements.txt", "CMakeLists.txt", "robots.txt", "history.py"):
+    for path in (
+        "app.py",
+        "requirements.txt",
+        "CMakeLists.txt",
+        "robots.txt",
+        "docs/conf.py",
+        "docs/package.json",
+        "docs/requirements.txt",
+    ):
         assert not scope.is_doc(path), path
 
 
@@ -118,22 +127,38 @@ def test_put_back_a_deleted_folder_and_a_folder_in_its_place(tmp_path: Path, rep
     assert test.is_file()
 
 
-def test_put_back_never_writes_through_a_link(tmp_path: Path, repo: Path) -> None:
+def _link(link: Path, target: Path) -> None:
+    if sys.platform == "win32":  # a junction needs no special right
+        command = ["cmd", "/c", "mklink", "/J", str(link), str(target)]
+        subprocess.run(command, check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_nothing_goes_through_a_link_out_of_the_worktree(tmp_path: Path, repo: Path) -> None:
     space, tree = _locked(tmp_path, repo)
-    (space.path / "tests" / "test_a.py").unlink()
-    (space.path / "tests").rmdir()
+    shutil.rmtree(space.path / "tests")
     outside = tmp_path / "outside"
     outside.mkdir()
-    link = space.path / "tests"
-    if sys.platform == "win32":  # a junction needs no special right
-        subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True
-        )
+    (outside / "test_a.py").write_text("mine", encoding="utf-8")
+    (outside / "other.py").write_text("mine", encoding="utf-8")
+    _link(space.path / "tests", outside)
+    for work in (
+        workspace.put_back(space, tree, ["tests/test_a.py"]),
+        workspace.undo(space, ["tests/test_a.py", "tests/other.py"]),
+    ):
+        with pytest.raises(OrchestraError, match="folder tests leads out of the worktree"):
+            asyncio.run(work)
+    now = asyncio.run(workspace.workspace_tree(space))
+    if sys.platform == "win32":  # git reads through a junction; a symlink is stored as one
+        with pytest.raises(OrchestraError, match="leads out of the worktree"):
+            asyncio.run(workspace.tree_changes(space, now))
     else:
-        link.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(OrchestraError, match="out of the worktree"):
-        asyncio.run(workspace.put_back(space, tree, ["tests/test_a.py"]))
-    assert list(outside.iterdir()) == []
+        assert [c.path for c in asyncio.run(workspace.tree_changes(space, now))] == ["tests"]
+    assert {p.name: p.read_text("utf-8") for p in outside.iterdir()} == {
+        "test_a.py": "mine",
+        "other.py": "mine",
+    }
 
 
 # ----------------------------------------------------------------------------- engine

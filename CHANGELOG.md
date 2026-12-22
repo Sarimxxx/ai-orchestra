@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed — phase 16: nothing hangs, the window shows the whole plan
+- A race or an escalation that ends with an unexpected error no longer stays `running`, and an
+  unexpected error in one racer or one `batch` task does not end the others.
+- A racer whose branch moved after its checks is out of the race: the result belonged to
+  another commit. The judge sees the commit that was checked.
+- In the window, Stop works before an operation has started, and a call that timed out does not
+  go on in the background. The plan card shows the details of every step.
+- A known token on a line no longer hides a new password on the same line.
+
 ### Added — phase 16: the original tests decide
 - When a change edits older tests or what steers the test runner (`conftest.py`, `pytest.ini`,
   the scripts in `package.json`, a `pytest.py` …), the checks run once more in a clean worktree:

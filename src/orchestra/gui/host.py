@@ -329,7 +329,12 @@ class Host:
 
     def call(self, coroutine: Awaitable[Any], timeout: float | None = None) -> Any:
         """Run ``coroutine`` on the loop and wait for it (for short reads only)."""
-        return self.call_soon(coroutine).result(timeout)
+        future = self.call_soon(coroutine)
+        try:
+            return future.result(timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     # ----------------------------------------------------------- operations
     def submit(self, kind: str, title: str, work: Work) -> str:
@@ -350,8 +355,11 @@ class Host:
     async def _drive(self, op: Operation, work: Work, context: Context) -> Json:
         status: OperationStatus = "error"
         try:
-            op.result = await work(context)
-            status = "failed" if op.result.get("ok") is False else "done"
+            if op.cancel_asked:  # the click can arrive before begin creates the task
+                status = "cancelled"
+            else:
+                op.result = await work(context)
+                status = "failed" if op.result.get("ok") is False else "done"
         except asyncio.CancelledError:
             status = "cancelled"
         except OrchestraError as exc:

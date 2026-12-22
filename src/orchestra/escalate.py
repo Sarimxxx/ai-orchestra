@@ -164,7 +164,10 @@ def _record(engine: RunEngine, ladder_id: int, rung: Rung) -> None:
 
 
 def _stops(engine: RunEngine, report: EscalationReport, rung: Rung, emit: Emit) -> bool:
-    """Whether a rung that did not pass ends the ladder instead of handing it up."""
+    """Whether this rung ends the ladder."""
+    if rung.passed:
+        emit(f"escalate: {rung.tier} passed")
+        return True
     if engine.store.cancel_requested(report.escalation_id or 0):
         report.cancelled = True
         report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
@@ -219,46 +222,52 @@ async def run_escalation(
 
     store = engine.store
     report.escalation_id = ladder_id = engine.open_run(f"escalate:{mode_name}")
-    for key, value in (("mode", mode_name), ("task", task), ("cwd", str(cwd)), ("start", start)):
-        store.set_meta(ladder_id, key, value)
+    try:
+        for key, value in (
+            ("mode", mode_name),
+            ("task", task),
+            ("cwd", str(cwd)),
+            ("start", start),
+        ):
+            store.set_meta(ladder_id, key, value)
 
-    if "plan" in mode.steps and not await _shared_plan(engine, report, mode, cwd, emit):
+        if "plan" in mode.steps and not await _shared_plan(engine, report, mode, cwd, emit):
+            engine.finish(ladder_id, report.status)
+            return report
+
+        hint = ""
+        for tier in tiers:
+            if store.cancel_requested(ladder_id):  # audit R10: no new rung after a cancel
+                report.cancelled = True
+                report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
+                break
+            rung = Rung(tier)
+            report.rungs.append(rung)
+            if not await next_worker(rung):
+                store.set_meta(ladder_id, f"rung.{tier}", f"skipped: {rung.skipped}"[:2000])
+                continue
+            emit(f"escalate: {tier} → {rung.worker} …")
+            try:
+                # The ladder changes the agent itself: no handoff inside a rung.
+                rung.report = await engine.run(
+                    mode_name,
+                    task,
+                    cwd,
+                    worker=rung.worker,
+                    plan=report.plan,
+                    hint=hint,
+                    handoff=False,
+                    parent=ladder_id,
+                )
+            except OrchestraError as exc:
+                rung.error = str(exc)
+            _record(engine, ladder_id, rung)
+            if _stops(engine, report, rung, emit):
+                break
+            emit(f"escalate: {tier} failed — {headline(rung)}")
+            hint = failure_log(rung)
         engine.finish(ladder_id, report.status)
-        return report
-
-    hint = ""
-    for tier in tiers:
-        if store.cancel_requested(ladder_id):  # audit R10: no new rung after a cancel
-            report.cancelled = True
-            report.notes.append("cancelled by 'orchestra cancel'; no higher tier was tried")
-            break
-        rung = Rung(tier)
-        report.rungs.append(rung)
-        if not await next_worker(rung):
-            store.set_meta(ladder_id, f"rung.{tier}", f"skipped: {rung.skipped}"[:2000])
-            continue
-        emit(f"escalate: {tier} → {rung.worker} …")
-        try:
-            # The ladder changes the agent itself: no handoff inside a rung.
-            rung.report = await engine.run(
-                mode_name,
-                task,
-                cwd,
-                worker=rung.worker,
-                plan=report.plan,
-                hint=hint,
-                handoff=False,
-                parent=ladder_id,
-            )
-        except OrchestraError as exc:
-            rung.error = str(exc)
-        _record(engine, ladder_id, rung)
-        if rung.passed:
-            emit(f"escalate: {tier} passed")
-            break
-        if _stops(engine, report, rung, emit):
-            break
-        emit(f"escalate: {tier} failed — {headline(rung)}")
-        hint = failure_log(rung)
-    engine.finish(ladder_id, report.status)
+    except Exception:
+        engine._close_if_open(ladder_id)
+        raise
     return report

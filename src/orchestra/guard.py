@@ -451,18 +451,22 @@ def _secrets(line: str, *, guess: bool) -> Iterator[tuple[str, str]]:
     """Kind and text of every secret in ``line``; ``guess`` adds assignments of random text."""
     if not _HINT.search(line):
         return
-    known = False
+    seen: set[str] = set()
     for name, pattern in _TOKENS:
         for match in pattern.finditer(line):
-            if _entropy(match[0]) >= 3 and not match[0].endswith("EXAMPLE"):
-                known = True
-                yield name, match[0]
-    if known or not guess:
+            value = match[0]
+            if value not in seen and _entropy(value) >= 3 and not value.endswith("EXAMPLE"):
+                seen.add(value)
+                yield name, value
+    if not guess:
         return
     for match in _ASSIGNED.finditer(line):
         value = match[1] or match[2] or match[3]
+        if value in seen:
+            continue
         random = re.search(r"\d", value) and re.search(r"[A-Za-z]", value) and _entropy(value) > 3.5
         if random and not _PLACEHOLDER.search(value):
+            seen.add(value)
             yield "random text assigned to a key, token or password", value
 
 

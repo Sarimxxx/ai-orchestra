@@ -114,6 +114,13 @@ RunOne = Callable[[int, BatchTask], Awaitable[RunReport]]
 Emit = Callable[[str], None]
 
 
+def unexpected_error(exc: Exception) -> str:
+    """One line for a task or racer that crashed."""
+    name = type(exc).__name__
+    message = str(exc).strip()
+    return f"{name}: {message.splitlines()[0]}" if message else name
+
+
 async def run_batch(
     tasks: Sequence[BatchTask],
     run_one: RunOne,
@@ -149,6 +156,8 @@ async def run_batch(
                 outcome.status = "error"
             except OrchestraError as exc:
                 outcome.status, outcome.error = "error", str(exc)
+            except Exception as exc:
+                outcome.status, outcome.error = "error", unexpected_error(exc)
             else:
                 outcome.status, outcome.report = report.status, report
             emit(

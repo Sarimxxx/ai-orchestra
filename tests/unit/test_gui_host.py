@@ -105,6 +105,7 @@ def test_plan_answers(host: Host) -> None:
         future = host.call_soon(decider.approve_plan(PlanReview(3, 1, PLAN)))
         question = wait_for(decider.questions)[0]
         assert question["steps"][0]["files"] == ["app.py"]
+        assert question["steps"][0]["details"] == "return 2"
         assert question["tests"] == ["test_f"]
         assert decider.answer(question["id"], answer, note)
         decision = future.result(5)
@@ -217,6 +218,35 @@ def test_cancel_stops_an_operation_without_runs_on_the_loop(host: Host) -> None:
 def test_unknown_operation(host: Host) -> None:
     with pytest.raises(OrchestraError, match="no operation"):
         host.cancel("op99")
+
+
+def test_cancel_before_start(host: Host) -> None:
+    started = False
+
+    async def work(_ctx: Context) -> dict[str, Any]:
+        nonlocal started
+        started = True
+        return {"ok": True}
+
+    async def submit_and_cancel() -> str:
+        # Stay on the loop until both clicks arrive, before the queued work starts.
+        op_id = host.submit("ask", "q", work)
+        assert host.cancel(op_id)
+        host.cancel(op_id)
+        return op_id
+
+    op_id = host.call(submit_and_cancel(), timeout=2)
+    wait_for(lambda: host.operation(op_id).status != "running")
+    assert host.operation(op_id).status == "cancelled" and not started
+    assert not host.cancel(op_id)
+    assert [e["status"] for e in host.poll(0)["events"]] == ["running", "cancelled"]
+
+
+def test_call_timeout_cancels_wait(host: Host) -> None:
+    with pytest.raises(TimeoutError):
+        host.call(host.decider.approve_plan(PlanReview(3, 1, PLAN)), timeout=0.05)
+    host.call(asyncio.sleep(0), timeout=2)
+    assert host.decider.questions() == []
 
 
 def test_shutdown_stops_running_work() -> None:

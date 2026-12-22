@@ -83,6 +83,31 @@ def _report(task: batch.BatchTask, status: str = "done") -> RunReport:
     return RunReport(1, task.mode or "auto", task.task, status)
 
 
+def test_batch_crash_is_local() -> None:
+    async def run_one(index: int, task: batch.BatchTask) -> RunReport:
+        if index == 1:
+            raise ValueError
+        if index == 2:
+            raise RuntimeError("bad input\nmore details")
+        return _report(task)
+
+    found = asyncio.run(batch.run_batch(batch.parse_tasks("a\nb\nc"), run_one, parallel=2))
+    first, second, third = found.outcomes
+    assert first.status == "error" and first.error == "ValueError"
+    assert second.status == "error" and second.error
+    assert second.error.startswith("RuntimeError: bad input")
+    assert len(second.error.splitlines()) == 1
+    assert third.status == "done"
+
+
+def test_batch_propagates_cancellation() -> None:
+    async def cancel(index: int, task: batch.BatchTask) -> RunReport:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(batch.run_batch([batch.BatchTask("a")], cancel))
+
+
 def test_at_most_n_tasks_run_at_once_and_order_is_kept() -> None:
     tasks = [batch.BatchTask(f"t{n}") for n in range(7)]
     running, peak = 0, 0

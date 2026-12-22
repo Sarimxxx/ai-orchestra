@@ -135,6 +135,19 @@ def test_not_secrets(line: str) -> None:
     assert rules(text(line)) == []
 
 
+def test_old_token_does_not_hide_new_password() -> None:
+    token = "ghp_" + RANDOM * 2
+    old = json.dumps({"token": token})
+    line = json.dumps({"token": token, "password": RANDOM[::-1]})
+    assert rules(text(line, before=old)) == ["secret"]
+    repeated = f"{line} {line}"
+    assert list(guard._secrets(repeated, guess=False)) == [("GitHub token", token)]
+    assert list(guard._secrets(repeated, guess=True)) == [
+        ("GitHub token", token),
+        ("random text assigned to a key, token or password", RANDOM[::-1]),
+    ]
+
+
 def test_only_new_secrets_count() -> None:
     old = f"KEY = '{AWS}'\n"
     assert rules(text(old + "x = 1\n", before=old)) == []

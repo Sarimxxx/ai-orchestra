@@ -8,6 +8,7 @@ import random
 from collections.abc import MutableSequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,7 +16,7 @@ from orchestra import race
 from orchestra.cli import main
 from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.core.state import StateStore
-from orchestra.modes.run import RunEngine
+from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
 from orchestra.roles import parse_role, parse_roles
 from orchestra.routing.pools import PoolView
@@ -70,10 +71,95 @@ def _judge_prompt(repo: Path) -> str:
 
 def test_racers_must_be_two_to_four_different_vendors() -> None:
     with pytest.raises(OrchestraError, match="2 to 4"):
+        race.check_racers([])
+    with pytest.raises(OrchestraError, match="2 to 4"):
         race.check_racers(parse_roles("codex"))
     with pytest.raises(OrchestraError, match="different vendors"):
         race.check_racers(parse_roles("codex,codex:gpt-6-luna"))
     race.check_racers(parse_roles("codex,claude,agy"))
+
+
+@pytest.mark.parametrize("stage", ["pick_one", "_measure", "_decide", "_judge"])
+def test_race_closes_on_error(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    if stage == "pick_one":
+        monkeypatch.setattr(race.autoroute, stage, Mock(side_effect=NoAgentError("no planner")))
+    else:
+        monkeypatch.setattr(race, stage, AsyncMock(side_effect=ValueError("broken")))
+    with pytest.raises((NoAgentError, ValueError), match=r"no planner|broken"):
+        _race(tmp_path, repo)
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        [parent] = store.list_runs(mode_prefix="race:")
+        assert parent.status == "failed"
+
+
+def test_cancelled_race_stays_cancelled(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def cancel(engine: RunEngine, run_id: int, *args: Any) -> None:
+        engine.store.mark_cancelled(run_id)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(RunEngine, "plan_only", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        _race(tmp_path, repo)
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        [parent] = store.list_runs()
+        assert parent.status == "cancelled"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_racer_crash_is_local(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    run = RunEngine.run
+
+    async def crash(engine: RunEngine, *args: Any, **kwargs: Any) -> RunReport:
+        if kwargs["worker"] == RACERS[0]:
+            raise ValueError("broken\r\nsecond line")
+        return await run(engine, *args, **kwargs)
+
+    monkeypatch.setattr(RunEngine, "run", crash)
+    found, store = _race(tmp_path, repo, dry_run=dry_run)
+    store.close()
+    failed, other = found.entries
+    assert failed.error and failed.error.startswith("ValueError: broken")
+    assert len(failed.error.splitlines()) == 1
+    assert other.finished
+    if not dry_run:
+        assert found.winner == 1
+
+
+@pytest.mark.parametrize("case", ["moved", "deleted", "missing", "valid"])
+def test_race_requires_checked_commit(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    head = git(repo, "rev-parse", "HEAD")
+    branch = "gone" if case == "deleted" else "main"
+
+    async def run(engine: RunEngine, *args: Any, **kwargs: Any) -> RunReport:
+        if kwargs["worker"] != RACERS[0]:
+            raise OrchestraError("no other finisher")
+        run_id = engine.open_run("run:auto")
+        engine.store.set_meta(run_id, "base", head)
+        if case != "missing":
+            engine.store.set_meta(run_id, "proof.commit", "0" * 40 if case == "moved" else head)
+        engine.finish(run_id, "done")
+        return RunReport(run_id, "auto", "x", "done", branch=branch, proof="tests")
+
+    diff = AsyncMock(return_value="+change")
+    monkeypatch.setattr(RunEngine, "run", run)
+    monkeypatch.setattr(race, "branch_diff", diff)
+    found, store = _race(tmp_path, repo)
+    store.close()
+    if case == "valid":
+        assert found.winner == 0 and found.entries[0].tested
+        diff.assert_awaited_once_with(repo, head, head)
+    else:
+        assert not found.entries[0].tested and found.winner is None
+        assert any(branch in note for note in found.notes)
+        diff.assert_not_awaited()
 
 
 def test_tests_pick_the_winner(tmp_path: Path, repo: Path) -> None:

@@ -264,7 +264,7 @@ function updateOp(op) {
 function list(title, items) {
   if (!items || !items.length) return null;
   return el("div", {}, el("div", { class: "section-title", text: title }),
-    el("ul", {}, ...items.map((item) => el("li", { text: item }))));
+    el("ul", {}, ...items.map((item) => el("li", {}, item))));
 }
 
 function findingsView(findings) {
@@ -366,7 +366,9 @@ function questionCard(q) {
     const note = el("textarea", { rows: 2, placeholder: t("revise_note") });
     box.append(el("p", {}, el("strong", { text: t("plan_title") + " (#" + q.run + ", v" + q.revision + ")" })),
       el("pre", { class: "text", text: q.summary }),
-      list(t("plan_steps"), q.steps.map((s) => s.title + (s.files.length ? " [" + s.files.join(", ") + "]" : ""))) || "",
+      list(t("plan_steps"), q.steps.map((s) => el("div", { class: "text" },
+        el("strong", { text: s.title }), s.files.length ? " [" + s.files.join(", ") + "]" : "",
+        el("div", { text: s.details })))) || "",
       list(t("plan_tests"), q.tests) || "", list(t("plan_risks"), q.risks) || "", note,
       el("div", { class: "row-actions" },
         el("button", { type: "button", class: "primary", text: t("approve"), onclick: () => send("approve") }),

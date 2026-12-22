@@ -6,13 +6,14 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from orchestra import escalate
 from orchestra.cli import main
 from orchestra.core.config import Settings
-from orchestra.core.errors import OrchestraError
+from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.modes.run import RunEngine, RunReport, StepLog
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
@@ -74,6 +75,18 @@ def _climb(
 def _prompts(rung: escalate.Rung) -> str:
     assert rung.report is not None and rung.report.worktree
     return (Path(rung.report.worktree) / "prompts.log").read_text(encoding="utf-8")
+
+
+def test_ladder_closes_on_error(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pick = Mock(side_effect=NoAgentError("no planner"))
+    monkeypatch.setattr(escalate.autoroute, "pick_one", pick)
+    with pytest.raises(NoAgentError, match="no planner"):
+        _climb(tmp_path, repo)
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        [parent] = store.list_runs(mode_prefix="escalate:")
+        assert parent.status == "failed"
 
 
 def test_a_cheap_success_never_climbs(tmp_path: Path, repo: Path) -> None:

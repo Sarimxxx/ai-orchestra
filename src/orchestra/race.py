@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from orchestra import autoroute, service
+from orchestra.batch import unexpected_error
 from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.diffs import condense
 from orchestra.guard import visible
@@ -37,7 +38,7 @@ from orchestra.providers import TaskRequest
 from orchestra.roles import RoleSpec
 from orchestra.routing.router import Router, pool_of
 from orchestra.schemas import Plan, RaceVerdict, strict_json_schema
-from orchestra.workspace import branch_diff, repo_root
+from orchestra.workspace import branch_diff, git, repo_root
 
 MIN_RACERS, MAX_RACERS = 2, 4
 #: Characters of each candidate's diff shown to the judge.
@@ -132,6 +133,37 @@ def _fallback_key(entry: RaceEntry) -> tuple[int, int]:
     return entry.repairs, entry.diff_lines
 
 
+async def _race_one(
+    engine: RunEngine, report: RaceReport, cwd: Path, racer: RoleSpec, emit: Emit
+) -> RaceEntry:
+    entry = RaceEntry(racer)
+    if report.race_id is not None:
+        emit(f"race: {racer} starts")
+    try:
+        # A racer stays its own vendor: no handoff, or racers would collide.
+        result = await engine.run(
+            report.mode,
+            report.task,
+            cwd,
+            dry_run=report.race_id is None,
+            worker=racer,
+            plan=report.plan,
+            review=False,
+            handoff=False,
+            parent=report.race_id,
+        )
+        if report.race_id is not None:
+            engine.store.set_meta(result.run_id or 0, "race", str(report.race_id))
+        entry.report = result
+    except OrchestraError as exc:
+        entry.error = str(exc)
+    except Exception as exc:
+        entry.error = unexpected_error(exc)
+    if report.race_id is not None:
+        emit(f"race: {racer} {entry.report.status if entry.report else 'error'}")
+    return entry
+
+
 async def run_race(
     engine: RunEngine,
     mode_name: str,
@@ -153,91 +185,84 @@ async def run_race(
     )
     ready = _ready(router, racers, report.notes)
     repo = await repo_root(cwd)
+    store = engine.store
+
+    async def compete() -> list[RaceEntry]:
+        return list(await asyncio.gather(*(_race_one(engine, report, cwd, r, emit) for r in ready)))
 
     if dry_run:
-        outcomes = await asyncio.gather(
-            *(engine.run(mode_name, task, cwd, dry_run=True, worker=r, review=False) for r in ready)
-        )
-        report.entries = [RaceEntry(r, o) for r, o in zip(ready, outcomes, strict=True)]
+        report.entries = await compete()
         return report
 
-    store = engine.store
     report.race_id = race_id = engine.open_run(f"race:{mode_name}")
-    for key, value in (
-        ("mode", mode_name),
-        ("task", task),
-        ("cwd", str(cwd)),
-        ("racers", ",".join(map(str, ready))),
-    ):
-        store.set_meta(race_id, key, value)
-
-    if "plan" in mode.steps:
-        planner = autoroute.pick_one(router, "planner")
-        emit(f"race: plan by {planner} …")
-        report.plan, detail = await engine.plan_only(race_id, mode, task, repo, planner)
-        if report.plan is None:
-            report.cancelled = store.cancel_requested(race_id)
-            report.notes.append(f"no shared plan: {detail}")
-            engine.finish(race_id, report.status)
-            return report
-
-    async def race_one(racer: RoleSpec) -> RaceEntry:
-        entry = RaceEntry(racer)
-        emit(f"race: {racer} starts")
-        try:
-            # A racer stays its own vendor: no handoff, or racers would collide.
-            entry.report = await engine.run(
-                mode_name,
-                task,
-                cwd,
-                worker=racer,
-                plan=report.plan,
-                review=False,
-                handoff=False,
-                parent=race_id,
-            )
-        except OrchestraError as exc:
-            entry.error = str(exc)
-        else:
-            store.set_meta(entry.report.run_id or 0, "race", str(race_id))
-        emit(f"race: {racer} {entry.report.status if entry.report else 'error'}")
-        return entry
-
-    report.entries = list(await asyncio.gather(*(race_one(racer) for racer in ready)))
-    if store.cancel_requested(race_id):
-        report.cancelled = True
-        report.notes.append("cancelled by 'orchestra cancel'; no winner was picked")
-        engine.finish(race_id, report.status)
-        return report
-    for entry in report.entries:
-        await _measure(entry, repo, store.meta(entry.report.run_id or 0) if entry.report else {})
-
-    await _decide(engine, report, repo, emit, shuffle or random.SystemRandom())
-    if store.cancel_requested(race_id):  # audit R10: a cancel while the judge worked
-        report.cancelled, report.winner = True, None
-        report.notes.append("cancelled by 'orchestra cancel' while the winner was picked")
-    if report.winner is not None:
-        won = report.entries[report.winner]
-        assert won.report is not None  # noqa: S101 - only finished entries can win
+    try:
         for key, value in (
-            ("winner", str(won.report.run_id)),
-            ("winner.branch", won.report.branch or ""),
-            ("decided_by", report.decided_by or ""),
+            ("mode", mode_name),
+            ("task", task),
+            ("cwd", str(cwd)),
+            ("racers", ",".join(map(str, ready))),
         ):
             store.set_meta(race_id, key, value)
-    engine.finish(race_id, report.status)
+
+        if "plan" in mode.steps:
+            planner = autoroute.pick_one(router, "planner")
+            emit(f"race: plan by {planner} …")
+            report.plan, detail = await engine.plan_only(race_id, mode, task, repo, planner)
+            if report.plan is None:
+                report.cancelled = store.cancel_requested(race_id)
+                report.notes.append(f"no shared plan: {detail}")
+                engine.finish(race_id, report.status)
+                return report
+
+        report.entries = await compete()
+        if store.cancel_requested(race_id):
+            report.cancelled = True
+            report.notes.append("cancelled by 'orchestra cancel'; no winner was picked")
+            engine.finish(race_id, report.status)
+            return report
+        for entry in report.entries:
+            meta = store.meta(entry.report.run_id or 0) if entry.report else {}
+            note = await _measure(entry, repo, meta)
+            if note:
+                report.notes.append(note)
+
+        await _decide(engine, report, repo, emit, shuffle or random.SystemRandom())
+        if store.cancel_requested(race_id):  # audit R10: a cancel while the judge worked
+            report.cancelled, report.winner = True, None
+            report.notes.append("cancelled by 'orchestra cancel' while the winner was picked")
+        if report.winner is not None:
+            won = report.entries[report.winner]
+            assert won.report is not None  # noqa: S101 - only finished entries can win
+            for key, value in (
+                ("winner", str(won.report.run_id)),
+                ("winner.branch", won.report.branch or ""),
+                ("decided_by", report.decided_by or ""),
+            ):
+                store.set_meta(race_id, key, value)
+        engine.finish(race_id, report.status)
+    except Exception:
+        engine._close_if_open(race_id)
+        raise
     return report
 
 
-async def _measure(entry: RaceEntry, repo: Path, meta: dict[str, str]) -> None:
+async def _measure(entry: RaceEntry, repo: Path, meta: dict[str, str]) -> str | None:
     report = entry.report
     if report is None:
-        return
+        return None
     entry.repairs = sum(1 for step in report.steps if step.kind.startswith("repair-"))
+    if report.status != "done" or not report.branch:
+        return None
+    commit = meta.get("proof.commit")
+    head = await git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{report.branch}")
+    if not commit or not head.ok or head.stdout_text.strip() != commit:
+        # Even an untested diff can win by walkover.
+        return f"{report.branch} excluded: missing branch or no matching checked commit"
     entry.tested = report.proof in ("tests", "tests+review")
-    if report.status == "done" and report.branch and meta.get("base"):
-        entry.diff = await branch_diff(repo, meta["base"], report.branch)
+    if meta.get("base"):
+        entry.diff = await branch_diff(repo, meta["base"], commit)
         entry.diff_lines = _diff_lines(entry.diff)
+    return None
 
 
 async def _decide(

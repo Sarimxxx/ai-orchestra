@@ -51,6 +51,13 @@ def test_the_script_never_parses_html_or_evaluates_code() -> None:
     assert not re.search(r"\son[a-z]+=", asset("index.html"))  # no inline handlers
 
 
+def test_plan_card_includes_step_details() -> None:
+    script = asset("app.js")
+    card = script.split("function questionCard(q)", 1)[1].split("\n}", 1)[0]
+    assert "q.steps.map" in card
+    assert "s.title" in card and "s.files" in card and "s.details" in card
+
+
 def _keys(block: str) -> set[str]:
     return set(re.findall(r"(\w+): \"", block))
 

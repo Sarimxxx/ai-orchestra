@@ -93,7 +93,13 @@ def fake_edit(prompt: str, scenario: str) -> None:
         return  # claims success, changes nothing
     if scenario == "lazy-once" and "You did not change any file" not in prompt:
         return
+    if "reproduces the problem" in prompt and scenario == "repro-in-code":
+        Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
+        return
     if "reproduces the problem" in prompt:
+        if scenario == "repro-and-code":
+            Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
+            Path("helper.py").write_text("x = 1\n", encoding="utf-8")
         Path("test_repro.py").write_text(
             "import app\n\ndef test_f():\n    assert app.f() == 2\n", encoding="utf-8"
         )
@@ -101,9 +107,13 @@ def fake_edit(prompt: str, scenario: str) -> None:
     if "Add or extend automated tests" in prompt:
         body = "# later\n" if scenario == "empty-tests" else "def test_ok():\n    assert True\n"
         Path("test_extra.py").write_text(body, encoding="utf-8")
+        if scenario == "stray":
+            Path("app.py").write_text("def f():\n    return 2  # moved\n", encoding="utf-8")
         return
     if "Write or update documentation" in prompt:
         Path("NOTES.md").write_text("# notes\n", encoding="utf-8")
+        if scenario == "stray":
+            Path("app.py").write_text("def f():\n    return 2  # moved\n", encoding="utf-8")
         return
     if scenario == "delete-config":
         Path("pyproject.toml").unlink()
@@ -111,7 +121,16 @@ def fake_edit(prompt: str, scenario: str) -> None:
         for path in Path().glob("test_*.py"):
             path.unlink()
     retry = "previous attempt was rejected" in prompt
-    value = {"solve": 2, "buggy": 2 if retry else 3, "stubborn": 4 if retry else 3}.get(scenario, 2)
+    if scenario in ("weaken", "weaken-only"):
+        Path("test_repro.py").write_text("def test_f():\n    pass\n", encoding="utf-8")
+    if scenario == "weaken-only":
+        return
+    value = {
+        "solve": 2,
+        "buggy": 2 if retry else 3,
+        "stubborn": 4 if retry else 3,
+        "weaken": 2 if retry else 3,
+    }.get(scenario, 2)
     Path("app.py").write_text(f"def f():\n    return {value}\n", encoding="utf-8")
     if scenario in PLANTS:
         path, text = PLANTS[scenario]

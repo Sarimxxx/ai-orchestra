@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -177,6 +178,19 @@ def test_junk_bytes_do_not_hide_the_lines_around_them(start: bytes) -> None:
 def test_junk_in_a_text_line_does_not_hide_it() -> None:
     data = b"admin\xe2\x80\xae = 1 // " + b"\xff" * 500
     assert rules(Change("app.js", b"", data)) == ["invisible"]
+
+
+def test_junk_in_the_same_line_of_a_binary_does_not_hide_it() -> None:
+    junk = b"\xff" * 500
+    trick = b"\0\nadmin\xe2\x80\xae = 1 // " + junk
+    assert rules(Change("a.py", b"", trick, len(trick))) == ["invisible"]
+    leak = b"\0\n" + junk + f'password = "{RANDOM}"'.encode() + junk
+    assert rules(Change("a.bin", b"", leak, len(leak))) == ["secret"]
+
+
+def test_random_bytes_are_not_suspicious() -> None:
+    noise = random.Random(7).randbytes(1_000_000)
+    assert rules(Change("a.bin", b"", noise, len(noise))) == []
 
 
 def test_utf_16_without_its_mark() -> None:

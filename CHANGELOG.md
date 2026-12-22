@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 16: the reproduction is locked
+- In `fix` mode the test that reproduces the bug is locked once it is written. Every check runs
+  it as it was: edits to it are undone, and the log says so and names the git tree that keeps
+  the edit. Other files changed together with the test are undone too, so it has to fail
+  with the code as it was. If the reproduction sits inside a production file (Rust unit tests),
+  it cannot be locked, and the commit needs your yes.
+- `test` and `docs` modes, and custom modes without an `implement` step, are limited to test and
+  documentation files. A change to any other file (docstrings too) needs your yes before the
+  commit; with nobody to ask the run stops and waits for `--resume`.
+- `docs` mode runs the verification commands. If they fail without the change too, there are no
+  repair rounds and the run can finish, but its `proof` has no tests.
+- Repair rounds of `test` and `docs` modes ask for tests or documentation, not for an
+  implementation.
+
 ### Changed — phase 16: the critic sees new files, not new secrets
 - `orchestra review`, the window's Review button and the MCP tool also review files that git
   does not track yet; before, a new feature could be "nothing to review". Your index is not

@@ -9,7 +9,9 @@
 * ``RunReport.proof`` says what backs a finished run: tests, a review, both or nothing
   (ADR 0015).
 * Before the commit ``orchestra.guard`` checks the exact content: secrets, CI, git hooks,
-  agent settings and invisible characters need a person's yes, else the run stops.
+  agent settings and invisible characters need a person's yes, else the run stops. So does
+  a file outside a mode that only writes tests or documentation (``orchestra.scope``).
+* The test that reproduces a bug is locked once written: every check runs it as it was.
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
   quota pause.
 """
@@ -19,12 +21,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Coroutine, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Coroutine, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from orchestra import autoroute, guard, service
+from orchestra import autoroute, guard, scope, service
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Settings, Strategy
 from orchestra.core.errors import DiffTooLargeError, OrchestraError
@@ -67,16 +69,20 @@ from orchestra.schemas import Plan, Research, strict_json_schema
 from orchestra.workspace import (
     VerifyResult,
     Workspace,
+    base_copy,
     commit,
     create_workspace,
     detect_commands,
     has_uncommitted_changes,
     head_commit,
     hook_dirs,
+    put_back,
     repo_root,
     slugify,
     tests_vanished,
     tree_changes,
+    tree_entries,
+    undo,
     verify,
     workspace_diff,
     workspace_tree,
@@ -116,6 +122,29 @@ STEP_PROMPTS: Mapping[str, str] = {
     "tests": "Add or extend automated tests for the task. Do not change production code.",
     "docs": "Write or update documentation for the task. Do not change code behaviour.",
 }
+SCOPE_RULE = (
+    "This mode changes only {}. A change to any other file stops the run until a person accepts it."
+)
+_SCOPE_NAMES: Mapping[scope.Scope, str] = {
+    "tests": "test files (in a test folder, or named the way the test runner expects)",
+    "docs": "documentation files",
+}
+LOCKED = (
+    "These files reproduce the problem and are locked. Any edit to them is undone before the "
+    "checks run: make them pass by changing the code."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Lock:
+    """The reproduction as it was when it was written."""
+
+    tree: str
+    #: Test files: put back before every check.
+    files: tuple[str, ...]
+    #: Files with production code in them (Rust keeps unit tests there): the fix has to
+    #: change them, so they stay open and a person decides (``unlocked-test``).
+    loose: tuple[str, ...] = ()
 
 
 @dataclass
@@ -185,6 +214,10 @@ class _Context:
     blocked: bool = False
     #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
     tests_missing: bool = False
+    #: The checks fail without the change too (documentation cannot repair that).
+    failed_before: bool = False
+    #: The reproduction test, once it is written.
+    lock: _Lock | None = None
     #: A failed critic was already replaced (once per run).
     critic_replaced: bool = False
     #: The content with a possible secret and the critic a person agreed to show it to.
@@ -194,7 +227,7 @@ class _Context:
     def checks_failed(self) -> bool:
         """The checks give the worker something to fix; "no tests at all" does not."""
         check = self.verification
-        if check is None:
+        if check is None or self.failed_before:
             return False
         return self.tests_missing or not (check.passed or check.nothing_ran)
 
@@ -210,6 +243,12 @@ class _Context:
         if tests:
             return "tests+review" if review else "tests"
         return "review" if review else "none"
+
+
+def _names(paths: Sequence[str]) -> str:
+    """A few file names for a person: an agent chose them."""
+    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+    return ", ".join(guard.visible(path) for path in paths[:5]) + more
 
 
 def _answered(review: ReviewReport) -> bool:
@@ -441,6 +480,9 @@ class RunEngine:
                 if "checks" in meta
                 else await self._commands(ctx.workspace.repo, ctx.workspace.repo)
             )
+        if "repro.lock" in meta:
+            stored = json.loads(meta["repro.lock"])
+            ctx.lock = _Lock(stored["tree"], tuple(stored["files"]), tuple(stored["loose"]))
         if "plan" in meta:
             ctx.plan = Plan.model_validate_json(meta["plan"])
         report = RunReport(
@@ -647,7 +689,55 @@ class RunEngine:
             return await self._verify_step(kind, ctx)
         if kind == "review":
             return await self._review(ctx, report)
-        return await self._work(kind, ctx)
+        ok, detail = await self._work(kind, ctx)
+        if ok and kind == "repro" and ctx.workspace is not None:
+            return await self._lock_reproduction(ctx, ctx.workspace, detail)
+        return ok, detail
+
+    async def _lock_reproduction(
+        self, ctx: _Context, workspace: Workspace, detail: str
+    ) -> tuple[bool, str]:
+        """Remember the new test, so that the fix cannot weaken it.
+
+        Changes to other files are undone: the test has to fail with the code as it was."""
+        changes = await tree_changes(workspace, await workspace_tree(workspace))
+        written = [change.path for change in changes if not change.deleted]
+        files = [path for path in written if scope.is_test(path)]
+        loose: list[str] = []
+        if not files:  # an unusual layout: a new file is the test, an old one is mixed
+            old = await tree_entries(workspace, workspace.base)
+            files = [path for path in written if path not in old]
+            loose = [path for path in written if path in old]
+        extra = [change.path for change in changes if change.path not in {*files, *loose}]
+        if extra:
+            await undo(workspace, extra)
+            self._say(ctx, f"    undone, not part of the test: {_names(extra)}")
+        if not files and not loose:
+            return False, "the worker wrote no test"
+        ctx.lock = _Lock(await workspace_tree(workspace), tuple(files), tuple(loose))
+        self.store.set_meta(ctx.run_id, "repro.lock", json.dumps(asdict(ctx.lock)))
+        if files:
+            self._say(ctx, f"    locked: {_names(files)}")
+        return True, detail
+
+    async def _restore_reproduction(self, ctx: _Context, workspace: Workspace) -> None:
+        """Undo edits of the locked test. What was there stays readable in git."""
+        if ctx.lock is None or not ctx.lock.files:
+            return
+        edited = await workspace_tree(workspace)
+        changed = await self._differs(workspace, ctx.lock.tree, edited, ctx.lock.files)
+        await put_back(workspace, ctx.lock.tree, ctx.lock.files)
+        if changed:
+            self._say(
+                ctx, f"    locked test put back: {_names(changed)} (the edit: git tree {edited})"
+            )
+
+    @staticmethod
+    async def _differs(
+        workspace: Workspace, before: str, after: str, paths: Sequence[str]
+    ) -> list[str]:
+        old, new = await tree_entries(workspace, before), await tree_entries(workspace, after)
+        return [path for path in paths if old.get(path) != new.get(path)]
 
     def _workdir(self, ctx: _Context) -> Path:
         return ctx.workspace.path if ctx.workspace else ctx.cwd
@@ -754,6 +844,11 @@ class RunEngine:
             STEP_PROMPTS.get(kind, STEP_PROMPTS["implement"]),
             f"Task:\n{ctx.task}",
         ]
+        if allowed := scope.of_steps(ctx.mode.steps):
+            names = " and ".join(_SCOPE_NAMES[item] for item in sorted(allowed))
+            parts.append(SCOPE_RULE.format(names))
+        if ctx.lock is not None and ctx.lock.files:
+            parts += [LOCKED, data_block("LOCKED-FILES", "\n".join(ctx.lock.files))]
         if ctx.plan is not None:
             parts.append(data_block("PLAN", ctx.plan.model_dump_json(indent=2)))
         if ctx.hint:
@@ -776,6 +871,7 @@ class RunEngine:
         result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
         if not result.ok:
             return False, f"{result.error}: {result.error_message}"
+        await self._restore_reproduction(ctx, ctx.workspace)  # editing only it is no work
         if ctx.workspace is not None and await workspace_diff(ctx.workspace) == before:
             # The agent *said* it worked; the tree says otherwise. Claims have zero weight.
             self._say(ctx, "    worker changed nothing — asking once more")
@@ -783,6 +879,7 @@ class RunEngine:
             result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
             if not result.ok:
                 return False, f"{result.error}: {result.error_message}"
+            await self._restore_reproduction(ctx, ctx.workspace)
             if await workspace_diff(ctx.workspace) == before:
                 claim = result.text.strip().splitlines()[-1][:200] if result.text.strip() else ""
                 return False, "the worker changed no file" + (
@@ -818,16 +915,20 @@ class RunEngine:
             if result.nothing_ran:
                 return False, "no test ran; refactoring needs tests that pass before it"
             return False, "baseline is already failing; fix the tests before refactoring"
-        if ctx.tests_missing:
-            detail = "FAILED: no test ran, although there should be tests"
-        elif result.skipped:
-            detail = "skipped (no commands)"
-        elif result.nothing_ran:
-            detail = "no test ran"
-        else:
-            detail = "passed" if result.passed else "FAILED"
         # a failed `verify` is not fatal: the repair loop gets the log
-        return True if kind == "verify" else result.passed, detail
+        return True if kind == "verify" else result.passed, self._checks_detail(ctx, result)
+
+    @staticmethod
+    def _checks_detail(ctx: _Context, result: VerifyResult) -> str:
+        if ctx.tests_missing:
+            return "FAILED: no test ran, although there should be tests"
+        if result.skipped:
+            return "skipped (no commands)"
+        if result.nothing_ran:
+            return "no test ran"
+        if ctx.failed_before:
+            return "FAILED, and without this change too: nothing to repair here"
+        return "passed" if result.passed else "FAILED"
 
     async def _run_checks(self, ctx: _Context, workspace: Workspace, kind: str) -> VerifyResult:
         """Run the verification commands and note which content they are evidence for."""
@@ -835,6 +936,7 @@ class RunEngine:
         found = await self._commands(workdir, repo)
         commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
         for _attempt in range(2):
+            await self._restore_reproduction(ctx, workspace)
             ctx.verified_tree = await workspace_tree(workspace)
             result = await verify(
                 workdir,
@@ -851,7 +953,22 @@ class RunEngine:
             (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
             or await tests_vanished(workspace, result)
         )
+        ctx.failed_before = False
+        if kind == "verify" and ctx.checks_failed and scope.of_steps(ctx.mode.steps) == {"docs"}:
+            ctx.failed_before = await self._fails_without_change(workspace, commands)
         return result
+
+    async def _fails_without_change(self, workspace: Workspace, commands: list[list[str]]) -> bool:
+        """Whether the checks were red before the run. Documentation cannot repair that, so
+        it must neither cost repair rounds nor fail the run; it proves nothing either."""
+        async with base_copy(workspace) as path:
+            result = await verify(
+                path,
+                commands,
+                timeout_s=self.settings.verify.timeout_s,
+                forbidden_roots=(workspace.repo, path),
+            )
+        return not (result.passed or result.nothing_ran or result.broken)
 
     async def _review(  # noqa: PLR0911 - one return per outcome
         self, ctx: _Context, report: RunReport
@@ -1025,6 +1142,9 @@ class RunEngine:
 
     async def _repair_loop(self, ctx: _Context, report: RunReport) -> bool:
         max_fixes = self.settings.verify.max_fixes
+        # in a mode that only writes tests or documentation, the repair does so too
+        kinds = [step for step in ("implement", "tests", "docs") if step in ctx.mode.steps]
+        kind = kinds[0] if kinds else "implement"
         with contextlib.ExitStack() as held:
             while problems := self._needs_repair(ctx):
                 limit = max_fixes + (ctx.handoff_at or 0)
@@ -1043,7 +1163,7 @@ class RunEngine:
                     self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
                     # the person's own words: plain text after the untrusted DATA blocks
                     problems += f"\n\nNote from the user for this round:\n{note}"
-                ok, detail = await self._work("implement", ctx, findings=problems)
+                ok, detail = await self._work(kind, ctx, findings=problems)
                 # saved once the round ran: a cancel or crash inside it does not use it up
                 self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
                 report.steps.append(
@@ -1173,7 +1293,16 @@ class RunEngine:
         changes = await tree_changes(workspace, tree)
         folders = await hook_dirs(workspace.repo)
         # large files take seconds: a thread keeps the window and the cancel watcher going
-        found = await asyncio.to_thread(guard.check, changes, plan=ctx.plan, hook_dirs=folders)
+        found = await asyncio.to_thread(
+            guard.check,
+            changes,
+            plan=ctx.plan,
+            hook_dirs=folders,
+            allowed=scope.of_steps(ctx.mode.steps),
+        )
+        if ctx.lock is not None:
+            loose = await self._differs(workspace, ctx.lock.tree, tree, ctx.lock.loose)
+            found = [guard.Finding("unlocked-test", path) for path in loose] + found
         own = self.store.meta(ctx.run_id).get("commit")
         if head != workspace.base and not (own and head.startswith(own)):
             # their content may differ from the result: a secret added and removed again
@@ -1197,6 +1326,8 @@ class RunEngine:
             return False
         tree, head = agreed
         proof = ctx.proof(tree)
+        if ctx.failed_before:
+            report.notes.append("the checks fail without this change too: they prove nothing")
         if ctx.verification is not None and ctx.verification.proven and "tests" not in proof:
             report.notes.append("the code changed after the checks passed: they do not count")
         critic = f"critic {ctx.roles.get('critic')}" if "review" in proof else "not reviewed"

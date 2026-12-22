@@ -121,7 +121,7 @@ flowchart LR
   its reset, never paid past.
 - **Worker.** One agent edits files in an isolated worktree. Your checkout is never touched.
 - **Tests decide.** The agent's claims count for nothing. For a bug fix, a failing test must
-  exist before the fix.
+  exist before the fix, and the fix cannot change it.
 - **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
   Blocking findings go back to the worker, up to `max_fixes` times. `orchestra review` also
   covers new files that git does not track yet.

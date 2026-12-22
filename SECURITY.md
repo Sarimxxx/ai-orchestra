@@ -44,6 +44,9 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   finds accidents and simple tricks, not every leak: secrets are known token formats and
   random text assigned to a key-like name, files over 5 MB are not read and
   need the same yes, and scripts in `package.json` or build files count as code.
+- **The test that reproduces a bug is locked** in `fix` mode, and `test` and `docs` modes need a
+  person's yes for any other file. Older tests and test settings are not locked yet: read
+  such changes in the diff.
 - **New secrets are not sent to a critic** (another vendor) without a person's yes, in `run`
   and in `orchestra review`. This covers what the change adds: agents can still read every
   file in the project folder, ignored ones such as `.env` included.

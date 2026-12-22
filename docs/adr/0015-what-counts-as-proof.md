@@ -27,7 +27,7 @@ A finished writing run has a `proof`, stored in `run_meta`:
 |---|---|
 | `tests+review` | tests ran and passed, and a critic of another vendor reviewed the change |
 | `tests` | tests ran and passed; nobody reviewed the change |
-| `review` | a critic reviewed the change; no test ran |
+| `review` | a critic reviewed the change; no test backs it |
 | `none` | nothing checked the result |
 
 Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `proof`
@@ -58,6 +58,20 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
 - `refactor` still refuses to start without a test that ran, unless there is no verification
   command at all.
 
+### The reproduction is locked
+- The test that a `repro` step wrote is put back before every check, so the fix cannot weaken
+  it. Whatever else that step changed is undone: the test must fail with the code as it was.
+- Test files are told apart by path (`scope.py`). With an unusual name, a new file is locked
+  all the same; a reproduction inside a file that already existed cannot be, because the fix
+  has to change that file, so a person decides.
+- The lock holds against a person as well: a wrong reproduction needs a new run.
+
+### Modes that write no code
+`test` and `docs` promise to leave the code alone. A change to any other file needs a
+person's yes. `docs` runs the checks too; when they fail, they run once more on the code from
+before the run. If they were red already, documentation cannot repair them: no repair rounds,
+and no `tests` in the `proof`.
+
 ### A failed critic
 It is replaced once per run. The replacement never comes from the author's vendor or from
 the failed critic's quota pool; another vendor is preferred to another pool of the same one.
@@ -86,9 +100,10 @@ a user without a second vendor must still be able to work. What changes is what 
 - Scripts that need tested work should check `proof`, not only the exit code.
 
 ## Limits
-- `tests` means "the tests that exist passed", not "the tests are good". An agent can still
-  weaken a test or the script behind `npm test`; freezing the checks is the next step of
-  phase 16.
+- `tests` means "the tests that exist passed", not "the tests are good". The reproduction of
+  `fix` mode is locked, but an agent can still weaken an older test, the script behind
+  `npm test`, or what steers the runner (`conftest.py`, `pytest.py`). Running the original
+  tests is the next step of phase 16.
 - If an edit makes every test skip, the level drops to `review` or `none`, but the run does
   not fail: a project whose tests all skip on this machine looks the same. Telling them
   apart needs a run of the original tests (phase 16, step 6).

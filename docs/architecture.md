@@ -55,6 +55,8 @@ flowchart TB
 4. Steps are checkpointed in `run_steps`; progress lines go to `run_events` (`orchestra logs`).
 5. Verification commands come only from the user's config or autodetection of root markers;
    tools shipped in the repository are never run. Tests decide; claims count for nothing.
+   The test written by a `repro` step is locked (`repro.lock` in `run_meta`: a git tree and
+   file names) and written back from git before every check (`workspace.put_back`).
 6. Failing tests or blocking findings start repair rounds; a stuck worker hands off once.
    Before a critic of another vendor sees the diff, new secrets in it need a person's yes
    (`_may_not_show`, per content and critic), else the run stops as in step 7. So does a
@@ -63,7 +65,8 @@ flowchart TB
 7. `guard.check` looks at the exact tree to be committed, read from git's objects: secrets,
    CI, git hooks, agent and editor settings, invisible characters and foreign commits need a
    person's yes (`risky`), else the run stops with its worktree kept (`RunReport.held`).
-   Only that tree is committed. Then only the controller commits, on the run's branch, with
+   So does a file outside a mode that only writes tests or docs (`scope.py`), and a
+   reproduction that could not be locked. Only that tree is committed. Then only the controller commits, on the run's branch, with
    every git hook off. The user merges.
 8. A finished run records `proof` in `run_meta`: `tests+review`, `tests`, `review` or `none`
    (ADR 0015). Only evidence about the final code counts; `branches.merge` refuses `none`

@@ -6,7 +6,8 @@ being merged at all:
 
 * **blocking**: new secrets, CI definitions, git hooks, settings of agents and editors
   (they run commands or steer the next agent), invisible and bidi characters, commits the
-  controller did not make, and content that was too large to read;
+  controller did not make, content that was too large to read, and in the modes that only
+  write tests or documentation, any other file;
 * **warnings**: files the plan does not name, large binaries.
 
 It is a pure function: ``workspace.tree_changes`` reads the content from git, the run
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Literal
 
-from orchestra import diffs
+from orchestra import diffs, scope
 from orchestra.core import progress
 from orchestra.prompts import INVISIBLE
 from orchestra.schemas import Plan
@@ -40,6 +41,8 @@ Rule = Literal[
     "editor-config",
     "invisible",
     "foreign-commit",
+    "outside-mode",
+    "unlocked-test",
     "outside-plan",
     "large-binary",
     "unread",
@@ -52,6 +55,8 @@ LABELS: dict[Rule, str] = {
     "editor-config": "editor settings that can run commands",
     "invisible": "invisible or direction-changing characters",
     "foreign-commit": "commits that ai-orchestra did not make",
+    "outside-mode": "this mode does not change such files",
+    "unlocked-test": "the reproduction may have been changed after it failed",
     "outside-plan": "not in the plan",
     "large-binary": "large binary file",
     "unread": "content not checked",
@@ -103,10 +108,15 @@ def visible(text: str) -> str:
 
 
 def check(
-    changes: Sequence[Change], *, plan: Plan | None = None, hook_dirs: Iterable[str] = ()
+    changes: Sequence[Change],
+    *,
+    plan: Plan | None = None,
+    hook_dirs: Iterable[str] = (),
+    allowed: frozenset[scope.Scope] = frozenset(),
 ) -> list[Finding]:
     """Findings about ``changes``, blocking ones first. ``hook_dirs`` are the folders this
-    repository takes its git hooks from (``core.hooksPath``), relative to its root."""
+    repository takes its git hooks from (``core.hooksPath``), relative to its root;
+    ``allowed`` are the kinds of files this mode is about (empty: all)."""
     hooks = tuple(folded for item in hook_dirs if (folded := _fold(item)))
     # What git already had is not news, wherever it moved to: a renamed file is one
     # deletion and one addition here.
@@ -114,6 +124,8 @@ def check(
     found: list[Finding] = []
     for change in changes:
         found += _path_findings(change, hooks)
+        if not scope.allows(allowed, change.path):
+            found.append(Finding("outside-mode", change.path, "deleted" if change.deleted else ""))
         if change.unread:
             found.append(Finding("unread", change.path, change.unread))
         elif change.after is not None:
@@ -312,10 +324,16 @@ def _views(data: bytes) -> list[str]:
     return views
 
 
-def _readable(line: str) -> bool:
-    """Mostly text. Asked only about files with a NUL byte, and line by line, so that junk
-    in one place cannot hide the lines around it."""
-    return line.count("\ufffd") * 10 <= len(line)
+#: What separates the texts in a line of a binary file.
+_JUNK = re.compile("[\ufffd\x00-\x08\x0e-\x1f]+")
+
+
+def _texts(line: str) -> list[str]:
+    """The readable parts of a line from a file with a NUL byte: all of it if it is mostly
+    text, else every stretch long enough not to be chance, so junk hides nothing."""
+    if line.count("\ufffd") * 10 <= len(line):
+        return [line]
+    return [part for part in _JUNK.split(line) if len(re.findall(r"[ -~]", part)) >= 12]
 
 
 def _lines(text: str) -> list[str]:
@@ -345,11 +363,14 @@ def _content_findings(path: str, data: bytes, known: _Known) -> Iterator[Finding
         for number, line in enumerate(_lines(view), 1):
             if line in known.lines:
                 continue
-            readable = plain or _readable(line)
-            for name, value in _secrets(line, guess=readable):
+            texts = [line] if plain else _texts(line)
+            found = [*_secrets(line, guess=False)]
+            for part in texts:
+                found += _secrets(part, guess=True)
+            for name, value in found:
                 if not any(value in text for text in known.texts):
                     secrets.setdefault(name, set()).add(number)
-            if readable and _hides(line, first=number == 1):
+            if any(_hides(part, first=number == 1) for part in texts):
                 hidden.add(number)
     for name, numbers in secrets.items():
         yield Finding("secret", path, name, () if binary else tuple(sorted(numbers)))

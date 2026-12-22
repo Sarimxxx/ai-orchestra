@@ -16,7 +16,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -170,6 +170,7 @@ async def _wt_run(
     *args: str,
     stdin: bytes | None = None,
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    env: Mapping[str, str] | None = None,
 ) -> ProcessResult:
     """git in the worktree with its admin dir pinned, fsmonitor off and no git hooks.
 
@@ -180,7 +181,13 @@ async def _wt_run(
     with no_hooks() as options:
         pinned = [f"--git-dir={gitdir}", f"--work-tree={workspace.path}"]
         result = await git(
-            workspace.path, *pinned, *options, *args, stdin=stdin, max_output_bytes=max_output_bytes
+            workspace.path,
+            *pinned,
+            *options,
+            *args,
+            stdin=stdin,
+            max_output_bytes=max_output_bytes,
+            env=env,
         )
     if not result.ok:
         raise OrchestraError(f"git {' '.join(args[:2])} failed: {result.stderr_text.strip()}")
@@ -209,15 +216,19 @@ async def create_workspace(repo: Path, root: Path, run_id: int, task: str) -> Wo
     if path.exists():
         raise OrchestraError(f"workspace {path} already exists")
     path.parent.mkdir(parents=True, exist_ok=True)
+    await _add_worktree(repo, "-b", branch, str(path), base)
+    return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path))
+
+
+async def _add_worktree(repo: Path, *args: str) -> None:
     for attempt in range(_LOCK_RETRIES + 1):
-        added = await git(repo, "worktree", "add", "-b", branch, str(path), base)
+        added = await git(repo, "worktree", "add", *args)
         if added.ok:
-            break
+            return
         # another orchestra process on this repository holds a git lock (audit R13)
         if attempt == _LOCK_RETRIES or ".lock" not in added.stderr_text:
             raise OrchestraError(f"git worktree add failed: {added.stderr_text.strip()}")
         await asyncio.sleep(0.5 * (attempt + 1))
-    return Workspace(repo, path, branch, base, await worktree_gitdir(repo, path))
 
 
 async def has_uncommitted_changes(repo: Path) -> bool:
@@ -341,6 +352,50 @@ async def tree_changes(workspace: Workspace, tree: str) -> list[Change]:
     return changes
 
 
+async def tree_entries(workspace: Workspace, tree: str) -> dict[str, str]:
+    """Mode and blob of every file in ``tree``, by path."""
+    listed = await _wt_run(workspace, "ls-tree", "-r", "-z", "--full-tree", tree)
+    if listed.truncated:
+        raise OrchestraError("the repository has too many files to list")
+    pairs = [item.split("\t", 1) for item in listed.stdout_text.split("\0") if item]
+    return {path: meta for meta, path in pairs}
+
+
+async def undo(workspace: Workspace, paths: Sequence[str]) -> None:
+    """Put ``paths`` back as they were at the run's base; files it did not have go."""
+    if paths:
+        await _wt_run(
+            workspace,
+            "--literal-pathspecs",
+            *("restore", f"--source={workspace.base}", "--staged", "--worktree"),
+            *("--pathspec-from-file=-", "--pathspec-file-nul"),
+            stdin="\0".join(paths).encode(),
+        )
+
+
+async def put_back(workspace: Workspace, tree: str, paths: Sequence[str]) -> None:
+    """Write ``paths`` again exactly as ``tree`` has them.
+
+    An empty index of its own makes git write every file: the worktree's index is within
+    the agent's reach and could claim that a changed file is unchanged. Afterwards the
+    content is compared, so a file that cannot be put back stops the run."""
+    if not paths:
+        return
+    root = workspace.path.resolve()
+    for path in paths:  # a folder replaced by a link: never write outside the worktree
+        if not (root / path).parent.resolve().is_relative_to(root):
+            raise OrchestraError(f"{path} leads out of the worktree; nothing was written")
+    with tempfile.TemporaryDirectory(prefix="orchestra-index-") as folder:
+        env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+        await _wt_run(workspace, "read-tree", tree, env=env)
+        names = "".join(f"{path}\0" for path in paths).encode()
+        await _wt_run(workspace, "checkout-index", "--force", "-z", "--stdin", stdin=names, env=env)
+    wanted = await tree_entries(workspace, tree)
+    now = await tree_entries(workspace, await workspace_tree(workspace))
+    if wrong := [path for path in paths if now.get(path) != wanted.get(path)]:
+        raise OrchestraError(f"cannot put back the locked test {wrong[0]}")
+
+
 async def _blob_sizes(workspace: Workspace, blobs: Sequence[str]) -> dict[str, int]:
     if not blobs:
         return {}
@@ -419,6 +474,18 @@ async def branch_diff(repo: Path, base: str, branch: str) -> str:
 
 async def remove_workspace(workspace: Workspace) -> None:
     await git(workspace.repo, "worktree", "remove", "--force", str(workspace.path))
+
+
+@contextlib.asynccontextmanager
+async def base_copy(workspace: Workspace) -> AsyncIterator[Path]:
+    """A second worktree with the code as it was before the run, removed afterwards."""
+    path = workspace.path.with_name(f"{workspace.path.name}-base")
+    await git(workspace.repo, "worktree", "remove", "--force", str(path))  # of a killed process
+    await _add_worktree(workspace.repo, "--detach", str(path), workspace.base)
+    try:
+        yield path
+    finally:
+        await git(workspace.repo, "worktree", "remove", "--force", str(path))
 
 
 # ------------------------------------------------------------------ verification

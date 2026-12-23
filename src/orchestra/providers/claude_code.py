@@ -60,6 +60,7 @@ class ClaudeCode(Provider):
     binary: ClassVar = "claude"
     label: ClassVar = "Claude Code"
     direct_quota: ClassVar = False
+    workspace_write: ClassVar = True
     probe_model: ClassVar = "haiku"
     default_model: ClassVar = "sonnet"
     default_effort: ClassVar = "medium"

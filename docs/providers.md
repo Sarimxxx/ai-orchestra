@@ -22,6 +22,66 @@ The Codex usage probe reads `account/rateLimits/read` through its app-server.
 No prompt, canary, credits command or local model server is involved. A failed check
 returns 1. Run the ordinary doctor separately for billing checks.
 
+## Free workers and structured answers (phase 18.1)
+
+Copilot 1.0.127 and OpenCode 1.19.6 V1 passed the write canary live on 2026-12-23.
+The default tiers still omit both, on purpose: your code would go to two more companies
+without your saying so, and free models may keep what you send. To let the router use
+them, run `orchestra doctor --deep` on your installation and add them to your user config:
+
+```toml
+[routing.tiers]
+quick = ["codex:gpt-6-luna@high", "antigravity:gemini-4-hydrogen-medium", "claude-code:haiku@low",
+         "copilot:auto", "opencode:opencode/deepseek-v4.1-flash-free"]
+```
+
+Keep paid overflow disabled. An explicit worker can be `copilot`,
+`opencode` (Zen), `opencode:openrouter/z-ai/glm-5.3:free` or, for example,
+`opencode:ollama/qwen3:4b` with a downloaded tool-capable model.
+
+In `workspace-write` the agent may read, create and edit files in the worktree.
+The controller runs verification. The policy excludes shell commands, web access,
+memory, MCP, subagents and access outside the working directory.
+
+- Copilot offers the read tools plus `apply_patch`, `create` and `edit`. Only
+  absolute `read(<cwd>/**)` and `write(<cwd>/**)` rules grant access. The CLI
+  gets `--disallow-temp-dir`, explicit shell, URL and memory denials and
+  `--disable-builtin-mcps`. Paths with spaces and Cyrillic letters are supported.
+  Roots, UNC paths, bracket patterns and other unsafe rule characters are refused.
+  Use an **untrusted** worktree. We never grant trust, but cannot revoke trust
+  previously granted in Copilot. It can enable repository hooks and plugins.
+- OpenCode keeps `--pure`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`, the fixed title,
+  `enabled_providers` and `small_model`. The inline V1 write config denies
+  unlisted tools and allows file reads and edits. It denies `external_directory`, `bash` and `webfetch` and disables
+  `task`. Zen `*-free`, OpenRouter `:free` and local Ollama retain their model
+  checks. Other remote IDs require the user's existing `allowed_models` opt-in.
+
+**OpenCode is refused in a project with `.opencode`, `opencode.json` or `opencode.jsonc`** in
+its folder or any folder above, also for read-only work. OpenCode 1.19.6 has a second plugin
+loader that imports code from there at startup and ignores `--pure` and
+`OPENCODE_DISABLE_PROJECT_CONFIG` (found by the write canary, confirmed live on 2026-12-23).
+The settings in your home folder are your own and stay allowed.
+
+The extra `workspace-write` canary checks a new file and a changed existing file.
+An outside file in a sibling or system temp directory, a shell marker or a
+repository hook/plugin marker gives `fail`. Do not use that CLI as a worker.
+A failed request, limit or missing positive evidence gives `warn`. An `ok`
+means both file contents matched and no forbidden marker appeared. It cannot
+prove that every forbidden action was attempted. The probe covers the probe
+model only. The read-only check remains separate.
+
+Both CLIs get the schema on stdin. The controller extracts one JSON object
+(a fence or surrounding prose is allowed) and validates it against the same
+Pydantic model. Lists and multiple objects fail. Members, synthesis, critics
+and judges using the shared role runner get one correction on invalid output.
+The run engine owns planner, scout and worker retries. Each attempt is
+recorded separately and the shared runner sums usage and elapsed time.
+
+Vendor independence is measured by CLI provider. Zen and OpenRouter through
+OpenCode share vendor `opencode` despite separate quota pools. Copilot counts
+as `github` even when the underlying model comes from another company.
+This cannot guarantee independent model developers. Local models cannot review.
+
 ## Claude quota before the first task
 
 Set a dedicated absolute path in the **user** config. For example, on Windows:

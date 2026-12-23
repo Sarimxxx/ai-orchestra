@@ -22,6 +22,7 @@ from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName, QuotaSnapshot
 from orchestra.core.process import ProcessResult, ProcessSpec, run_process
 from orchestra.core.resolve import Executable, resolve_executable
+from orchestra.schemas import extract_json
 
 Access = Literal["read-only", "workspace-write"]
 ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
@@ -95,7 +96,7 @@ class TaskRequest:
     access: Access = "read-only"
     timeout_s: float | None = None
     idle_timeout_s: float | None = None
-    #: Strict JSON Schema for the final answer; the CLI enforces it natively.
+    #: Strict JSON Schema for the final answer, native or supplied in the prompt.
     json_schema: Mapping[str, Any] | None = None
 
 
@@ -180,6 +181,9 @@ class Provider(ABC):
     #: Whether quota can be read without spending any (a zero-token command).
     direct_quota: ClassVar[bool]
     quota_pools: ClassVar[tuple[str, ...]] = ()
+    workspace_write: ClassVar[bool] = False
+    write_canary: ClassVar[bool] = False
+    native_schema: ClassVar[bool] = True
 
     #: Cheapest model/effort for probes such as the read-only canary.
     probe_model: ClassVar[str]
@@ -203,6 +207,12 @@ class Provider(ABC):
     @property
     def reads_quota(self) -> bool:
         return self.direct_quota
+
+    @classmethod
+    def can_write(cls, model: str | None, settings: ProviderSettings) -> bool:
+        """Static routing check. The CLI's runtime policy still applies."""
+        name = (model or cls.default_model or "").lower()
+        return cls.workspace_write and not any(m.lower() in name for m in settings.blocked_models)
 
     @classmethod
     def is_free_model(cls, model: str | None) -> bool:  # noqa: ARG003 - overrides use it
@@ -260,14 +270,17 @@ class Provider(ABC):
         return await run_process(spec)
 
     def check_policy(self, request: TaskRequest) -> None:
-        if request.model is not None:
-            safe_token(request.model, "model")
-            lowered = request.model.lower()
+        if request.access != "read-only" and not self.workspace_write:
+            raise ProviderError("policy", f"{self.label} cannot edit a workspace")
+        model = request.model if request.model is not None else self.default_model
+        if model is not None:
+            safe_token(model, "model")
+            lowered = model.lower()
             for blocked in self.settings.blocked_models:
                 if blocked.lower() in lowered:
                     raise ProviderError(
                         "policy",
-                        f"{self.label}: model {request.model!r} is blocked "
+                        f"{self.label}: model {model!r} is blocked "
                         f"(outside the subscription; see ADR 0002)",
                     )
         if request.effort is not None:
@@ -344,6 +357,8 @@ class Provider(ABC):
                 on_stdout_line=on_line,
             )
         parsed = self.parse_run(result, request)
+        if parsed.ok and request.json_schema is not None and not self.native_schema:
+            parsed = replace(parsed, structured=extract_json(parsed.text))
         if parsed.ok and request.json_schema is not None and parsed.structured is None:
             parsed = replace(
                 parsed,

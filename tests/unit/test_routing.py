@@ -19,7 +19,7 @@ from orchestra.core.errors import ConfigError, OrchestraError
 from orchestra.core.models import QuotaSnapshot, QuotaWindow
 from orchestra.core.state import StateStore
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
-from orchestra.roles import RoleSpec
+from orchestra.roles import RoleSpec, ensure_independent_critic, parse_roles
 from orchestra.routing.costmodel import MIN_SAMPLES, CostEstimate, CostModel, window_delta
 from orchestra.routing.pools import PoolView, assess
 from orchestra.routing.router import Router, pool_of
@@ -254,6 +254,51 @@ def test_disabled_providers_are_excluded() -> None:
     decision = router(available=("codex",)).decide("worker")
     assert [r.role.provider for r in decision.ranked] == ["codex"]
     assert sum("not enabled" in why for _, why in decision.excluded) == 2
+
+
+def test_free_racers_and_vendor_boundary() -> None:
+    racers = parse_roles("copilot,opencode")
+    for worker in racers:
+        settings = Settings.model_validate({"roles": {"worker": str(worker)}})
+        choice = router(settings=settings, available=(worker.provider,)).decide("worker")
+        assert choice.explicit and choice.chosen and choice.chosen.role == worker.with_defaults()
+    zen = racers[1].with_defaults()
+    with pytest.raises(OrchestraError, match="same vendor"):
+        ensure_independent_critic(RoleSpec("opencode", "openrouter/x/y:free"), zen.vendor)
+    ensure_independent_critic(racers[0], zen.vendor)
+
+
+def test_local_model_can_write_but_never_reviews() -> None:
+    local = "opencode:ollama/qwen3:4b"
+    settings = Settings.model_validate({"routing": {"tiers": {"standard": [local, "copilot"]}}})
+    routes = router(settings=settings, available=("opencode", "copilot"))
+    assert str(autoroute.pick_one(routes, "worker")) == local
+    assert autoroute.pick_one(routes, "critic", exclude_vendors={"openai"}) == RoleSpec(
+        "copilot", "auto"
+    )
+
+
+def test_routed_write_asks_for_capability_even_for_a_different_role(tmp_path: Path) -> None:
+    from orchestra.providers import Copilot, OpenCode
+    from tests.unit.test_providers_fake import make as fake
+
+    specs = ["opencode:opencode/paid", "copilot"]
+    settings = Settings.model_validate({"routing": {"tiers": {"standard": specs}}})
+    providers = {"opencode": fake(OpenCode), "copilot": fake(Copilot, "probe-work")}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        result = asyncio.run(
+            autoroute.run_routed(
+                settings,
+                providers,
+                store,
+                prompt="edit",
+                cwd=tmp_path,
+                role_name="reader",
+                access="workspace-write",
+            )
+        )
+    assert result.result.ok and result.result.provider == "copilot"
+    assert (tmp_path / "app.py").is_file()
 
 
 def test_claude_carries_the_headless_factor() -> None:

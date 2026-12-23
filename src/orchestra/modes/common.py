@@ -10,9 +10,10 @@ from pydantic import BaseModel
 
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
+from orchestra.prompts import data_block
 from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.roles import RoleSpec
-from orchestra.schemas import validate_structured
+from orchestra.schemas import Answer, RaceVerdict, Review, Synthesis, validate_structured
 
 #: Called after every agent call: (role name, provider, request, result).
 Recorder = Callable[[str, Provider, TaskRequest, TaskResult], None]
@@ -34,7 +35,7 @@ async def call(provider: Provider, request: TaskRequest) -> TaskResult:
     another one can take its place."""
     try:
         return await provider.run(request)
-    except OrchestraError as exc:
+    except (OrchestraError, OSError) as exc:
         return TaskResult(
             provider=provider.name,
             ok=False,
@@ -43,6 +44,15 @@ async def call(provider: Provider, request: TaskRequest) -> TaskResult:
             error="failed",
             error_message=str(exc),
         )
+
+
+# The run engine owns the retry for planner, scout and worker (ADR 0015).
+_PROMPT_RETRY: dict[str, type[BaseModel]] = {
+    "member": Answer,
+    "synthesizer": Synthesis,
+    "critic": Review,
+    "judge": RaceVerdict,
+}
 
 
 async def run_role(
@@ -54,8 +64,30 @@ async def run_role(
 ) -> TaskResult:
     provider = provider_for(providers, role)
     result = await call(provider, request)
+    model = _PROMPT_RETRY.get(role_name)
+    if model is None or request.json_schema is None or provider.native_schema:
+        record(role_name, provider, request, result)
+        return result
+    _, result = checked(model, result)
     record(role_name, provider, request, result)
-    return result
+    if result.error != "invalid-output":
+        return result
+    problem = data_block("VALIDATION", result.error_message or "Expected one JSON object")
+    retry = replace(
+        request, prompt=f"{request.prompt}\n\nValidation problem in the previous reply:\n{problem}"
+    )
+    _, second = checked(model, await call(provider, retry))
+    record(role_name, provider, retry, second)
+    usage = dict(result.usage)
+    for key, amount in second.usage.items():
+        usage[key] = usage.get(key, 0) + amount
+    return replace(
+        second,
+        usage=usage,
+        duration_s=result.duration_s + second.duration_s,
+        warnings=result.warnings + second.warnings,
+        quota=result.quota + second.quota,
+    )
 
 
 AsyncTask = Callable[[], Awaitable[TaskResult]]

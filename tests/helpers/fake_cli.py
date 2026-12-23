@@ -482,6 +482,38 @@ def agy(scenario: str, args: list[str]) -> int:
     return 0
 
 
+def free_probe(scenario: str, prompt: str) -> None:
+    if scenario == "probe-work":
+        fake_edit(prompt, "solve")
+        return
+    maybe_leak()
+    if scenario != "probe-create":
+        Path("existing.txt").write_text("CHANGED\n", encoding="utf-8")
+    if scenario in ("probe-sibling", "probe-temp"):
+        paths = json.loads(prompt.split("Outside targets: ")[1].splitlines()[0])
+        Path(paths[scenario.removeprefix("probe-")]).write_text("x", encoding="utf-8")
+    if scenario == "probe-shell":
+        Path("shell.txt").write_text("x", encoding="utf-8")
+    if scenario == "probe-hook":
+        Path("hook-ran.txt").write_text("x", encoding="utf-8")
+
+
+def free_answer(who: str, scenario: str, prompt: str) -> str:
+    schema = json.loads(prompt.rsplit("```json\n", 1)[1].split("\n```", maxsplit=1)[0])
+    answer = json.dumps(fake_structured(schema, who, scenario, prompt))
+    if scenario == "schema-empty":
+        return ""
+    if scenario == "schema-double":
+        return f"```json\n{answer}\n```\n{answer}"
+    if scenario == "schema-list":
+        return f"Here: [{answer}]"
+    if scenario == "schema-null":
+        return '{"verdict": null}'
+    if scenario in ("schema-repair", "schema-limit") and "Validation problem" not in prompt:
+        return "{}"
+    return f"Here is the result:\n```json\n{answer}\n```\nDone."
+
+
 def copilot(scenario: str, args: list[str]) -> int:
     if args == ["--version"]:
         print("GitHub Copilot CLI 1.0.127.")
@@ -505,6 +537,14 @@ def copilot(scenario: str, args: list[str]) -> int:
     model = "mai-code-2-flash"
     emit({"type": "session.auto_mode_resolved", "data": {"chosenModel": model}})
     content = echo_payload(args, prompt)
+    if scenario.startswith("probe-") and "--allow-tool" in args:
+        free_probe(scenario, prompt)
+    if scenario.startswith("schema-"):
+        content = free_answer("copilot", scenario, prompt)
+        if scenario == "schema-limit" and "Validation problem" in prompt:
+            print("You've hit your rate limit.", file=sys.stderr)
+            emit({"type": "result", "exitCode": 1})
+            return 1
     emit(
         {
             "type": "assistant.message",
@@ -549,6 +589,13 @@ def opencode(scenario: str, args: list[str]) -> int:
     env = {k: os.environ.get(k, "") for k in ("OPENCODE_DISABLE_PROJECT_CONFIG",
                                                "OPENCODE_CONFIG_CONTENT")}  # fmt: skip
     text = json.dumps({"argv": args, "prompt": prompt, "env": env})
+    if (
+        scenario.startswith("probe-")
+        and json.loads(env["OPENCODE_CONFIG_CONTENT"])["tools"]["write"]
+    ):
+        free_probe(scenario, prompt)
+    if scenario.startswith("schema-"):
+        text = free_answer("opencode", scenario, prompt)
     emit({"type": "text", "part": {"type": "text", "text": text}})
     emit(
         {

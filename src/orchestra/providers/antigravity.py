@@ -74,6 +74,7 @@ class Antigravity(Provider):
     binary: ClassVar = "agy"
     label: ClassVar = "Antigravity"
     direct_quota: ClassVar = True
+    workspace_write: ClassVar = True
     quota_pools: ClassVar = (GEMINI_POOL, THIRD_PARTY_POOL)
     probe_model: ClassVar = "gemini-4-hydrogen-low"
     default_model: ClassVar = "gemini-4-neon-medium"

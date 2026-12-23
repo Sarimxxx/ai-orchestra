@@ -54,6 +54,7 @@ class Codex(Provider):
     binary: ClassVar = "codex"
     label: ClassVar = "Codex"
     direct_quota: ClassVar = True
+    workspace_write: ClassVar = True
     probe_model: ClassVar = "gpt-6-luna"
     probe_effort: ClassVar = "low"
     default_model: ClassVar = "gpt-6.2-sol"

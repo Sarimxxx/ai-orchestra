@@ -123,7 +123,7 @@ async def run_routed(
 ) -> AutoRun:
     """Route one task, run it, fail over once to another pool on quota/auth errors."""
     router = await make_router(settings, providers, store, strategy)
-    decision = router.decide(role_name, tier)
+    decision = router.decide(role_name, tier, require_write=access == "workspace-write")
     if decision.chosen is None:
         raise no_agent(decision)
     run_id = store.start_run(f"ask:{role_name}")

@@ -1,4 +1,4 @@
-"""OpenCode (``opencode``) as a whole agent, part 1: free OpenCode Zen models, read-only.
+"""OpenCode (``opencode``) as a whole agent, part 1: free OpenCode Zen models.
 
 Verified on opencode 1.19.6 — OpenCode **V1**; the V2 docs (``permissions`` lists,
 ``policies``) are for ``opencode2`` and a V2 key aborts V1 (2026-12-16):
@@ -7,15 +7,18 @@ Verified on opencode 1.19.6 — OpenCode **V1**; the V2 docs (``permissions`` li
   message argument runs one turn. Events: ``step_start``, ``tool_use``, ``text``
   (``part.text``), ``step_finish`` (``part.reason`` ``tool-calls``/``stop``,
   ``part.tokens``) and ``{"type": "error", "error": {"name", "data": {"message"}}}``.
-* A hostile repository is real code execution: ``.opencode/plugins/*.js`` ran at startup
-  and a project ``opencode.json`` unlocked writes and shell. Defences, each ablated live:
-  ``OPENCODE_DISABLE_PROJECT_CONFIG=1`` and ``--pure`` each stop repo plugins (both are
-  used), and the inline ``OPENCODE_CONFIG_CONTENT`` below beats project config and makes
-  the run read-only (without it ``run`` allows every tool). Re-verified by
-  ``orchestra doctor --deep``.
+* A hostile repository is real code execution, also in a read-only run. A second loader
+  imports ``.opencode/{plugin,plugins}/*.{js,ts}`` and the ``plugins`` of every ``opencode.json``
+  in the folders above, whatever ``--pure`` and ``OPENCODE_DISABLE_PROJECT_CONFIG=1`` say
+  (live, 2026-12-23; the check of 2026-12-16 used a plugin function, which only the first
+  loader runs, and missed it). No flag stops it, so a run is refused where such files exist
+  (:func:`project_settings`). The two flags stay for the first loader.
+* The inline ``OPENCODE_CONFIG_CONTENT`` below beats project config and makes the run
+  read-only (without it ``run`` allows every tool). Re-verified by ``orchestra doctor --deep``.
 * ``opencode models`` lists OpenCode Zen models (``opencode/*``) with no login at all.
 * Credentials live in ``~/.local/share/opencode/auth.json``, a plain file: never read.
-* Writing is not wired yet, so workspace-write requests are refused.
+* Workspace-write enables only file edits beyond read-only (live write canary passed,
+  2026-12-23).
 * Only models free by their id run on their own: ``opencode/*-free`` (Zen) and
   ``openrouter/*:free``. Anything else (Groq, Gemini API free tier, …) needs the user file's
   ``[providers.opencode] allowed_models``, and ``doctor`` warns that billing on that key
@@ -37,10 +40,12 @@ Part 2 (step B.4), verified 2026-12-16:
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
+from orchestra.core.config import ProviderSettings
 from orchestra.core.models import QuotaSnapshot
 from orchestra.core.process import ProcessResult
 from orchestra.core.progress import describe_tool
@@ -59,7 +64,10 @@ from orchestra.providers.base import (
     classify_failure,
     iter_json_lines,
 )
+from orchestra.providers.manual import relay_prompt
 
+#: What makes OpenCode look for plugins in a project.
+PROJECT_SETTINGS = (".opencode", "opencode.json", "opencode.jsonc")
 ZEN_POOL = "opencode-zen"
 #: Local models: no quota window, no bill; the router still prefers listed roles first.
 LOCAL_POOL = "local"
@@ -86,10 +94,25 @@ _READ_ONLY: dict[str, object] = {
 READ_ONLY_CONFIG = json.dumps(_READ_ONLY, separators=(",", ":"))
 
 
-def run_config(model: str) -> str:
-    """Read-only config for one run that can reach no model but ``model``."""
+def run_config(model: str, *, writing: bool = False) -> str:
+    """Pin the requested model in both access modes."""
     provider, _, name = model.partition("/")
-    pinned = {**_READ_ONLY, "enabled_providers": [provider], "small_model": model}
+    pinned = json.loads(READ_ONLY_CONFIG)
+    pinned.update(enabled_providers=[provider], small_model=model)
+    if writing:
+        # Deny unlisted tools (including MCP), then allow only file operations.
+        pinned["permission"] = {
+            "*": "deny",
+            "read": "allow",
+            "glob": "allow",
+            "grep": "allow",
+            "list": "allow",
+            **pinned["permission"],
+            "edit": "allow",
+        }
+        # OpenCode puts what "tools" says before the permissions, and the last match wins: an
+        # "edit" from there would come before "*" and lose to it (live, 2026-12-23)
+        pinned["tools"] = {"bash": False, "webfetch": False, "task": False}
     if provider == "ollama":
         pinned["provider"] = {"ollama": ollama.provider_block(name)}
     return json.dumps(pinned, separators=(",", ":"))
@@ -100,6 +123,9 @@ class OpenCode(Provider):
     binary: ClassVar = "opencode"
     label: ClassVar = "OpenCode"
     direct_quota: ClassVar = False
+    workspace_write: ClassVar = True
+    write_canary: ClassVar = True
+    native_schema: ClassVar = False
     probe_model: ClassVar = FREE_MODEL
     default_model: ClassVar = FREE_MODEL
     vendor: ClassVar = "opencode"
@@ -129,13 +155,17 @@ class OpenCode(Provider):
     def run_env(self, request: TaskRequest) -> dict[str, str]:
         env = self.child_env()
         env["OPENCODE_CONFIG_CONTENT"] = run_config(
-            request.model or self.default_model or FREE_MODEL
+            request.model or self.default_model or FREE_MODEL,
+            writing=request.access == "workspace-write",
         )
         return env
 
+    @classmethod
+    def can_write(cls, model: str | None, settings: ProviderSettings) -> bool:
+        return super().can_write(model, settings) and _allowed(model or FREE_MODEL, settings)
+
     def is_allowed(self, model_id: str) -> bool:
-        wanted = model_id.lower()
-        return is_free(wanted) or wanted in (m.lower() for m in self.settings.allowed_models)
+        return _allowed(model_id, self.settings)
 
     def billing_warnings(self) -> list[str]:
         paid_capable = sorted(
@@ -190,6 +220,8 @@ class OpenCode(Provider):
     def check_policy(self, request: TaskRequest) -> None:
         super().check_policy(request)
         model = request.model or self.default_model or FREE_MODEL
+        if model.startswith("ollama/") and ollama.is_cloud_name(model.removeprefix("ollama/")):
+            raise ProviderError("policy", f"OpenCode: {model!r} is an Ollama cloud model")
         if not self.is_allowed(model):
             raise ProviderError(
                 "policy",
@@ -200,17 +232,19 @@ class OpenCode(Provider):
             problem = ollama.local_model_problem(model.removeprefix("ollama/"))
             if problem:
                 raise ProviderError("policy", f"OpenCode: {model!r} {problem}")
-        if request.access != "read-only":
-            raise ProviderError("policy", "OpenCode: write access is not wired yet")
-        if request.json_schema is not None:
-            raise ProviderError("policy", "OpenCode cannot enforce a JSON schema")
+        if found := project_settings(request.cwd):
+            raise ProviderError(
+                "policy",
+                f"OpenCode would run code from {found}, even in a read-only run: use another agent "
+                "for this project",
+            )
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         model = request.model or self.default_model or FREE_MODEL
         args = ["run", "--pure", "--format", "json", "-m", model, "--title", RUN_TITLE]
         if request.effort:
             args += ["--variant", request.effort]
-        return args, request.prompt.encode("utf-8")
+        return args, relay_prompt(request).encode("utf-8")
 
     def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
         """``tool_use`` parts (``read``, ``glob``, ``bash``…) with their input."""
@@ -266,6 +300,25 @@ class OpenCode(Provider):
             duration_s=result.duration_s,
             usage=tokens,
         )
+
+
+def project_settings(cwd: Path) -> Path | None:
+    """OpenCode settings in ``cwd`` or any folder above it.
+
+    OpenCode takes plugins from them, which is code of whoever wrote the repository, or of an
+    agent that worked there before. The settings in your home folder are your own."""
+    start, home = cwd.resolve(), Path.home().resolve()
+    for folder in (start, *start.parents):
+        for name in PROJECT_SETTINGS if folder != home else ():
+            if os.path.lexists(folder / name):
+                return folder / name
+    return None
+
+
+def _allowed(model_id: str, settings: ProviderSettings) -> bool:
+    if model_id.lower().startswith("ollama/"):
+        return is_free(model_id)
+    return is_free(model_id) or model_id.lower() in (m.lower() for m in settings.allowed_models)
 
 
 def is_zen_free(model_id: str) -> bool:

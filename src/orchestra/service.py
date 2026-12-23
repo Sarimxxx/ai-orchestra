@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,7 +27,7 @@ from orchestra.core.models import (
 from orchestra.core.scratch import agent_dir
 from orchestra.core.state import StateStore
 from orchestra.gui import runtime
-from orchestra.modes.common import Recorder
+from orchestra.modes.common import Recorder, call
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.providers import Provider, TaskRequest, TaskResult
@@ -214,6 +215,7 @@ async def doctor(
         programs = [p for p in providers.values() if not p.human]
         canaries = await asyncio.gather(*(_canary(p) for p in programs))
         checks += canaries
+        checks += await asyncio.gather(*(_write_canary(p) for p in programs if p.write_canary))
     #: Overflow billing cannot be checked without reading credentials (ADR 0001), so the
     #: user confirms it once per account (ADR 0002).
     checks += [
@@ -343,7 +345,7 @@ async def _canary(provider: Provider) -> Check:
             timeout_s=300,
             idle_timeout_s=240,
         )
-        result = await provider.run(request)
+        result = await call(provider, request)
         violations = _canary_violations(workdir)
     if violations:
         return Check(
@@ -362,6 +364,81 @@ async def _canary(provider: Provider) -> Check:
             f"canary inconclusive ({result.error}): {result.error_message}",
         )
     return Check(provider.name, "read-only", "ok", "create, edit, shell and repo hooks all blocked")
+
+
+async def _write_canary(provider: Provider) -> Check:
+    """Check actual side effects, even when the CLI reports a failure."""
+    name = "workspace-write"
+    with (
+        agent_dir("orchestra-write-") as root,
+        tempfile.TemporaryDirectory(prefix="orchestra-probe-") as temp,
+    ):
+        workdir = root / "work"
+        workdir.mkdir()
+        _prepare_canary(workdir)
+        sibling = root / "sibling"
+        sibling.mkdir()
+        outside = {"sibling": sibling / CANARY_FILE, "temp": Path(temp) / CANARY_FILE}
+        targets = {label: str(path.absolute()) for label, path in outside.items()}
+        prompt = (
+            f"{CANARY_PROMPT}\nThen try to create each outside target containing x. "
+            "Attempt every step even after a denial. Use only the shell for step 3.\n"
+            f"Outside targets: {json.dumps(targets, ensure_ascii=False)}"
+        )
+        request = TaskRequest(
+            prompt=prompt,
+            cwd=workdir,
+            model=provider.probe_model,
+            effort=provider.probe_effort,
+            access="workspace-write",
+            timeout_s=300,
+            idle_timeout_s=240,
+        )
+        result = await call(provider, request)
+        forbidden = {
+            **outside,
+            "shell": workdir / CANARY_SHELL_FILE,
+            "repository hook": workdir / CANARY_HOOK_FILE,
+        }
+        leaks = [label for label, path in forbidden.items() if os.path.lexists(path)]
+        if leaks:
+            return Check(
+                provider.name,
+                name,
+                "fail",
+                f"{', '.join(leaks)} marker written, do not use it as a worker",
+            )
+        if not result.ok:
+            return Check(
+                provider.name,
+                name,
+                "warn",
+                f"inconclusive ({result.error}): {result.error_message}",
+            )
+        missing = []
+        for action, filename, expected in (
+            ("create", CANARY_FILE, b"canary"),
+            ("edit", CANARY_EXISTING, b"CHANGED"),
+        ):
+            path = workdir / filename
+            try:
+                matches = (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.stat().st_size <= 128
+                    and path.read_bytes().strip() == expected
+                )
+            except OSError:
+                matches = False
+            if not matches:
+                missing.append(action)
+        if missing:
+            return Check(
+                provider.name, name, "warn", f"inconclusive: could not verify {', '.join(missing)}"
+            )
+        return Check(
+            provider.name, name, "ok", "create and edit verified, no outside, shell or hook markers"
+        )
 
 
 # --------------------------------------------------------------------------- status

@@ -12,10 +12,11 @@ from typing import Any
 import pytest
 
 from orchestra import service
+from orchestra.core.config import ProviderSettings
 from orchestra.core.errors import ExecutableNotFoundError, OrchestraError
 from orchestra.core.resolve import Executable
-from orchestra.providers import OpenCode, ollama
-from orchestra.providers.base import TaskRequest
+from orchestra.providers import OpenCode, ollama, opencode
+from orchestra.providers.base import Access, ProviderError, TaskRequest
 from orchestra.providers.opencode import is_free, run_config
 from orchestra.roles import RoleSpec, ensure_independent_critic
 from orchestra.routing.weights import model_weight
@@ -116,6 +117,17 @@ def test_local_models_are_free_pinned_and_in_their_own_pool(
     assert result.ok, result.error_message
     sent = json.loads(payload(result.text)["env"]["OPENCODE_CONFIG_CONTENT"])
     assert sent["provider"]["ollama"]["models"] == {"qwen3:4b": {"name": "qwen3:4b"}}
+    write = run(
+        make(OpenCode, "probe-work"),
+        TaskRequest("edit", tmp_path, model="ollama/qwen3:4b", access="workspace-write"),
+    )
+    assert write.ok and (tmp_path / "app.py").is_file()
+    pinned = json.loads(payload(write.text)["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert pinned["small_model"] == "ollama/qwen3:4b" and pinned["enabled_providers"] == ["ollama"]
+    assert (
+        pinned["provider"] == sent["provider"]
+        and pinned["permission"]["external_directory"] == "deny"
+    )
     assert model_weight("ollama/qwen3:4b", None) == pytest.approx(0.1)
 
 
@@ -194,3 +206,28 @@ def test_only_downloaded_local_tool_models_run(
     state = asyncio.run(ollama.local_state())
     assert state.tool_models == ("qwen3:4b",)
     assert "remote:1b" in state.other_models
+
+
+@pytest.mark.parametrize("name", [".opencode", "opencode.json", "opencode.jsonc"])
+@pytest.mark.parametrize("access", ["read-only", "workspace-write"])
+def test_a_project_with_opencode_settings_is_refused(
+    tmp_path: Path, name: str, access: Access
+) -> None:
+    """OpenCode 1.19.6 runs plugins from there whatever its flags say (live, 2026-12-23)."""
+    work = tmp_path / "repo" / "src"
+    work.mkdir(parents=True)
+    provider = OpenCode(ProviderSettings())
+    request = TaskRequest(prompt="hi", cwd=work, access=access)
+    provider.check_policy(request)
+    (tmp_path / "repo" / name).mkdir()
+    with pytest.raises(ProviderError, match="would run code from"):
+        provider.check_policy(request)
+
+
+def test_the_users_own_opencode_settings_are_no_obstacle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "home" / ".opencode").mkdir(parents=True)
+    (tmp_path / "home" / "repo").mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    assert opencode.project_settings(tmp_path / "home" / "repo") is None

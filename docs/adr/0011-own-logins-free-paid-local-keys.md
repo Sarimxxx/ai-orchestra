@@ -61,3 +61,25 @@ What the CLIs report (checked live on 2026-12-16):
 - **GitHub Models removed (phase 17.8, 2026-12-23).** GitHub Models is shut down and is
   not an OpenCode 1.19.6 provider (`providers/opencode.py`), so it is no longer listed as
   a working option.
+
+## Addendum (phase 18.1, 2026-12-23) — free agents as workers
+
+- Providers opt into workspace writing. Routing checks this capability and the
+  model policy for workers and other write requests. Copilot and OpenCode
+  support explicit selection. A check result does not change configuration.
+- Only file operations in the worktree are intended. The controller owns tests.
+  The write probe checks both create and edit and looks for outside, shell and
+  repository hook markers. A failure rules out using the CLI as a worker.
+  An inconclusive result gives no evidence of isolation.
+- For CLIs without native schema enforcement the schema travels in the prompt
+  on stdin. Python validation remains mandatory (ADR 0005). One correction
+  is allowed for malformed output, including any retry owned by the run engine.
+- Existing billing, credential and critic rules remain in force. OpenCode's
+  backends share one vendor for review. Copilot's vendor is GitHub. Neither
+  identifies the actual model developer. Local models cannot be critics.
+- Checked live on 2026-12-23: Copilot 1.0.127 and OpenCode 1.19.6 V1 pass the write canary.
+  They stay out of the default tiers all the same: routing there by default would send code
+  to two more companies without the user's decision.
+- A repository can bring code that OpenCode 1.19.6 runs at startup, whatever its flags say.
+  A project with OpenCode settings is therefore refused, for reading as well. See
+  [provider policies and limits](../providers.md#free-workers-and-structured-answers-phase-181).

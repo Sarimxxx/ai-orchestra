@@ -23,7 +23,7 @@ Verified on copilot 1.0.127 with Copilot Free (2026-12-16):
   on stderr, exit 1, and spends nothing.
 * There is no login-status, model-list or quota command; usage limits and the plan's
   budget surface only as error messages (``copilot help limits``).
-* Writing was not verified live yet, so workspace-write requests are refused.
+* Workspace-write uses scoped permission rules (live write canary passed, 2026-12-23).
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ from orchestra.providers.base import (
     classify_failure,
     iter_json_lines,
 )
+from orchestra.providers.manual import relay_prompt
 
 POOL = "copilot"
 AUTO_MODEL = "auto"
@@ -56,6 +57,7 @@ AUTO_MODEL = "auto"
 READ_ONLY_TOOLS = ("view", "rg", "glob", "lexical_code_search")
 #: Tool kinds denied as well, in case a tool above ever gains a side effect.
 READ_ONLY_DENY = ("shell", "write", "url", "memory")
+WRITE_TOOLS = (*READ_ONLY_TOOLS, "apply_patch", "create", "edit")
 _ALWAYS = (
     "--output-format",
     "json",
@@ -83,12 +85,33 @@ def classify(text: str) -> ErrorKind:
     return classify_failure(text)
 
 
+def _workspace_glob(cwd: Path) -> str:
+    """Use a literal absolute directory. Never interpolate rule syntax or a drive root."""
+    try:
+        resolved = cwd.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ProviderError("policy", "Copilot: cannot resolve workspace path") from exc
+    path = resolved.as_posix()
+    literal = r"(?:[A-Za-z]:)?/[\w. -]+(?:/[\w. -]+)*"
+    if (
+        resolved == resolved.parent
+        or not re.fullmatch(literal, path)
+        or not re.fullmatch(literal, cwd.absolute().as_posix())
+    ):
+        raise ProviderError("policy", f"Copilot: unsafe workspace path for a rule: {path!r}")
+    return f"{path}/**"
+
+
 class Copilot(Provider):
     name: ClassVar = "copilot"
     binary: ClassVar = "copilot"
     label: ClassVar = "Copilot"
     direct_quota: ClassVar = False
+    workspace_write: ClassVar = True
+    write_canary: ClassVar = True
+    native_schema: ClassVar = False
     probe_model: ClassVar = AUTO_MODEL
+    default_model: ClassVar = AUTO_MODEL
     vendor: ClassVar = "github"
     aliases: ClassVar = ("github-copilot",)
     overage_hint: ClassVar = (
@@ -123,10 +146,8 @@ class Copilot(Provider):
 
     def check_policy(self, request: TaskRequest) -> None:
         super().check_policy(request)
-        if request.access != "read-only":
-            raise ProviderError("policy", "Copilot: write access is not verified yet")
-        if request.json_schema is not None:
-            raise ProviderError("policy", "Copilot cannot enforce a JSON schema")
+        if request.access == "workspace-write":
+            _workspace_glob(request.cwd)
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         args = list(_ALWAYS)
@@ -135,11 +156,23 @@ class Copilot(Provider):
             args += ["--reasoning-effort", request.effort]
         if self.settings.max_ai_credits is not None:  # the user's ceiling per task (G9)
             args += ["--max-ai-credits", f"{self.settings.max_ai_credits:g}"]
-        for tool in READ_ONLY_TOOLS:
+        writing = request.access == "workspace-write"
+        if writing:
+            scope = _workspace_glob(request.cwd)
+            args += [
+                "--disallow-temp-dir",
+                "--allow-tool",
+                f"read({scope})",
+                "--allow-tool",
+                f"write({scope})",
+            ]
+        for tool in WRITE_TOOLS if writing else READ_ONLY_TOOLS:
             args += ["--available-tools", tool]
         for kind in READ_ONLY_DENY:
+            if writing and kind == "write":
+                continue
             args += ["--deny-tool", kind]
-        return args, request.prompt.encode("utf-8")
+        return args, relay_prompt(request).encode("utf-8")
 
     def progress_text(self, event: Mapping[str, Any], cwd: Path) -> str | None:
         """``tool.execution_start`` names the tool and its arguments."""

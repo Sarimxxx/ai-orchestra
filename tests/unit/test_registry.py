@@ -24,7 +24,7 @@ from orchestra.providers.registry import (
     section_name,
 )
 from orchestra.roles import parse_role, parse_roles
-from orchestra.routing.router import pool_of
+from orchestra.routing.router import Router, pool_of
 
 
 class _Toy(Provider):
@@ -103,6 +103,18 @@ def test_doctor_lists_overage_hints_from_the_classes(toy: type[Provider]) -> Non
     hints = {name: provider.overage_hint for name, provider in providers.items()}
     assert hints["toy-cli"] == "keep Toy credits off"
     assert "Codex" in (hints["codex"] or "")
+
+
+def test_writer_capability_is_opt_in(toy: type[Provider]) -> None:
+    settings = Settings.model_validate({"routing": {"tiers": {"standard": ["toy", "copilot"]}}})
+    router = Router(settings, {}, available=(toy.name, "copilot"))
+    assert [r.role.provider for r in router.decide("worker").ranked] == ["copilot"]
+    assert [r.role.provider for r in router.decide("planner", "standard").ranked] == [
+        toy.name,
+        "copilot",
+    ]
+    pinned = Settings.model_validate({"roles": {"worker": "toy"}})
+    assert Router(pinned, {}, available=(toy.name,)).decide("worker").chosen is None
 
 
 def test_names_and_aliases_must_be_unique_and_well_formed(toy: type[Provider]) -> None:

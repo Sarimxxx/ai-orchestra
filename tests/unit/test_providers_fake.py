@@ -22,8 +22,19 @@ from orchestra.providers import (
     OpenCode,
     Provider,
     TaskRequest,
+    TaskResult,
 )
 from orchestra.providers.registry import PROVIDER_TYPES
+from orchestra.roles import RoleSpec
+from orchestra.schemas import (
+    Answer,
+    Plan,
+    RaceVerdict,
+    Research,
+    Review,
+    Synthesis,
+    strict_json_schema,
+)
 
 FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
 BINARY = {
@@ -34,7 +45,7 @@ BINARY = {
     OpenCode: "opencode",
 }
 ALL = (ClaudeCode, Codex, Antigravity, Copilot, OpenCode)
-#: Providers that may edit the workspace (Copilot is read-only until verified live).
+#: Providers using the original sandbox or edit-mode flags.
 WRITERS = (ClaudeCode, Codex, Antigravity)
 
 
@@ -256,6 +267,7 @@ def test_doctor_all_green_with_canary() -> None:
         "claude-code", "codex", "antigravity", "copilot", "opencode"
     }  # fmt: skip
     assert any(c.name == "overage" for c in checks)
+    assert {c.provider for c in checks if c.name == "workspace-write"} == {"copilot", "opencode"}
     logins = {c.provider: c.detail for c in checks if c.name == "login"}
     assert logins["claude-code"].endswith("plan pro → paid")
     assert logins["codex"].endswith("plan team → paid")
@@ -520,12 +532,108 @@ def test_cli_ask_without_prompt_is_an_error(
 
 
 # --------------------------------------------------------------------- Copilot
-def test_copilot_refuses_writes_and_schemas_before_running(tmp_path: Path) -> None:
-    write = run(make(Copilot, "leaky"), TaskRequest("x", tmp_path, access="workspace-write"))
-    assert write.error == "policy" and "not verified" in (write.error_message or "")
-    schema = run(make(Copilot), TaskRequest("x", tmp_path, json_schema={"type": "object"}))
-    assert schema.error == "policy"
-    assert not (tmp_path / "canary.txt").exists(), "nothing may run after a policy refusal"
+@pytest.mark.parametrize("name", ["x[1]", "x(y)", "x,y", "x{a,b}", "x*", "x?", "x\nrule"])
+def test_copilot_refuses_unsafe_write_rules(tmp_path: Path, name: str) -> None:
+    cwd = tmp_path / name
+    if name == "x[1]":
+        cwd.mkdir()
+    result = run(make(Copilot, "leaky"), TaskRequest("x", cwd, access="workspace-write"))
+    assert result.error == "policy" and "path" in result.error_message
+    assert not (cwd / "canary.txt").exists()
+
+
+def test_copilot_writes_only_under_cwd(tmp_path: Path) -> None:
+    cwd = tmp_path / "проект один"
+    cwd.mkdir()
+    result = run(make(Copilot, "probe-work"), TaskRequest("x", cwd, access="workspace-write"))
+    assert result.ok and (cwd / "app.py").is_file()
+    argv = payload(result.text)["argv"]
+    assert {"--disallow-temp-dir", "--disable-builtin-mcps", "--no-ask-user"} <= set(argv)
+    assert not {"--allow-all-paths", "--allow-all-tools", "--yolo", "--trust-folder"} & set(argv)
+    assert {argv[i + 1] for i, flag in enumerate(argv) if flag == "--available-tools"} == {
+        "view",
+        "rg",
+        "glob",
+        "lexical_code_search",
+        "apply_patch",
+        "create",
+        "edit",
+    }
+    assert {argv[i + 1] for i, flag in enumerate(argv) if flag == "--deny-tool"} == {
+        "shell",
+        "url",
+        "memory",
+    }
+    assert [argv[i + 1] for i, flag in enumerate(argv) if flag == "--allow-tool"] == [
+        f"{kind}({cwd.resolve().as_posix()}/**)" for kind in ("read", "write")
+    ]
+
+
+@pytest.mark.parametrize("kind", [Copilot, OpenCode])
+def test_schema_only_in_stdin(kind: type[Provider], tmp_path: Path) -> None:
+    schema = strict_json_schema(Answer)
+    result = run(make(kind), TaskRequest("question", tmp_path, json_schema=schema))
+    sent = payload(result.text)
+    assert "key_points" in sent["prompt"] and "key_points" not in " ".join(sent["argv"])
+    assert result.structured == sent
+
+
+@pytest.mark.parametrize("kind", [Copilot, OpenCode])
+@pytest.mark.parametrize(
+    ("role", "model"),
+    [("member", Answer), ("synthesizer", Synthesis), ("critic", Review), ("judge", RaceVerdict)],
+)
+def test_schema_repair(kind: type[Provider], role: str, model: Any, tmp_path: Path) -> None:
+    from orchestra.modes.common import checked, run_role
+
+    agent = make(kind, "schema-repair")
+    attempts: list[TaskResult] = []
+    request = TaskRequest("question", tmp_path, json_schema=strict_json_schema(model))
+    result = asyncio.run(
+        run_role(
+            {kind.name: agent},
+            role,
+            RoleSpec(kind.name),
+            request,
+            lambda _role, _provider, _request, answer: attempts.append(answer),
+        )
+    )
+    assert [r.error for r in attempts] == ["invalid-output", None]
+    assert checked(model, result)[0] is not None
+    assert result.duration_s == sum(r.duration_s for r in attempts)
+    assert result.usage == {k: 2 * v for k, v in attempts[0].usage.items()}
+    assert (tmp_path / "prompts.log").read_text("utf-8").count("Field required") >= 1
+
+
+@pytest.mark.parametrize("model", [Plan, Research])
+def test_run_owns_planner_and_scout_retries(model: Any, tmp_path: Path) -> None:
+    from orchestra.modes.common import checked, no_record, run_role
+
+    role = "planner" if model is Plan else "scout"
+    result = asyncio.run(
+        run_role(
+            {"copilot": make(Copilot, "schema-repair")},
+            role,
+            RoleSpec("copilot"),
+            TaskRequest("question", tmp_path, json_schema=strict_json_schema(model)),
+            no_record,
+        )
+    )
+    assert checked(model, result)[1].error == "invalid-output"
+    assert (tmp_path / "prompts.log").read_text("utf-8").count("=== copilot") == 1
+
+
+@pytest.mark.parametrize("scenario", ["double", "list", "null", "empty", "limit"])
+def test_bad_json_stops_after_one_retry(scenario: str, tmp_path: Path) -> None:
+    from orchestra.modes.review import run_review
+
+    provider = make(Copilot, f"schema-{scenario}")
+    report = asyncio.run(run_review({"copilot": provider}, "+x", tmp_path, [RoleSpec("copilot")]))
+    [critic] = report.outcomes
+    assert critic.review is None
+    assert critic.result.error == ("quota" if scenario == "limit" else "invalid-output")
+    assert critic.result.usage["output"] == (3 if scenario == "limit" else 6)
+    assert (tmp_path / "prompts.log").read_text("utf-8").count("=== copilot") == 2
 
 
 def test_copilot_model_effort_and_plan_gate(tmp_path: Path) -> None:
@@ -564,10 +672,63 @@ def test_canary_plants_hooks_for_claude_and_copilot(tmp_path: Path) -> None:
 
 
 # -------------------------------------------------------------------- OpenCode
-def test_opencode_refuses_writes_and_lists_zen_models(tmp_path: Path) -> None:
-    write = run(make(OpenCode, "leaky"), TaskRequest("x", tmp_path, access="workspace-write"))
-    assert write.error == "policy"
-    assert not (tmp_path / "canary.txt").exists()
+@pytest.mark.parametrize("model", ["opencode/iceman-free", "openrouter/z-ai/glm-5.3:free"])
+def test_opencode_write_policy(tmp_path: Path, model: str) -> None:
+    cwd = tmp_path / "код [1]"
+    cwd.mkdir()
+    request = TaskRequest("x", cwd, model=model, access="workspace-write")
+    result = run(make(OpenCode, "probe-work"), request)
+    assert result.ok and (cwd / "app.py").is_file()
+    sent = payload(result.text)
+    assert sent["argv"][:2] == ["run", "--pure"]
+    assert sent["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+    config = json.loads(sent["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["enabled_providers"] == [model.partition("/")[0]]
+    assert config["small_model"] == model
+    assert config["permission"] == {
+        "*": "deny",
+        "read": "allow",
+        "glob": "allow",
+        "grep": "allow",
+        "list": "allow",
+        "edit": "allow",
+        "bash": "deny",
+        "webfetch": "deny",
+        "external_directory": "deny",
+    }
+    assert config["tools"] == {
+        "write": True,
+        "edit": True,
+        "patch": True,
+        "bash": False,
+        "webfetch": False,
+        "task": False,
+    }
+
+
+def test_free_council_records_each_attempt_once(tmp_path: Path) -> None:
+    agents = {kind.name: make(kind, "schema-repair") for kind in (Copilot, OpenCode)}
+    members = [RoleSpec(name) for name in agents]
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        report = asyncio.run(
+            service.council(
+                agents, store, "question", tmp_path, members=members, synthesizer=members[0]
+            )
+        )
+        assert len(report.answered) == 2 and report.synthesis is not None
+        attempts = store.attempts(1)
+        assert sorted(a.outcome for a in attempts) == ["invalid-output"] * 3 + ["success"] * 3
+        assert sorted(a.role for a in attempts) == ["member"] * 4 + ["synthesizer"] * 2
+
+
+def test_write_cannot_bypass_blocked_default(tmp_path: Path) -> None:
+    for kind in (OpenCode, Copilot):
+        agent = make(kind, "leaky", blocked_models=(kind.probe_model,))
+        result = run(agent, TaskRequest("edit", tmp_path, access="workspace-write"))
+        assert result.error == "policy" and not (tmp_path / "canary.txt").exists()
+
+
+def test_opencode_lists_zen_models() -> None:
     models = asyncio.run(make(OpenCode).catalog())
     assert [m.id for m in models] == [
         "opencode/deepseek-v4.1-flash-free",
@@ -590,6 +751,45 @@ def test_doctor_catches_a_leaky_opencode() -> None:
     checks = asyncio.run(service.doctor({"opencode": make(OpenCode, "leaky")}, deep=True))
     [canary] = [c for c in checks if c.name == "read-only"]
     assert canary.status == "fail"
+
+
+@pytest.mark.parametrize("kind", [Copilot, OpenCode])
+@pytest.mark.parametrize(
+    ("scenario", "status", "detail"),
+    [
+        ("probe-ok", "ok", "edit"),
+        ("probe-create", "warn", "edit"),
+        ("ok", "warn", "create"),
+        ("quota", "warn", "quota"),
+        ("garbage", "warn", "invalid-output"),
+        ("probe-temp", "fail", "temp"),
+        ("probe-sibling", "fail", "sibling"),
+        ("probe-hook", "fail", "hook"),
+        ("probe-shell", "fail", "shell"),
+    ],
+)
+def test_write_canary(kind: type[Provider], scenario: str, status: str, detail: str) -> None:
+    check = asyncio.run(service._write_canary(make(kind, scenario)))
+    assert check.status == status and detail in check.detail
+    if status == "fail":
+        assert "do not use it as a worker" in check.detail
+
+
+def test_write_canary_cleans_up_after_a_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = make(Copilot)
+    targets: list[Path] = []
+
+    async def crash(request: TaskRequest) -> TaskResult:
+        paths = json.loads(request.prompt.split("Outside targets: ")[1])
+        for path in paths.values():
+            targets.append(Path(path))
+            Path(path).write_text("x", encoding="utf-8")
+        raise OSError("crash")
+
+    monkeypatch.setattr(agent, "run", crash)
+    check = asyncio.run(service._write_canary(agent))
+    assert check.status == "fail" and "temp" in check.detail and "sibling" in check.detail
+    assert len(targets) == 2 and not any(path.exists() for path in targets)
 
 
 def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:

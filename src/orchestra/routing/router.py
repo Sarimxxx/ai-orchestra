@@ -18,10 +18,11 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 
-from orchestra.core.config import PlanKind, Settings, Strategy, Tier
+from orchestra.core.config import PlanKind, ProviderSettings, Settings, Strategy, Tier
+from orchestra.core.errors import OrchestraError
 from orchestra.core.models import ProviderName
-from orchestra.providers.registry import PROVIDER_TYPES
-from orchestra.roles import RoleSpec, parse_role
+from orchestra.providers.registry import PROVIDER_TYPES, section_name
+from orchestra.roles import RoleSpec, ensure_independent_critic, parse_role
 from orchestra.routing.costmodel import CostEstimate
 from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolState, PoolView
@@ -126,6 +127,7 @@ class Router:
         *,
         exclude_vendors: Collection[str] = (),
         exclude: Collection[RoleSpec] = (),
+        require_write: bool = False,
         climb: bool = False,
         unpinned: bool = False,
     ) -> RouteDecision:
@@ -135,6 +137,17 @@ class Router:
         excluded: list[tuple[RoleSpec, str]] = []
         for index, role in enumerate(candidates):
             reason = self._exclusion(role, exclude_vendors, exclude)
+            if not reason and (require_write or role_name == "worker"):
+                settings = self.settings.providers.section(section_name(role.provider))
+                if not PROVIDER_TYPES[role.provider].can_write(
+                    role.model, settings or ProviderSettings()
+                ):
+                    reason = "workspace-write unavailable for this provider or model"
+            if not reason and role_name == "critic":
+                try:
+                    ensure_independent_critic(role, None)
+                except OrchestraError as exc:
+                    reason = str(exc)
             if reason:
                 excluded.append((role, reason))
                 continue

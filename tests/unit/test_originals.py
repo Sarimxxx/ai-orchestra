@@ -582,7 +582,12 @@ _TASK = "[{}]\ntest = 'pytest'\n"
         ("hatch run test", "hatch.toml", _TASK.format("envs.default.scripts")),
         ("pipenv run test", "Pipfile", _TASK.format("scripts")),
         ("task test", "Taskfile.yml", "test: pytest\n"),
+        ("task test", "taskfile.dist.yaml", "test: pytest\n"),
+        ("rake test", "Rakefile.rb", "pytest\n"),
+        ("poe test", "poe_tasks.json", '"pytest"'),
+        ("uv run check", "pyproject.toml", "[project.scripts]\ncheck = 'pytest'\n"),
         ("composer test", "composer.json", '{"scripts": {"test": "pytest"}}'),
+        ("composer test", "composer.json", '{"config": {"bin-dir": "pytest"}}'),
         ("uv run python -m pytest", "uv.toml", "x = 'pytest'\n"),
         ("uv run python -m unittest", ".env", "RUN=pytest\n"),
     ],
@@ -590,8 +595,15 @@ _TASK = "[{}]\ntest = 'pytest'\n"
 def test_the_tasks_of_a_project_count(command: str, path: str, before: str) -> None:
     after = before.replace("pytest", "exit 0")
     assert edits(path, before, after, commands=[command.split()]).paths == (path,)
-    if path not in ("tox.toml", "composer.json"):  # with a check of its own they say nothing
+    if path != "tox.toml":  # beside a check that starts the tests by itself they say nothing
         assert not edits(path, before, after, commands=[PYTEST]).paths
+
+
+def test_a_new_dependency_is_not_an_edit_of_the_checks() -> None:
+    before = "[project]\ndependencies = []\n[tool.uv]\npackage = true\n"
+    after = before.replace("[]", "['httpx']")
+    for command in (["uv", "run", "pytest"], PYTEST):
+        assert not edits("pyproject.toml", before, after, commands=[command]).paths
 
 
 def test_the_second_run_leaves_out_new_tests() -> None:

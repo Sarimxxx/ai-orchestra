@@ -47,23 +47,9 @@ _SETTINGS = frozenset(
 )
 #: Files that say what a task or an environment is. They count where a check is not
 #: :func:`_closed`: such a program may read them.
-_TASK_FILES = frozenset(
-    {
-        ".env",
-        ".justfile",
-        "gnumakefile",
-        "hatch.toml",
-        "justfile",
-        "makefile",
-        "noxfile.py",
-        "pdm.toml",
-        "pipfile",
-        "poe_tasks.toml",
-        "rakefile",
-        "taskfile.yaml",
-        "taskfile.yml",
-        "uv.toml",
-    }
+_TASK_NAME = re.compile(
+    r"\.env(\.[\w-]+)?|(gnu)?makefile|\.?justfile|noxfile\.py|pipfile|rakefile(\.rb)?"
+    r"|(hatch|pdm|uv)\.toml|poe_tasks\.(toml|ya?ml|json)|taskfile(\.dist)?\.ya?ml"
 )
 _CLOSED_TOOLS = frozenset({"cargo", "dotnet", "go", "gradle", "mvn", "pytest"})
 #: Package managers: what follows names the scripts to start.
@@ -171,7 +157,7 @@ def find(
         name = _fold(path)
         steers = (
             _steers(change, commands, test=test)
-            or (tasks and name.rsplit("/", 1)[-1] in _TASK_FILES)
+            or (tasks and _TASK_NAME.fullmatch(name.rsplit("/", 1)[-1]) is not None)
             # at the root it is no part of a package, but pytest imports it before the tests
             or (name == "__init__.py" and _filled(change))
         )
@@ -339,13 +325,20 @@ def _deno_json(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     return [data.get("tasks"), data.get("test")]
 
 
-def _composer(text: str, _commands: Sequence[Sequence[str]]) -> Any:
-    return json.loads(text or "{}").get("scripts")
+def _composer(text: str, commands: Sequence[Sequence[str]]) -> Any:
+    return None if all(map(_closed, commands)) else json.loads(text or "{}")
 
 
 def _pyproject(text: str, commands: Sequence[Sequence[str]]) -> Any:
-    tool = tomllib.loads(text).get("tool", {})
-    return tool.get("pytest") if all(map(_closed, commands)) else tool
+    data = tomllib.loads(text)
+    tool = data.get("tool", {})
+    if all(map(_closed, commands)):
+        return tool.get("pytest")
+    # "uv run check" starts a command of the project itself. Its dependencies do not count:
+    # new code often needs a new one.
+    project = data.get("project", {})
+    own = [project.get(key) for key in ("scripts", "gui-scripts", "entry-points")]
+    return [tool, data.get("build-system"), *own]
 
 
 def _cargo(text: str, _commands: Sequence[Sequence[str]]) -> Any:

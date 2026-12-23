@@ -145,6 +145,8 @@ a user without a second vendor must still be able to work. What changes is what 
 - A helper outside the test folders that old tests import is code too, unless a check names it.
   So is a script or a settings file that only an npm script or a Makefile names
   (`"test": "node tools/run.js"`).
+- A new dependency is not put back, because new code often needs it. It could bring a plugin
+  that changes the checks: the critic and a person see it in the diff.
 - The step that proves a reproduction sees that the checks fail, not which test failed. Where
   they were red already, the new test may reproduce nothing.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit

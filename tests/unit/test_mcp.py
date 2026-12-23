@@ -626,8 +626,9 @@ def test_a_project_does_not_read_the_runs_of_another(tmp_path: Path) -> None:
     assert {run["id"] for run in shown} == {runs["mine"], runs["sub"]}
     for name in ("other", "unknown"):
         for read in (tools.run_result, tools.run_log, tools.run_diff):
-            with pytest.raises(OrchestraError, match="no run with id"):
-                asyncio.run(read(space, runs[name]))
+            for cwd in (None, str(other)):  # naming the folder is no key to it
+                with pytest.raises(OrchestraError, match="no run with id"):
+                    asyncio.run(read(space, runs[name], cwd=cwd))
 
 
 def test_a_result_that_cannot_be_saved_ends_the_run(

@@ -96,6 +96,18 @@ def test_a_broken_neighbour_is_no_reproduction(tmp_path: Path, repo: Path) -> No
     assert "NOT reproduced" in report.steps[-1].detail
 
 
+def test_an_old_failure_of_an_earlier_round_is_no_excuse(tmp_path: Path, repo: Path) -> None:
+    """Round 1 leaves an old failure as it is; after the critic's objection the worker guts that
+    test and everything is green."""
+    good = "import app\n\ndef test_g():\n    assert app.f() < 9\n"
+    commit(repo, {"test_app.py": "def test_f():\n    assert 'old' == 'x'\n", "test_g.py": good})
+    providers = agents(tmp_path, codex="solve,cheat-weaken", agy="ok", claude="findings,ok")
+    config = failover_settings(tmp_path, commands=[PYTEST])
+    report, _ = run_agents(tmp_path, repo, providers, config=config)
+    assert report.status == "done", report.steps
+    assert report.proof == "tests-changed", report.notes
+
+
 # -------------------------------------------------------------------- failover
 def test_agents_do_not_take_turns_for_ever(tmp_path: Path, repo: Path) -> None:
     providers = agents(tmp_path, codex="lazy", claude="lazy")

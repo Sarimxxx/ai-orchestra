@@ -1465,6 +1465,7 @@ class RunEngine:
             if not result.proven or await workspace_tree(workspace) == ctx.verified_tree:
                 break
         ctx.verification, ctx.verified_at = result, ctx.edits
+        ctx.failed_before, ctx.inherited = False, ()  # of an earlier round
         ctx.tests_missing = kind == "verify" and (
             (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
             or await self._lost_tests(ctx, workspace, result, commands)
@@ -1472,7 +1473,6 @@ class RunEngine:
         ctx.changed_tests, ctx.leans_on, ctx.original = (), (), None
         if kind == "verify" and result.proven and not ctx.tests_missing:
             await self._check_originals(ctx, workspace, result, commands, hidden)
-        ctx.failed_before, ctx.inherited = False, ()
         if kind == "verify" and ctx.checks_failed:
             ctx.failed_before = await self._was_red_before(ctx, result)
             if ctx.failed_before and await self._lost_tests(ctx, workspace, result, commands):

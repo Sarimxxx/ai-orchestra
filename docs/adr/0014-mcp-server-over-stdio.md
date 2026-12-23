@@ -81,5 +81,5 @@ common way these clients take tools, with typed arguments and structured results
   in (or of a folder above or below it). All projects share one database, and another vendor's
   agent has no business in it. Runs that do not say where they worked (`ask` and `council` of the
   CLI) are left out. `run_diff` names a `proof` only while the branch is where the run left it.
-- `ask`, `council` and `review`, which answer in the same call, do not watch `orchestra cancel`; the
-  client ends them by closing the call.
+- `ask`, `council` and `review`, which answer in the same call, do not watch `orchestra cancel`: such a
+  request has no effect on them. Use `council_start` and `review_start` to be able to stop one.

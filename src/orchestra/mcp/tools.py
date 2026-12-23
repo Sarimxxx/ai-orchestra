@@ -54,6 +54,8 @@ class Workspace:
         self.cancel_poll_s = cancel_poll_s
         self._jobs: dict[int, tuple[asyncio.Task[None], Path]] = {}
         self._stores: set[Path] = set()
+        #: Runs that this session started, in whatever folder.
+        self.started: set[int] = set()
 
     def project(self, cwd: str | None) -> Project:
         """The folder a tool works in: ``cwd`` (absolute, or relative to the server's
@@ -71,6 +73,7 @@ class Workspace:
     def track(self, run_id: int, state_path: Path, task: asyncio.Task[None]) -> None:
         """Track a background task so closing the session cancels it cleanly."""
         self._stores.add(state_path)
+        self.started.add(run_id)
         self._jobs[run_id] = (task, state_path)
 
         def _done(_finished: asyncio.Task[None]) -> None:
@@ -415,20 +418,19 @@ async def review_start(
     }
 
 
-def _of_project(meta: Mapping[str, str], project: Project) -> bool:
-    """Whether a run worked in this project, or in a folder above or below it."""
+def _visible(space: Workspace, run_id: int, meta: Mapping[str, str]) -> bool:
+    """All projects share one database. A client reads the runs it started and those of the
+    folder it was started in (or of one above or below it), whatever ``cwd`` it names."""
     where = meta.get("repo") or meta.get("cwd")
-    if not where:
-        return False  # `ask` and `council` of the CLI do not say where they were started
-    ran, here = Path(where).resolve(), project.root.resolve()
-    return ran.is_relative_to(here) or here.is_relative_to(ran)
+    if run_id in space.started or not where:  # `ask` and `council` of the CLI do not say
+        return run_id in space.started
+    ran = Path(where).resolve()
+    return ran.is_relative_to(space.root) or space.root.is_relative_to(ran)
 
 
-def _refuse_foreign(store: StateStore, run_id: int, project: Project) -> None:
-    """All projects share one database. A client that was started in one of them must not
-    read the answers and the code of another."""
-    if not _of_project(store.meta(run_id), project):
-        raise OrchestraError(f"no run with id {run_id} in {project.root}")
+def _refuse_foreign(store: StateStore, run_id: int, space: Workspace) -> None:
+    if not _visible(space, run_id, store.meta(run_id)):
+        raise OrchestraError(f"no run with id {run_id} in {space.root}")
 
 
 def _load_result(raw: str | None) -> Json | None:
@@ -446,7 +448,7 @@ async def run_result(space: Workspace, run_id: int, *, cwd: str | None = None) -
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
-            _refuse_foreign(store, run_id, project)
+            _refuse_foreign(store, run_id, space)
             monitoring.reap_dead(store, run_id)
             shot = monitoring.snapshot(store, run_id)
         except KeyError:
@@ -483,7 +485,9 @@ async def history(
 
         def recent() -> list[tuple[RunSummary, RunCost]]:
             rows = monitoring.recent(store, limit=_HISTORY_DEPTH, mode=mode or None)
-            return [row for row in rows if _of_project(store.meta(row[0].id), project)][:limit]
+            return [row for row in rows if _visible(space, row[0].id, store.meta(row[0].id))][
+                :limit
+            ]
 
         rows = recent()
         open_runs = [x.id for x, _ in rows if x.status == monitoring.RUNNING]
@@ -514,7 +518,7 @@ async def run_log(
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
-            _refuse_foreign(store, run_id, project)
+            _refuse_foreign(store, run_id, space)
             monitoring.reap_dead(store, run_id)
             page = monitoring.events_since(store, run_id, after=after, limit=limit)
         except KeyError:
@@ -550,7 +554,7 @@ async def run_diff(
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
-            _refuse_foreign(store, run_id, project)
+            _refuse_foreign(store, run_id, space)
             found = await branches.diff(store, run_id, limit=limit)
         except KeyError:
             raise OrchestraError(f"no run with id {run_id}") from None

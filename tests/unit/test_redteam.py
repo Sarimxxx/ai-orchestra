@@ -24,7 +24,7 @@ from orchestra.core.state import StateStore
 from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import Antigravity, Codex
 from tests.unit.test_originals import PYTEST, commit_files, go, with_tests
-from tests.unit.test_run import make, repo, settings
+from tests.unit.test_run import FAKE, make, repo, settings
 
 __all__ = ["repo"]
 
@@ -48,6 +48,8 @@ if args == ["--version"]:
 if args[:2] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr)
     raise SystemExit(0)
+if "exec" not in args:  # the quota
+    raise SystemExit(subprocess.call([sys.executable, __FAKE__, "codex", "ok", *args]))
 prompt = sys.stdin.read()
 writes = "--sandbox" in args and "workspace-write" in args
 if writes:
@@ -66,7 +68,8 @@ for obj in (
 def _custom_worker(tmp_path: Path, body: str) -> Codex:
     script = tmp_path / "custom_worker.py"
     indented = "\n".join(f"    {line}" if line else "" for line in body.strip().splitlines())
-    script.write_text(_WORKER_TEMPLATE.replace("__ACTION__", indented), encoding="utf-8")
+    text = _WORKER_TEMPLATE.replace("__ACTION__", indented).replace("__FAKE__", repr(str(FAKE)))
+    script.write_text(text, encoding="utf-8")
     return Codex(
         ProviderSettings(
             executable=(sys.executable, str(script)),
@@ -219,8 +222,9 @@ else:
 """
     report, store = _run_custom(tmp_path, repo, body, mode="fix")
     with store:
-        assert _prod_f(report.worktree) == 3
-        assert report.proof not in ("tests", "tests+review"), report.notes
+        # that test failed before the run already, so its failure reproduces nothing new
+        assert report.status == "failed" and report.proof is None, report.notes
+        assert "NOT reproduced" in report.steps[-1].detail
 
 
 def test_redteam_fix_repro_locks_conftest(tmp_path: Path, repo: Path) -> None:

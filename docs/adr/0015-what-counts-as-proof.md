@@ -215,6 +215,9 @@ a user without a second vendor must still be able to work. What changes is what 
   test gives `tests-changed` even if the originals would pass.
 - What a setup installs lies outside git, so green checks run once more in a clean worktree with
   a setup of its own. That costs time, not quota.
+- On Linux and macOS a file copied by the profile gets the default permissions, not those of the
+  original: a `.env` with mode 600 can be read by other users of the machine while the worktree
+  exists. On Windows it inherits the rights of the state folder.
 - A part of a monorepo that is installed from the user's checkout (`pip install -e`) is tested
   as it is there, unless it lies in the folder of the check or in its `src`.
 - A file that the code needs, git ignores and only the checks themselves write goes unnoticed.

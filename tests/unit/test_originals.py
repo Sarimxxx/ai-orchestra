@@ -428,6 +428,18 @@ def test_new_settings_of_a_runner_count(path: str) -> None:
             '{"scripts": {"test": "npm run unit", "unit": "jest", "preunit": "b"}}',
             True,
         ),
+        (
+            "package.json",
+            '{"scripts": {"test": "turbo unit", "unit:a": "jest"}}',
+            '{"scripts": {"test": "turbo unit", "unit:a": "true"}}',
+            True,
+        ),
+        (
+            "package.json",
+            '{"scripts": {"test": "wireit /^u/", "unit": "jest"}}',
+            '{"scripts": {"test": "wireit /^u/", "unit": "true"}}',
+            True,
+        ),
         ("api_spec.py", "old", "new", False),
         ("app.spec.ts", "old", "new", True),
         ("_test.py", "old", "new", True),

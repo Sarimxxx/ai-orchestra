@@ -957,9 +957,10 @@ async def _run_checks(
         log_parts.append(f"$ {' '.join(command)}\n{result.stdout_text}{result.stderr_text}")
         output = (result.stdout_text + result.stderr_text).replace("\r\n", "\n")
         found = pytest_run.read(counted) if wrapped else None
-        if wrapped and result.ok and found is None:
-            # the code ended the process with exit code 0, before pytest was done
-            log_parts.append("[pytest was ended before it could finish: exit 0 is no result]")
+        if wrapped and found is None and not result.killed and result.returncode in (0, 5):
+            # the code ended the process as if all was well, or as if there were no tests
+            why = f"exit {result.returncode} is no result"
+            log_parts.append(f"[pytest was ended before it could finish: {why}]")
             log = _tail("\n".join(log_parts))
             return VerifyResult(False, log, tuple(shown), 1, tuple(empty))
         if found is not None:

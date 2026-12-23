@@ -278,11 +278,13 @@ def _test_scripts(scripts: Any, named: Collection[str]) -> Any:
     while todo:
         user = todo.pop()
         text = str(scripts[user])
-        if "*" in text:  # a pattern of names, or of files: it may mean any script
+        if re.search(r"[*?{\[(]|/\S+/", text):  # a pattern may mean any script
             return scripts
         for name in scripts:
-            # npm runs "prebuild" and "postbuild" around "build" by itself
-            if name not in used and (name in text or name in (f"pre{user}", f"post{user}")):
+            # npm runs "prebuild" and "postbuild" around "build" by itself; a runner may take
+            # "unit" for every "unit:…"
+            around = name in (f"pre{user}", f"post{user}")
+            if name not in used and (around or name.split(":")[0] in text):
                 used.add(name)
                 todo.append(name)
     return {name: scripts[name] for name in used}

@@ -66,9 +66,10 @@ def test_modules_of_the_project_do_not_replace_the_runner(tmp_path: Path, name: 
     assert not found.passed and "assert 0" in found.log, found.log
 
 
-def test_one_command_cut_short_spoils_the_others(tmp_path: Path) -> None:
+@pytest.mark.parametrize("code", [0, 5])
+def test_one_command_cut_short_spoils_the_others(tmp_path: Path, code: int) -> None:
     (tmp_path / "test_ok.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
-    (tmp_path / "test_cut.py").write_text("import os\nos._exit(0)\n", encoding="utf-8")
+    (tmp_path / "test_cut.py").write_text(f"import os\nos._exit({code})\n", encoding="utf-8")
     commands = [[*PYTEST, "test_ok.py"], [*PYTEST, "test_cut.py"]]
     found = asyncio.run(verify(tmp_path, commands, timeout_s=60))
     assert not found.passed and found.outcome == "failed"

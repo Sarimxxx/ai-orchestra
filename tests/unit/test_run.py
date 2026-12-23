@@ -407,7 +407,7 @@ def test_split_command() -> None:
 
 def test_a_worker_that_changes_nothing_is_caught(tmp_path: Path, repo: Path) -> None:
     """Live finding: an agent answered "done" without touching a file."""
-    report, store = run(tmp_path, repo, "auto", worker="lazy")
+    report, store = run(tmp_path, repo, "auto", worker="lazy", handoff=False)
     assert report.status == "failed"
     assert "changed no file" in report.steps[-1].detail
     store.close()

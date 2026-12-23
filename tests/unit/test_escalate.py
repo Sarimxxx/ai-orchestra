@@ -165,7 +165,7 @@ def test_dry_run_shows_the_ladder_and_runs_nothing(tmp_path: Path, repo: Path) -
 
 def test_a_failed_plan_stops_before_any_rung(tmp_path: Path, repo: Path) -> None:
     providers: dict[str, Provider] = {
-        "codex": make(Codex),
+        "codex": make(Codex, "garbage"),  # it would take over the plan
         "antigravity": make(Antigravity, "garbage"),
     }
     with StateStore(tmp_path / "s.sqlite3") as store:

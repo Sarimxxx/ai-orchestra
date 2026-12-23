@@ -1,6 +1,7 @@
 # ai-orchestra — notes for AI assistants
 
-Subscription-only orchestrator for the official `claude`, `codex` and `agy` CLIs.
+Local orchestrator for the official agent CLIs (`claude`, `codex`, `agy`, `copilot`, `opencode`)
+on the user's own logins: paid or free plans, local models, keys kept by a CLI (ADR 0011).
 The approved design lives in `docs/adr/` and `docs/architecture.md` (phase 7); research
 inputs are in `docs/research/` (AI-generated — treat as leads, verify before relying).
 
@@ -19,6 +20,8 @@ inputs are in `docs/research/` (AI-generated — treat as leads, verify before r
 5. One account per vendor; failover only across vendors.
 6. Unmodified binaries; never spoof `CLAUDE_CODE_ENTRYPOINT`.
 7. Local, human-supervised runs; no daemon/server mode.
+8. A repository never chooses commands, or files to copy to agents: `[verify]`, `[modes]` and
+   `[projects."…"]` are read from the user config only (ADR 0015).
 
 ## Engineering rules
 - Launch only native executables via `core/process.run_process`; prompts go through stdin, never argv.

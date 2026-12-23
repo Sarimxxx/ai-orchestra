@@ -13,7 +13,9 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -23,6 +25,7 @@ from pathlib import Path
 from typing import Literal
 
 from orchestra import pytest_run
+from orchestra.checks import Check, Failure
 from orchestra.core.env import build_child_env, strip_proxy_credentials
 from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.process import (
@@ -133,6 +136,9 @@ class Workspace:
     #: Where ``path`` led when the worktree was made. A junction put in its place later, say
     #: to the user's own checkout, must not be followed.
     real: Path | None = None
+    #: Files copied from the user's checkout (``.env``): never part of a diff or a commit,
+    #: whatever becomes of ``.gitignore``.
+    private: tuple[str, ...] = ()
 
 
 def refuse_moved(workspace: Workspace) -> None:
@@ -250,7 +256,17 @@ async def has_uncommitted_changes(repo: Path) -> bool:
 
 
 async def _stage(workspace: Workspace) -> None:
-    await _wt_git(workspace, "add", "-A", "--", ".", *JUNK_PATHSPECS)
+    private = [spec for path in workspace.private for spec in _leave_out(path)]
+    await _wt_git(workspace, "add", "-A", "--", ".", *JUNK_PATHSPECS, *private)
+
+
+def _leave_out(path: str) -> tuple[str, str]:
+    """Pathspecs for a file, or a folder with everything in it. The last character is a
+    pattern (``.en[v]``): git refuses to add anything if a plain name is ignored anyway."""
+    plain = re.sub(r"([*?\[\\])", r"\\\1", path[:-1])
+    last = path[-1]
+    last = f"[{last}]" if last.isascii() and last.isalnum() else "?" * len(last.encode())
+    return f":(exclude,top,glob){plain}{last}", f":(exclude,top,glob){plain}{last}/**"
 
 
 async def workspace_diff(workspace: Workspace, *, whole: bool = False) -> str:
@@ -344,7 +360,7 @@ async def tree_changes(workspace: Workspace, tree: str) -> list[Change]:
         for meta, path in zip(fields[::2], fields[1::2], strict=False)
     ]
     # before the content goes to a critic or a commit: is it the worktree's own?
-    _refuse_links(workspace, [path for *_, new, path in entries if new.strip("0")])
+    refuse_links(workspace.path, [path for *_, new, path in entries if new.strip("0")])
     blobs = [
         blob
         for old_mode, new_mode, old, new, _ in entries
@@ -377,10 +393,10 @@ async def tree_entries(workspace: Workspace, tree: str) -> dict[str, str]:
     return {path: meta for meta, path in pairs}
 
 
-def _refuse_links(workspace: Workspace, paths: Sequence[str]) -> None:
+def refuse_links(root: Path, paths: Sequence[str]) -> None:
     """Stop if a folder above one of ``paths`` leads out of the worktree. For git a Windows
     junction is an ordinary folder: it would read, overwrite and delete the files behind it."""
-    root = workspace.path.resolve()
+    root = root.resolve()
     for folder in {(root / path).parent for path in paths}:
         shown = visible(folder.relative_to(root).as_posix())
         try:
@@ -394,7 +410,7 @@ def _refuse_links(workspace: Workspace, paths: Sequence[str]) -> None:
 def _refuse_to_replace(workspace: Workspace, paths: Sequence[str]) -> None:
     """Stop unless git can write ``paths`` without emptying a folder. It would clear one that
     stands in a file's place, and everything behind a junction in it or in its place."""
-    _refuse_links(workspace, paths)
+    refuse_links(workspace.path, paths)
     for path in paths:
         entry = workspace.path / path
         if entry.is_dir() and not entry.is_symlink():  # git removes a symlink as such
@@ -556,6 +572,10 @@ async def remove_workspace(workspace: Workspace) -> None:
     await git(workspace.repo, "worktree", "remove", "--force", str(workspace.path))
 
 
+#: Copies in use: the old code may still be checked when the next copy is made.
+_live_copies: set[str] = set()
+
+
 @contextlib.asynccontextmanager
 async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncIterator[Path]:
     """A second, clean worktree, removed afterwards: the code as it was before the run, or
@@ -564,8 +584,9 @@ async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncItera
     await _remove_old_copies(workspace.repo, workspace.path.with_name(stem))
     # a new name: whatever else is in that folder is not ours to delete
     path = workspace.path.with_name(stem + uuid.uuid4().hex[:8])
-    await _add_worktree(workspace.repo, "--detach", str(path), workspace.base)
+    _live_copies.add(_same_path(path))
     try:
+        await _add_worktree(workspace.repo, "--detach", str(path), workspace.base)
         if tree is not None:
             copy = replace(workspace, path=path, gitdir=None, real=None)
             await _wt_run(copy, "read-tree", "--reset", "-u", tree)
@@ -577,6 +598,7 @@ async def base_copy(workspace: Workspace, tree: str | None = None) -> AsyncItera
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(rmtree, path)
             await git(workspace.repo, "worktree", "prune")
+        _live_copies.discard(_same_path(path))
 
 
 async def _remove_old_copies(repo: Path, stem: Path) -> None:
@@ -586,6 +608,8 @@ async def _remove_old_copies(repo: Path, stem: Path) -> None:
     for line in listed.stdout_text.splitlines():
         found = line.removeprefix("worktree ")
         same = Path(found).name[:-8] == stem.name and _COPY_ID.fullmatch(found[-8:])
+        if _same_path(Path(found)) in _live_copies:
+            continue
         if found != line and same and _same_path(Path(found).parent) == _same_path(stem.parent):
             await git(repo, "worktree", "remove", "--force", found)
 
@@ -608,6 +632,15 @@ class VerifyResult:
     #: The code ended pytest with an exit code that claims all was well, or that there were no
     #: tests: a failure, but not one that a test found.
     cut_short: bool = False
+    #: The commands that failed.
+    failed: tuple[str, ...] = ()
+    #: The tests that failed, as far as pytest reported them.
+    failures: tuple[Failure, ...] = ()
+    #: :attr:`failures` are all that went wrong: every command that failed is a pytest that
+    #: came to its end.
+    explained: bool = False
+    #: Tests that failed once and then passed, alone and with all the others.
+    flaky: tuple[str, ...] = ()
 
     @property
     def skipped(self) -> bool:
@@ -679,7 +712,10 @@ async def detect_commands(workspace_path: Path, repo: Path) -> list[list[str]]:
         (root / name).exists() for name in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")
     ):
         python = await project_python(repo)
-        commands.append([str(python), "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"])
+        # several failures at once show more than the first one, and cost one repair round
+        commands.append(
+            [str(python), "-m", "pytest", "-q", "--maxfail=10", "-p", "no:cacheprovider"]
+        )
     if any((root / name).is_file() for name in ("deno.json", "deno.jsonc")):
         commands.append(["deno", "test"])
     elif (js := _js_command(root)) is not None:
@@ -848,35 +884,25 @@ def _node_script_argv(
 
 async def verify(
     workspace_path: Path,
-    commands: Sequence[Sequence[str]],
+    commands: Sequence[Check | Sequence[str]],
     *,
     timeout_s: float,
     forbidden_roots: Sequence[Path] = (),
+    only: Sequence[str] = (),
 ) -> VerifyResult:
-    """Run each command in the worktree; stop at the first failure.
+    """Run every command in the worktree, also after one that failed: a repair should see all
+    that is wrong. ``only`` limits pytest to these test files (absolute paths).
 
     ``PYTHONPATH`` puts the worktree (and its ``src``) first, so an editable install of
     the original checkout cannot make the old code pass the tests.
     """
     if not commands:
         return VerifyResult(True, "(no verification commands configured or detected)", ())
-    with tempfile.TemporaryDirectory(prefix="orchestra-pyc-") as pycache:
-        # A fresh bytecode cache per check: an agent can rewrite a file within the same
-        # second at the same size, and Python would then run the stale .pyc (seen in CI).
-        # Agent-written code runs here: no proxy logins (official CLIs keep theirs).
-        env = strip_proxy_credentials(
-            build_child_env(
-                extra={
-                    "PYTHONPATH": f"{workspace_path / 'src'}{_pathsep()}{workspace_path}",
-                    "PYTHONPYCACHEPREFIX": pycache,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                },
-                passthrough=TOOLCHAIN_VARS,
-            )
-        )
-        return await _run_checks(
-            workspace_path, commands, env, timeout_s, forbidden_roots, pycache=pycache
-        )
+    ran = []
+    for command in map(Check.of, commands):
+        run = _Runner(workspace_path, command, timeout_s, forbidden_roots)
+        ran.append(await run(only) if only else await _without_flaky(run))
+    return _summary(ran)
 
 
 def is_pytest(command: Sequence[str]) -> bool:
@@ -932,78 +958,166 @@ def ran_no_tests(command: Sequence[str], returncode: int | None, output: str) ->
     return not shown
 
 
-async def _run_checks(
-    workspace_path: Path,
-    commands: Sequence[Sequence[str]],
-    env: dict[str, str],
-    timeout_s: float,
-    forbidden_roots: Sequence[Path],
-    *,
-    pycache: str,
-) -> VerifyResult:
-    log_parts: list[str] = []
-    shown: list[str] = []
-    empty: list[str] = []
-    tested: list[str] = []
-    uncollected = False  # pytest or unittest found no test at all (exit code 5)
-    plugins: set[str] = set()
-    for number, command in enumerate(commands):
-        argv = _resolve_argv(command, forbidden_roots)
-        counted = Path(pycache) / f"result-{number}.json"
-        wrapped = pytest_run.wraps(argv)
-        if wrapped:
-            roots = (*forbidden_roots, workspace_path)
-            argv = pytest_run.wrap(argv, counted, roots, workspace_path)
-        shown.append(" ".join(command))
-        result = await run_process(
-            ProcessSpec(argv=argv, env=env, cwd=workspace_path, timeout_s=timeout_s)
-        )
-        log_parts.append(f"$ {' '.join(command)}\n{result.stdout_text}{result.stderr_text}")
-        output = (result.stdout_text + result.stderr_text).replace("\r\n", "\n")
-        found = pytest_run.read(counted) if wrapped else None
-        if wrapped and found is None and not result.killed and result.returncode in (0, 5):
+@dataclass(frozen=True, slots=True)
+class _Ran:
+    """One verification command that was run once."""
+
+    name: str
+    log: str
+    state: Literal["passed", "empty", "failed", "cut-short"]
+    returncode: int | None
+    #: The output or pytest itself shows that a test ran and passed.
+    tested: bool = False
+    failures: tuple[Failure, ...] = ()
+    explained: bool = False
+    plugins: tuple[str, ...] = ()
+    flaky: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Runner:
+    """Runs one command in a worktree; for pytest also only some of its tests."""
+
+    root: Path
+    command: Check
+    timeout_s: float
+    forbidden_roots: Sequence[Path]
+
+    async def __call__(self, only: Sequence[str] = ()) -> _Ran:
+        work, name = self.root / self.command.cwd, self.command.name
+        if not work.resolve().is_relative_to(self.root.resolve()):
+            raise OrchestraError(
+                f"the folder {self.command.cwd} leads out of the worktree; stopped"
+            )
+        if not work.is_dir():
+            return _Ran(name, f"$ {name}\n[there is no such folder]", "failed", 1)
+        with tempfile.TemporaryDirectory(prefix="orchestra-pyc-") as pycache:
+            # A fresh bytecode cache per check: an agent can rewrite a file within the same
+            # second at the same size, and Python would then run the stale .pyc (seen in CI).
+            # Agent-written code runs here: no proxy logins (official CLIs keep theirs).
+            env = strip_proxy_credentials(
+                build_child_env(
+                    extra={
+                        "PYTHONPATH": python_path(work),
+                        "PYTHONPYCACHEPREFIX": pycache,
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                    },
+                    passthrough=TOOLCHAIN_VARS,
+                )
+            )
+            argv = _resolve_argv(self.command.argv, self.forbidden_roots)
+            counted = Path(pycache) / "result.json"
+            wrapped = pytest_run.wraps(argv)
+            if wrapped:
+                roots = (*self.forbidden_roots, self.root)
+                argv = pytest_run.wrap(argv, counted, roots, work, only)
+            result = await run_process(
+                ProcessSpec(argv=argv, env=env, cwd=work, timeout_s=self.timeout_s)
+            )
+            return self._outcome(result, pytest_run.read(counted) if wrapped else None, wrapped)
+
+    def _outcome(
+        self, result: ProcessResult, found: pytest_run.Counted | None, wrapped: bool
+    ) -> _Ran:
+        name, argv, code = self.command.name, self.command.argv, result.returncode
+        log = f"$ {name}\n{result.stdout_text}{result.stderr_text}"
+        if wrapped and found is None and not result.killed and code in (0, 5):
             # the code ended the process as if all was well, or as if there were no tests
-            why = f"exit {result.returncode} is no result"
-            log_parts.append(f"[pytest was ended before it could finish: {why}]")
-            log = _tail("\n".join(log_parts))
-            return VerifyResult(False, log, tuple(shown), 1, tuple(empty), cut_short=True)
+            log += f"\n[pytest was ended before it could finish: exit {code} is no result]"
+            return _Ran(name, log, "cut-short", 1)
+        plugins = found.plugins if found else ()
         if found is not None:
-            plugins.update(found.plugins)
             ran = found.passed > 0
-            nothing_ran = result.returncode == 5 or (result.returncode == 0 and not ran)
+            nothing_ran = code == 5 or (code == 0 and not ran)
         else:
-            ran = bool(shows_tests(command, output))
-            nothing_ran = ran_no_tests(command, result.returncode, output)
+            output = (result.stdout_text + result.stderr_text).replace("\r\n", "\n")
+            ran = bool(shows_tests(argv, output))
+            nothing_ran = ran_no_tests(argv, code, output)
         if not result.killed and nothing_ran:
-            # says nothing about the code, so the next command still has its turn
-            empty.append(shown[-1])
-            uncollected = uncollected or result.returncode == 5
-        elif result.ok and ran:
-            tested.append(shown[-1])
-        elif not result.ok:
-            status = "timed out" if result.killed else f"exit {result.returncode}"
-            log_parts.append(f"[{status}]")
-            log = _tail("\n".join(log_parts))
-            code = result.returncode
-            return VerifyResult(False, log, tuple(shown), code, tuple(empty))
-    log = _tail("\n".join(log_parts))
-    nothing = len(empty) == len(shown) and uncollected
+            return _Ran(name, log, "empty", code, plugins=plugins)
+        if result.ok:
+            return _Ran(name, log, "passed", 0, ran, plugins=plugins)
+        log += f"\n[{'timed out' if result.killed else f'exit {code}'}]"
+        failures = tuple(self._failure(*item) for item in found.failures) if found else ()
+        # exit code 1: tests failed and all were run; any other one is a broken session
+        explained = bool(failures) and code == 1 and not (found and found.cut)
+        return _Ran(name, log, "failed", code, False, failures, explained, plugins)
+
+    def _failure(self, test: str, file: str, trace: str) -> Failure:
+        with contextlib.suppress(ValueError, OSError):
+            file = Path(file).resolve().relative_to(self.root.resolve()).as_posix()
+        # a clean copy has another path: the same failure should read the same there
+        for root in (str(self.root).replace("\\", "\\\\"), str(self.root), self.root.as_posix()):
+            trace = trace.replace(root, ".")
+        return Failure(test, file, mask(trace))
+
+
+async def _without_flaky(run: _Runner) -> _Ran:
+    """The result of ``run``. If a test fails, it gets one more try alone, and if that helps,
+    everything runs again: only a complete green run counts, because a test that fails
+    after others may well pass alone."""
+    first = await run()
+    if not first.explained:
+        return first
+    names = tuple(failure.test for failure in first.failures)
+    if any("::" not in name for name in names):  # a file that cannot even be imported
+        return first
+    alone = await run(names)
+    if alone.state != "passed":
+        return first
+    again = await run()
+    return again if again.state == "failed" else replace(again, flaky=names)
+
+
+async def set_up(
+    root: Path, commands: Sequence[Check], *, timeout_s: float, forbidden_roots: Sequence[Path] = ()
+) -> VerifyResult | None:
+    """Prepare a worktree for the checks (``npm ci``); the failure, if there is one."""
+    for command in commands:
+        ran = await _Runner(root, command, timeout_s, forbidden_roots)()
+        if ran.state not in ("passed", "empty"):
+            return _summary([ran])
+    return None
+
+
+def _summary(ran: Sequence[_Ran]) -> VerifyResult:
+    failed = [one for one in ran if one.state in ("failed", "cut-short")]
+    empty = tuple(one.name for one in ran if one.state == "empty")
+    # pytest or unittest found no test at all, and nothing else ran one
+    nothing = len(empty) == len(ran) and any(one.returncode == 5 for one in ran)
+    code = failed[0].returncode if failed else 5 if nothing else None
+    share = MAX_LOG_CHARS // len(ran)
     return VerifyResult(
-        not nothing,
-        log,
-        tuple(shown),
-        5 if nothing else None,
-        tuple(empty),
-        tuple(tested),
-        tuple(sorted(plugins)),
+        not failed and not nothing,
+        "\n".join(_tail(one.log, share) for one in ran),
+        tuple(one.name for one in ran),
+        code,
+        empty,
+        tuple(one.name for one in ran if one.tested),
+        tuple(sorted({name for one in ran for name in one.plugins})),
+        cut_short=any(one.state == "cut-short" for one in ran),
+        failed=tuple(one.name for one in failed),
+        failures=tuple(failure for one in failed for failure in one.failures),
+        explained=bool(failed) and all(one.explained for one in failed),
+        flaky=tuple(name for one in ran for name in one.flaky),
     )
+
+
+def show_command(argv: Sequence[str]) -> str:
+    """A command as a person or an agent would type it."""
+    return subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+
+
+def python_path(work: Path) -> str:
+    """``PYTHONPATH`` for code in ``work``: its own ``src`` and itself, before any install."""
+    return f"{work / 'src'}{_pathsep()}{work}"
 
 
 def _pathsep() -> str:
     return ";" if sys.platform == "win32" else ":"
 
 
-def _tail(text: str) -> str:
+def _tail(text: str, limit: int = MAX_LOG_CHARS) -> str:
     # before the cut: it could leave the rest of a token that no pattern knows
     text = mask(text)
-    return text if len(text) <= MAX_LOG_CHARS else "…(truncated)…\n" + text[-MAX_LOG_CHARS:]
+    return text if len(text) <= limit else "…(truncated)…\n" + text[-limit:]

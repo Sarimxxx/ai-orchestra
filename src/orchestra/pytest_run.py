@@ -3,7 +3,8 @@
 ``python -m pytest`` in a worktree imports whatever the worktree calls ``pytest``, and its
 output is text that the code under test can print too. So the checks start pytest through a
 few lines of their own: the real pytest is imported before the project is importable, and
-a plugin counts the results into a file outside the worktree.
+a plugin writes the results into a file outside the worktree: how many tests passed, which
+failed and why.
 
 The tests and the code still run in that process, so code written to attack exactly this
 could reach the file. What this closes is every way that needs no such code: a module in
@@ -31,7 +32,11 @@ import importlib.util, json, os
 with open(sys.argv[2], encoding="utf-8") as text:
     settings = json.load(text)
 result, roots, work = settings["result"], settings["roots"], settings["work"]
+only = settings["only"]
 del sys.argv[1:3]
+
+def place(path):
+    return os.path.normcase(os.path.realpath(str(path)))
 
 def own(name):
     # Is this module the project's (an editable install)? Then the worktree's copy counts.
@@ -69,15 +74,44 @@ import pytest
 
 class Count:
     passed = 0
+    cut = False
+    root = "."
+    def __init__(self):
+        self.failures = {}
+    def pytest_configure(self, config):
+        self.root = str(getattr(config, "rootpath", None) or config.rootdir)
+    def failed(self, report):
+        file = os.path.join(self.root, report.nodeid.split("::")[0])
+        text = str(getattr(report, "longreprtext", ""))
+        if len(text) > 8000:
+            text = text[:2000] + " ... " + text[-6000:]
+        self.failures.setdefault(report.nodeid, [file, text if len(self.failures) < 50 else ""])
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.failed(report)
     def pytest_runtest_logreport(self, report):
         if report.when == "call" and (report.passed or hasattr(report, "wasxfail")):
             self.passed += 1
+        if report.failed:
+            self.failed(report)
+    def pytest_sessionfinish(self, session):
+        self.cut = bool(session.shouldstop or session.shouldfail)
 
-count = Count()
+class Select(Count):
+    # only these tests, or the tests in these files
+    def pytest_collection_modifyitems(self, config, items):
+        files = {place(name) for name in only}
+        chosen = [x for x in items if x.nodeid in only or place(x.fspath) in files]
+        config.hook.pytest_deselected(items=[x for x in items if x not in chosen])
+        items[:] = chosen
+
+count = Select() if only else Count()
 sys.argv[0] = pytest.__file__
 code = int(pytest.main(sys.argv[1:], plugins=[count]))
 with open(result, "w", encoding="utf-8") as out:
-    json.dump({"passed": count.passed, "plugins": plugins}, out)
+    found = [[test, *about] for test, about in count.failures.items()]
+    done = {"passed": count.passed, "plugins": plugins, "failures": found, "cut": count.cut}
+    json.dump(done, out)
 sys.exit(code)
 """
 
@@ -89,6 +123,10 @@ class Counted:
     passed: int
     #: Top-level modules of the installed plugins that pytest loads by itself.
     plugins: tuple[str, ...] = ()
+    #: Tests that failed, and files that could not be collected: name, file, trace.
+    failures: tuple[tuple[str, str, str], ...] = ()
+    #: pytest stopped before the last test (``--maxfail``).
+    cut: bool = False
 
 
 #: ``python3.11``, ``pypy3``, and the ``py`` launcher of Windows.
@@ -137,9 +175,16 @@ def wraps(command: Sequence[str]) -> bool:
     return module(command) == "pytest"
 
 
-def wrap(argv: Sequence[str], result: Path, roots: Sequence[Path], work: Path) -> tuple[str, ...]:
+def wrap(
+    argv: Sequence[str],
+    result: Path,
+    roots: Sequence[Path],
+    work: Path,
+    only: Sequence[str] = (),
+) -> tuple[str, ...]:
     """``argv`` (:func:`wraps`) as a start of the real pytest that counts into ``result``.
     What it needs is written next to that file: Windows limits the length of a command.
+    ``only`` are the names of the tests, or the paths of the files, to run.
 
     ``-E``: with ``PYTHONPATH`` in effect the worktree could replace a module that Python
     imports while it starts. Programs that the tests start still get the variable."""
@@ -147,7 +192,8 @@ def wrap(argv: Sequence[str], result: Path, roots: Sequence[Path], work: Path) -
     launcher.write_text(_LAUNCH, encoding="utf-8")
     # the order of ``python -m pytest`` there: the current folder, then PYTHONPATH
     folders = {"roots": [str(root) for root in roots], "work": [str(work), str(work / "src")]}
-    settings.write_text(json.dumps({"result": str(result), **folders}), encoding="utf-8")
+    text = json.dumps({"result": str(result), "only": list(only), **folders})
+    settings.write_text(text, encoding="utf-8")
     start, _, arguments = _split(argv)
     options = ("-E", "-B", "-X", "utf8", "-X", f"pycache_prefix={result.parent}")
     return (*start, *options, "-c", _START, str(launcher), str(settings), *arguments)
@@ -157,6 +203,8 @@ def read(result: Path) -> Counted | None:
     """``None``: pytest never came to its end."""
     try:
         data = json.loads(result.read_text(encoding="utf-8"))
-        return Counted(int(data["passed"]), tuple(map(str, data["plugins"])))
+        failures = tuple((str(test), str(file), str(text)) for test, file, text in data["failures"])
+        plugins = tuple(map(str, data["plugins"]))
+        return Counted(int(data["passed"]), plugins, failures, bool(data["cut"]))
     except (OSError, ValueError, KeyError, TypeError):
         return None

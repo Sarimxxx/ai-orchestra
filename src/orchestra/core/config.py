@@ -17,14 +17,23 @@ user file; in a project file they are an error, never silently honoured.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from orchestra.core import paths
 from orchestra.core.errors import ConfigError
@@ -272,6 +281,46 @@ class Verify(_Section):
     fail_on: Literal["critical", "high", "medium", "low", "info"] = "high"
 
 
+def _inside(value: str) -> str:
+    """A path in the project with ``/``; ``.`` and an empty one are its root."""
+    path = PurePosixPath(value.replace("\\", "/"))
+    if path.is_absolute() or PureWindowsPath(value).drive or ".." in path.parts:
+        raise ValueError(f"{value!r} is not a path inside the project")
+    return "" if path == PurePosixPath(".") else str(path)
+
+
+_Inside = Annotated[str, AfterValidator(_inside)]
+
+
+class ProjectCommand(_Section):
+    """``["npm", "test"]``, or ``{ run = ["npm", "test"], cwd = "web" }`` for a folder."""
+
+    run: tuple[str, ...] = Field(min_length=1)
+    cwd: _Inside = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _plain_list(cls, value: Any) -> Any:
+        return {"run": value} if isinstance(value, list | tuple) else value
+
+
+class Project(_Section):
+    """What one repository needs besides its files in git: ``[projects."E:/work/shop"]``.
+
+    Only the user file has these tables: they say what runs on this machine."""
+
+    #: The checks, in place of the ones found by their files at the root.
+    commands: tuple[ProjectCommand, ...] = ()
+    #: Run in every new worktree before the checks, e.g. ``npm ci``.
+    setup: tuple[ProjectCommand, ...] = ()
+    #: Files or folders that git does not record, copied from the user's checkout
+    #: (``.env``). The agents can read them; they are never committed.
+    files: tuple[_Inside, ...] = Field(default=(), alias="copy")
+    #: Files that belong to the checks although only an npm script or a Makefile names them:
+    #: names, patterns or folders. An edit of one is tried against the original.
+    protect: tuple[_Inside, ...] = ()
+
+
 class Settings(_Section):
     providers: Providers = Providers()
     state_dir: Path | None = None
@@ -285,9 +334,31 @@ class Settings(_Section):
     verify: Verify = Verify()
     #: Custom workflows on top of the built-in ones (``orchestra modes``).
     modes: dict[str, ModeSpec] = Field(default_factory=dict)
+    #: By the root folder of the repository (only from the user file).
+    projects: dict[str, Project] = Field(default_factory=dict)
+
+    @field_validator("projects")
+    @classmethod
+    def _absolute(cls, projects: dict[str, Project]) -> dict[str, Project]:
+        for key in projects:
+            if not Path(key).expanduser().is_absolute():
+                raise ValueError(f"[projects] needs the full path of a repository, not {key!r}")
+        return projects
+
+    def project(self, root: Path) -> Project:
+        """The user's table for the repository at ``root``; empty if there is none."""
+        wanted = _same_folder(root)
+        for key, project in self.projects.items():
+            if _same_folder(Path(key).expanduser()) == wanted:
+                return project
+        return Project()
 
     def resolved_state_dir(self) -> Path:
         return self.state_dir if self.state_dir is not None else paths.state_dir()
+
+
+def _same_folder(path: Path) -> str:
+    return os.path.normcase(os.path.realpath(path))
 
 
 def deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
@@ -328,7 +399,9 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     # profile/profiles: a repository must not pick or define trusted profiles; modes and
     # verify: it must not redefine workflows (e.g. turn off isolation or the critic) or
     # choose what gets executed.
-    found = [key for key in ("state_dir", "profiles", "profile", "modes", "verify") if key in layer]
+    # projects: which commands run and which files outside git the agents may read.
+    keys = ("state_dir", "profiles", "profile", "modes", "verify", "projects")
+    found = [key for key in keys if key in layer]
     routing = layer.get("routing")
     if isinstance(routing, Mapping):
         found += [f"routing.{key}" for key in _USER_ONLY_ROUTING_KEYS if key in routing]
@@ -367,7 +440,7 @@ def flatten(data: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
     flat: dict[str, Any] = {}
     for key, value in data.items():
         dotted = f"{prefix}{key}"
-        if isinstance(value, Mapping) and value and key not in ("weights", "profiles"):
+        if isinstance(value, Mapping) and value and key not in ("weights", "profiles", "projects"):
             flat.update(flatten(value, f"{dotted}."))
         else:
             flat[dotted] = value
@@ -421,6 +494,11 @@ def load_config(
             continue
         merged = deep_merge(merged, layer)
         sources.update(dict.fromkeys(flatten(layer), label))
+    if (overrides or {}).get("verify", {}).get("commands"):  # `--verify` is about this run
+        merged["projects"] = {
+            key: {name: value for name, value in project.items() if name != "commands"}
+            for key, project in merged.get("projects", {}).items()
+        }
     try:
         settings = Settings.model_validate(merged)
     except ValidationError as exc:

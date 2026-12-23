@@ -154,6 +154,10 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
         )
         Path("test_app.py").write_text(text, encoding="utf-8")
         return
+    if "reproduces the problem" in prompt and scenario == "repro-next-to-red":
+        with Path("test_app.py").open("a", encoding="utf-8") as test:
+            test.write("\n\ndef test_f():\n    import app\n\n    assert app.f() == 2\n")
+        return
     if "reproduces the problem" in prompt:
         if scenario == "repro-and-code":
             Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
@@ -172,6 +176,10 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
         Path("NOTES.md").write_text("# notes\n", encoding="utf-8")
         if scenario == "stray":
             Path("app.py").write_text("def f():\n    return 2  # moved\n", encoding="utf-8")
+        return
+    if scenario == "requirements":  # first a package that does not exist, then the right one
+        wrong = "previous attempt was rejected" not in prompt
+        Path("requirements.txt").write_text("bad\n" if wrong else "two\n", encoding="utf-8")
         return
     if scenario == "delete-config":
         Path("pyproject.toml").unlink()

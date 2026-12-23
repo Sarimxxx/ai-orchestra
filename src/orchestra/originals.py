@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import configparser
 import json
+import posixpath
 import re
 import sys
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import PurePath
 from typing import Any
 
 from orchestra import pytest_run, scope
+from orchestra.checks import Check
 from orchestra.guard import Change
 
 #: Files that only steer a test runner, compared without regard to case.
@@ -137,29 +140,36 @@ class Edits:
 def find(
     changes: Sequence[Change],
     known: Collection[str],
-    commands: Iterable[Sequence[str]] = (),
+    commands: Iterable[Check | Sequence[str]] = (),
     locked: Collection[str] = (),
     plugins: Collection[str] = (),
+    *,
+    protect: Collection[str] = (),
 ) -> Edits:
     """The edits of the evidence in ``changes``. ``known`` are the files from before the run,
     ``commands`` the checks (a script they name is part of them), ``locked`` the tests
     that the run keeps as they were written; what steers a runner is never taken on trust.
-    ``plugins`` are the modules that the runner loads by itself."""
-    commands = list(commands)
-    named = _named(commands)
-    tasks = not all(_closed(command) for command in commands)
+    ``plugins`` are the modules that the runner loads by itself, ``protect`` the files that
+    the user's profile of the project counts as part of the checks."""
+    checks = [Check.of(command) for command in commands]
+    named = _named(checks)
+    started = [check.argv for check in checks]
+    tasks = not all(map(_closed, started))
     present = [change.path for change in changes if not change.deleted]
-    hidden = shadow_modules(present, known, plugins)
+    folders = sorted({_fold(check.cwd) for check in checks} | {""})
+    hidden = shadow_modules(present, known, plugins, folders)
+    packages = {posixpath.join(folder, "__init__.py") for folder in folders}
     paths, put_back = [], []
     for change in changes:
         path = change.path
         test = scope.is_test(path) or _has_tests(change)
         name = _fold(path)
         steers = (
-            _steers(change, commands, test=test)
+            _steers(change, started, test=test)
             or (tasks and _TASK_NAME.fullmatch(name.rsplit("/", 1)[-1]) is not None)
             # at the root it is no part of a package, but pytest imports it before the tests
-            or (name == "__init__.py" and _filled(change))
+            or (name in packages and _filled(change))
+            or any(_matches(name, _fold(pattern)) for pattern in protect)
         )
         if path in locked and not steers:
             continue
@@ -182,22 +192,36 @@ def _has_tests(change: Change) -> bool:
     return change.path.endswith(".py") and bool(_TEST_CODE.search(old) and _CHECKS.search(old))
 
 
-def _named(commands: Iterable[Sequence[str]]) -> set[str]:
+def _matches(name: str, pattern: str) -> bool:
+    """A file, a pattern (``tools/*.js``) or a folder with everything in it."""
+    pattern = pattern.removeprefix("./").rstrip("/")
+    return fnmatchcase(name, pattern) or name.startswith(f"{pattern}/")
+
+
+def _named(checks: Iterable[Check]) -> set[str]:
     """Files and scripts that the checks name, and the modules they run (``-m tools.check``)
     or load (``-p support``)."""
-    named = set()
-    for command in commands:
-        for before, part in zip(["", *command], command, strict=False):
-            # "--config=x.js" names a file too
-            named |= {_fold(text).removeprefix("./") for text in (part, part.rpartition("=")[2])}
-            flag = part[:2] in ("-m", "-p")
-            loaded = part if before in ("-m", "-p") else part[2:] if flag else ""
-            if module := _fold(loaded).replace(".", "/"):
-                parts = module.split("/")
-                files = {f"{module}.py", f"{module}/__main__.py"}
-                # every package on the way is imported first
-                files |= {f"{'/'.join(parts[:n])}/__init__.py" for n in range(1, len(parts) + 1)}
-                named |= files | {f"src/{file}" for file in files}
+    found = set()
+    for check in checks:
+        # what a check names is relative to the folder it runs in
+        folder = _fold(check.cwd)
+        found |= {posixpath.normpath(f"{folder}/{x}") if folder else x for x in _files(check.argv)}
+    return found
+
+
+def _files(command: Sequence[str]) -> set[str]:
+    named: set[str] = set()
+    for before, part in zip(["", *command], command, strict=False):
+        # "--config=x.js" names a file too
+        named |= {_fold(text).removeprefix("./") for text in (part, part.rpartition("=")[2])}
+        flag = part[:2] in ("-m", "-p")
+        loaded = part if before in ("-m", "-p") else part[2:] if flag else ""
+        if module := _fold(loaded).replace(".", "/"):
+            parts = module.split("/")
+            files = {f"{module}.py", f"{module}/__main__.py"}
+            # every package on the way is imported first
+            files |= {f"{'/'.join(parts[:n])}/__init__.py" for n in range(1, len(parts) + 1)}
+            named |= files | {f"src/{file}" for file in files}
     return named
 
 
@@ -213,15 +237,22 @@ def _closed(command: Sequence[str]) -> bool:
 
 
 def shadow_modules(
-    paths: Iterable[str], known: Collection[str] = (), plugins: Collection[str] = ()
+    paths: Iterable[str],
+    known: Collection[str] = (),
+    plugins: Collection[str] = (),
+    folders: Iterable[str] = ("",),
 ) -> list[str]:
     """The new top-level modules among ``paths`` that a test runner would import instead of
     its own: files, or folders with a final ``/``. A project that already had a module of
-    that name (it develops it) is left alone."""
+    that name (it develops it) is left alone. ``folders`` are where checks run."""
     replaceable = _RUNNER_MODULES | {name.casefold() for name in plugins}
     found = []
-    for path in paths:
-        root = path[:4] if _fold(path).startswith("src/") else ""  # on Windows SRC/ is src/
+    starts = [f"{folder}/" if folder else "" for folder in folders]
+    for path, start in (
+        (x, start) for x in paths for start in starts if _fold(x).startswith(start)
+    ):
+        inner = path[len(start) :]
+        root = path[: len(start) + (4 if _fold(inner).startswith("src/") else 0)]  # or SRC/
         first, slash, rest = path.removeprefix(root).partition("/")
         # a folder without __init__.py loses to a real module; an untracked one ends in "/"
         if slash and rest and not _is_module(rest, "__init__"):

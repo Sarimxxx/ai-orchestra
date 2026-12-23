@@ -227,14 +227,18 @@ def test_untouched_tests_run_once(
     tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with_tests(repo)
+    copies = []
+    real = workspace.base_copy
 
-    def never(*_args: Any) -> Any:
-        raise AssertionError("a second run")
+    def counted(*args: Any) -> Any:
+        copies.append(args[1:])
+        return real(*args)
 
-    monkeypatch.setattr("orchestra.modes.run.base_copy", never)
+    monkeypatch.setattr("orchestra.modes.run.base_copy", counted)
     report, store = go(tmp_path, repo, "solve")
     store.close()
     assert report.proof == "tests+review", report.steps
+    assert copies == [(None,)], "the old code is checked, the new one not a second time"
 
 
 # ------------------------------------------------------------- nothing ran, files outside
@@ -287,7 +291,7 @@ def test_a_check_without_tests_beside_another_one(
         assert "repair-1" in [step.kind for step in report.steps]
         assert copies == [(None,)]
         kept = store.meta(report.run_id or 0)["checks.before"]
-        assert json.loads(kept) == {" ".join(BARE_PYTEST): False}
+        assert json.loads(kept)[" ".join(BARE_PYTEST)] is False
 
 
 def test_a_reproduction_that_ends_pytest_proves_nothing(tmp_path: Path, repo: Path) -> None:

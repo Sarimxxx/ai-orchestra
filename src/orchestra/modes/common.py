@@ -29,6 +29,22 @@ def provider_for(providers: Mapping[ProviderName, Provider], role: RoleSpec) -> 
     return provider
 
 
+async def call(provider: Provider, request: TaskRequest) -> TaskResult:
+    """Run one task. A program that is missing or does not start is an agent that failed:
+    another one can take its place."""
+    try:
+        return await provider.run(request)
+    except OrchestraError as exc:
+        return TaskResult(
+            provider=provider.name,
+            ok=False,
+            text="",
+            model=request.model,
+            error="failed",
+            error_message=str(exc),
+        )
+
+
 async def run_role(
     providers: Mapping[ProviderName, Provider],
     role_name: str,
@@ -37,7 +53,7 @@ async def run_role(
     record: Recorder,
 ) -> TaskResult:
     provider = provider_for(providers, role)
-    result = await provider.run(request)
+    result = await call(provider, request)
     record(role_name, provider, request, result)
     return result
 

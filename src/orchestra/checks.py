@@ -1,0 +1,79 @@
+"""A verification command and what it found out."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+#: Characters of one failure that a worker gets to see: the test at the start, the error at
+#: the end.
+_TRACE_HEAD, _TRACE_TAIL = 700, 1800
+_MAX_TRACES = 10
+#: What differs between two runs of the same failure: addresses, durations, pytest's folders.
+_NOISE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b\d+(\.\d+)? ?m?s\b|\bpytest-\d+\b|\bpopen-gw\d+\b")
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    """One command and the folder of the project where it runs (``""``: the root)."""
+
+    argv: tuple[str, ...]
+    cwd: str = ""
+
+    @classmethod
+    def of(cls, command: Check | Sequence[str]) -> Check:
+        return command if isinstance(command, Check) else cls(tuple(command))
+
+    @property
+    def name(self) -> str:
+        return " ".join(self.argv) + (f" (in {self.cwd})" if self.cwd else "")
+
+    def dump(self) -> Any:
+        """For JSON; :meth:`load` also reads the plain lists of earlier versions."""
+        return {"argv": self.argv, "cwd": self.cwd} if self.cwd else list(self.argv)
+
+    @classmethod
+    def load(cls, data: Any) -> Check:
+        if isinstance(data, Mapping):
+            return cls(tuple(data["argv"]), data["cwd"])
+        return cls(tuple(data))
+
+
+@dataclass(frozen=True, slots=True)
+class Failure:
+    """A test that failed, as pytest reported it."""
+
+    #: pytest's own name of the test: ``tests/test_a.py::test_x[1]``.
+    test: str
+    #: Its file, relative to the project, with ``/``.
+    file: str
+    trace: str = ""
+
+    def same_as(self, other: Failure) -> bool:
+        """Whether a test fails as it did in another run. If the reason has changed, the code
+        under test has, too."""
+        return self.test == other.test and _reason(self.trace) == _reason(other.trace)
+
+    def asked_for(self, task: str) -> bool:
+        """Whether the task names this test, its class or its file."""
+        path, *names = self.test.split("[")[0].split("::")
+        file = path.rsplit("/", 1)[-1]
+        words = {self.file, file, file.rpartition(".")[0], *names} - {""}
+        return any(re.search(rf"(?<!\w){re.escape(word)}(?!\w)", task) for word in words)
+
+
+def _reason(trace: str) -> str:
+    return _NOISE.sub("#", trace).strip()
+
+
+def describe(failures: Iterable[Failure]) -> str:
+    """The failed tests with their traces, short enough for a prompt."""
+    parts = []
+    for number, failure in enumerate(failures):
+        trace = failure.trace.strip()
+        if len(trace) > _TRACE_HEAD + _TRACE_TAIL:
+            trace = f"{trace[:_TRACE_HEAD]}\n…\n{trace[-_TRACE_TAIL:]}"
+        parts.append(f"{failure.test}\n{trace}\n" if number < _MAX_TRACES else failure.test)
+    return "\n".join(parts)

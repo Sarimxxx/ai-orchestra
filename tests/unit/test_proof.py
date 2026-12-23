@@ -425,8 +425,11 @@ def test_resume_keeps_the_checks_found_before_the_edits(tmp_path: Path, repo: Pa
 
 
 def test_an_open_objection_is_not_forgotten(tmp_path: Path, repo: Path) -> None:
-    # the critic blocks, the worker "repairs", and then no critic is left to look again
-    report, store = go(tmp_path, repo, worker="buggy", critic="findings-once", handoff=False)
+    # the critic blocks a green version, the worker "repairs", and then no critic is left to
+    # look again
+    check = [sys.executable, "-c", "import app; assert app.f() > 1"]
+    options: dict[str, Any] = {"commands": [check], "handoff": False}
+    report, store = go(tmp_path, repo, worker="buggy", critic="findings-once", **options)
     with store:
         assert report.status == "failed" and report.commit is None, report.steps
         assert any("no critic could check the repair" in note for note in report.notes)

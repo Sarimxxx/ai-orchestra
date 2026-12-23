@@ -6,12 +6,16 @@
   test log; up to ``max_fixes`` repair rounds; tests — not agents — decide success.
 * A worker still stuck after its rounds hands the task, once, to a worker of another
   vendor that sees the failure (``verify.handoff``); that worker gets its own rounds.
+* An agent that fails (a limit, a crash, a hang) does not end the run: a passing error gets
+  one more try, then another agent takes over (:meth:`RunEngine._agent`).
 * ``RunReport.proof`` says what backs a finished run: tests, a review, both or nothing
   (ADR 0015).
 * Before the commit ``orchestra.guard`` checks the exact content: secrets, CI, git hooks,
   agent settings and invisible characters need a person's yes, else the run stops. So does
   a file outside a mode that only writes tests or documentation (``orchestra.scope``).
 * The test that reproduces a bug is locked once written: every check runs it as it was.
+* The checks also run on the code from before the run, while the planner works: tests that
+  failed there already are not the worker's fault, and nobody pays to repair them.
 * If a change edits older tests or the settings of the test runner, the original ones run
   against the new code too, in a clean worktree (``orchestra.originals``).
 * Every step is checkpointed in SQLite, so ``--resume`` continues after a crash or a
@@ -23,14 +27,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
-from orchestra import autoroute, guard, originals, scope, service
+from pydantic import BaseModel
+
+from orchestra import autoroute, guard, originals, project, scope, service
+from orchestra.checks import Check, describe
 from orchestra.core import progress
-from orchestra.core.config import ModeSpec, Settings, Strategy
+from orchestra.core.config import ModeSpec, Project, Settings, Strategy
 from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.models import Proof, ProviderName
 from orchestra.core.state import PARENT_KEY, StateStore
@@ -45,7 +53,7 @@ from orchestra.events import (
     StepChanged,
     no_events,
 )
-from orchestra.modes.common import checked
+from orchestra.modes.common import call, checked, provider_for
 from orchestra.modes.decisions import (
     Action,
     CallbackDecider,
@@ -63,10 +71,10 @@ from orchestra.modes.pipelines import get_mode
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.prompts import compose, data_block
 from orchestra.providers import Provider, TaskRequest, TaskResult
-from orchestra.providers.base import Access
+from orchestra.providers.base import Access, ErrorKind
 from orchestra.roles import RoleSpec, parse_role
 from orchestra.routing.load import ProviderLoad
-from orchestra.routing.router import Router, pool_of
+from orchestra.routing.router import RouteDecision, Router, pool_of
 from orchestra.schemas import Plan, Research, strict_json_schema
 from orchestra.workspace import (
     VerifyResult,
@@ -81,8 +89,11 @@ from orchestra.workspace import (
     is_pytest,
     mixed_tree,
     put_back,
+    python_path,
     refuse_moved,
     repo_root,
+    set_up,
+    show_command,
     slugify,
     tree_changes,
     tree_entries,
@@ -119,8 +130,34 @@ JUDGE_EDITS = (
     "Decide for every such edit whether the task itself requires it. If it does not, the code "
     "may be wrong and the test bent to agree with it: report that as a finding of severity high."
 )
+FAILED_BEFORE = (
+    "These tests failed before you started. Make them pass if the task asks for it. Otherwise "
+    "leave them alone: do not change, skip or delete them."
+)
+RED_BEFORE = (
+    "The checks failed before you started, too; the end of their log from then follows. What "
+    "failed there is only your business if the task asks for it."
+)
+JUDGE_OLD_FAILURES = (
+    "The checks are red, but only with tests that failed before this change as well "
+    "(OLD-FAILURES). If the task requires one of them to pass, report that as a finding of "
+    "severity high."
+)
+CHECKS = (
+    "These commands decide whether the work is accepted. Run them yourself, exactly as they are "
+    "and in the current directory, before you finish:"
+)
 Emit = Callable[[str], None]
+#: Errors that may be gone on the next try. A limit or a missing login stays, and a second
+#: hang would cost the whole time limit again.
+PASSING_ERRORS: frozenset[ErrorKind] = frozenset({"failed", "invalid-output"})
+#: The agent's quota pool is of no use for the rest of the run.
+SPENT_ERRORS: frozenset[ErrorKind] = frozenset({"quota", "auth"})
 
+INTERRUPTED = (
+    "An agent that worked on this step before you was stopped in the middle ({}). Its changes, "
+    "if any, are in the working tree: keep what is right, undo what is wrong, and finish the step."
+)
 WORKER_RULES = (
     "Rules: make the minimal change that fully solves the task; work only inside the current "
     "directory; do not run git commands; do not touch unrelated files; keep existing tests "
@@ -226,7 +263,15 @@ class _Context:
     reviewed_tree: str | None = None
     #: The verification commands found before the first edit: they always run, so an edit
     #: can add a check but not remove one.
-    checks: list[list[str]] = field(default_factory=list)
+    checks: list[Check] = field(default_factory=list)
+    #: The user's settings for this repository.
+    project: Project = field(default_factory=Project)
+    #: The content (git tree) that the project's setup last ran on.
+    setup_tree: str | None = None
+    #: The last setup failed: whatever it installs may be half there.
+    setup_broken: bool = False
+    #: The checks on the code from before the run, started at most once.
+    base_check: asyncio.Task[VerifyResult] | None = None
     #: The last critic that answered blocked the change (kept for ``--resume``).
     blocked: bool = False
     #: The checks found no test although there should be one (:data:`TESTS_MISSING`).
@@ -239,14 +284,27 @@ class _Context:
     leans_on: tuple[str, ...] = ()
     #: Whether a check ran tests before the change. That never changes, so it is asked once.
     ran_before: dict[str, bool] = field(default_factory=dict)
-    #: The checks fail without the change too (documentation cannot repair that).
+    #: The checks fail, but not because of the change: only with tests that failed before,
+    #: or it is documentation, which cannot repair any.
     failed_before: bool = False
+    #: Tests that fail now exactly as they did before the run, unless the task names them.
+    inherited: frozenset[str] = frozenset()
     #: The reproduction test, once it is written.
     lock: _Lock | None = None
     #: A failed critic was already replaced (once per run).
     critic_replaced: bool = False
     #: The content with a possible secret and the critic a person agreed to show it to.
     shown: set[tuple[str, str]] = field(default_factory=set)
+    #: Quota pools (provider, pool) that failed with :data:`SPENT_ERRORS`.
+    down: set[tuple[str, str]] = field(default_factory=set)
+    #: Where notes go; a plan made for a race or a ladder has no report of its own.
+    report: RunReport | None = None
+    #: Agents that joined the run count as busy until it ends.
+    held: contextlib.ExitStack[bool | None] = field(default_factory=contextlib.ExitStack)
+
+    def note(self, text: str) -> None:
+        if self.report is not None:
+            self.report.notes.append(text)
 
     @property
     def checks_failed(self) -> bool:
@@ -280,10 +338,82 @@ class _Context:
         return "review" if review else "none"
 
 
+def _failed_names(result: VerifyResult) -> str:
+    return _names([failure.test for failure in result.failures] or result.failed)
+
+
 def _names(paths: Sequence[str]) -> str:
     """A few file names for a person: an agent chose them."""
     more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
     return ", ".join(guard.visible(path) for path in paths[:5]) + more
+
+
+def _how_to_check(checks: Sequence[Check], workspace: Workspace | None) -> str:
+    """The exact commands: an agent that has to guess them tests with another Python, or
+    not at all (live run, 2026-12-23)."""
+    lines = [CHECKS]
+    for check in checks:
+        lines.append(
+            f"  {show_command(check.argv)}" + (f"   (in {check.cwd})" if check.cwd else "")
+        )
+        if workspace is not None and is_pytest(check.argv):
+            path = python_path(workspace.path / check.cwd)
+            lines.append(f"    with the environment variable PYTHONPATH={path}")
+    return "\n".join(lines)
+
+
+def _what_failed(result: VerifyResult, inherited: Collection[str] = ()) -> str:
+    """For a repair: the failed tests with their traces if pytest told them all, else the log.
+    Tests that are not the worker's fault are only named."""
+    if not result.explained:
+        return data_block("TEST-LOG", result.log)
+    text = data_block(
+        "FAILED-TESTS", describe(f for f in result.failures if f.test not in inherited)
+    )
+    if inherited:
+        text += "\n\nThese failed before you started, too. Leave them alone:\n"
+        text += data_block("FAILED-BEFORE", "\n".join(sorted(inherited)))
+    return text
+
+
+async def _known(result: VerifyResult) -> VerifyResult:
+    return result
+
+
+def _known_failures(base: VerifyResult | None) -> list[str]:
+    """What a worker should know about checks that were red before it started."""
+    if base is None or base.passed or base.nothing_ran:
+        return []
+    if base.explained:
+        return [FAILED_BEFORE, data_block("FAILED-BEFORE", describe(base.failures))]
+    return [RED_BEFORE, data_block("LOG-BEFORE", base.log[-4000:])]
+
+
+def _pool(role: RoleSpec) -> tuple[str, str]:
+    return role.provider, pool_of(role.with_defaults())
+
+
+def _usable(decision: RouteDecision, without: Collection[tuple[str, str]]) -> RoleSpec | None:
+    """The best agent of ``decision`` on none of the quota pools ``without``."""
+    ranked = (item.role for item in decision.ranked if _pool(item.role) not in without)
+    return next(ranked, None)
+
+
+def _other_agent(
+    router: Router, role_name: str, failed: RoleSpec, *, avoid: Collection[str] = ()
+) -> RoleSpec | None:
+    """Who can play ``role_name`` in place of ``failed``: never from its quota pool or from the
+    vendors to ``avoid``, and another vendor before another pool of the same one."""
+    decision = router.decide(role_name, exclude_vendors=avoid, unpinned=True)
+    others = [item.role for item in decision.ranked if _pool(item.role) != _pool(failed)]
+    return min(others, key=lambda role: role.vendor == failed.vendor, default=None)
+
+
+def _after_failure(prompt: str, result: TaskResult, access: Access) -> str:
+    """The prompt for the next try: files may be half edited."""
+    if access != "workspace-write":
+        return prompt
+    return f"{prompt}\n\n{INTERRUPTED.format(result.error)}"
 
 
 def _answered(review: ReviewReport) -> bool:
@@ -322,6 +452,9 @@ class RunEngine:
         self.load = load
         #: How often a running run checks for ``orchestra cancel`` (seconds).
         self.cancel_poll_s = 1.0
+        #: How long a worker waits for the checks of the old code. With a slow suite it starts
+        #: without their result, which then only counts if its own checks are red.
+        self.base_wait_s = 120.0
         #: ``git worktree add`` takes repository-wide locks; parallel runs take turns.
         self._worktree_lock = asyncio.Lock()
 
@@ -375,7 +508,8 @@ class RunEngine:
         ``orchestra cancel`` on ``run_id`` stops it too: the result is then no plan."""
         ctx = _Context(run_id, mode, task, cwd, {"planner": planner})
         try:
-            finished, outcome = await self._cancellable(run_id, self._plan(ctx))
+            with ctx.held:
+                finished, outcome = await self._cancellable(run_id, self._plan(ctx))
         except OrchestraError as exc:
             return None, str(exc)
         if not finished or outcome is None:
@@ -407,11 +541,9 @@ class RunEngine:
         commands = await self._commands(repo, repo)
         if dry_run:
             report.steps = [StepLog(kind, "planned") for kind in mode.steps]
-            report.notes.append("verify: " + (" && ".join(" ".join(c) for c in commands) or "none"))
+            report.notes += await self._outlook(repo, commands, writes=mode.writes)
             if mode.writes:
                 report.branch = f"orchestra/<id>-{slugify(task)}"
-                if await has_uncommitted_changes(repo):
-                    report.notes.append("uncommitted changes are NOT included (worktree from HEAD)")
             return report
         run_id = self.open_run(f"run:{mode_name}", parent=parent)
         meta = {
@@ -424,6 +556,7 @@ class RunEngine:
         for key, value in meta.items():
             self.store.set_meta(run_id, key, value)
         ctx = _Context(run_id, mode, task, cwd, roles, plan=plan, hint=hint, handoff=handoff)
+        ctx.project = self.settings.project(repo)
         self.store.set_meta(run_id, "handoff.allowed", "1" if handoff else "0")
         if hint:
             self.store.set_meta(run_id, "hint", hint)
@@ -449,11 +582,25 @@ class RunEngine:
                 ):
                     self.store.set_meta(run_id, key, value)
                 ctx.checks = await self._commands(ctx.workspace.path, repo)
-                self.store.set_meta(run_id, "checks", json.dumps(ctx.checks))
+                self.store.set_meta(run_id, "checks", json.dumps([c.dump() for c in ctx.checks]))
+                await self._prepare(ctx)
             return await self._execute(ctx, report)
         except Exception:
             self._close_if_open(run_id)
             raise
+
+    async def _outlook(self, repo: Path, commands: list[Check], *, writes: bool) -> list[str]:
+        """What a dry run says about the checks and the worktree."""
+        notes = ["verify: " + (" && ".join(check.name for check in commands) or "none")]
+        own = self.settings.project(repo)
+        if own.setup:
+            names = " && ".join(check.name for check in project.checks(own.setup))
+            notes.append(f"setup of every worktree: {names}")
+        if own.files:
+            notes.append(f"copied to every worktree: {_names(own.files)}")
+        if writes and await has_uncommitted_changes(repo):
+            notes.append("uncommitted changes are NOT included (worktree from HEAD)")
+        return notes
 
     def _close_if_open(self, run_id: int) -> None:
         """An error escaped the steps (worktree, a declined --confirm, commit): the run
@@ -513,12 +660,18 @@ class RunEngine:
                 Path(meta["worktree.real"]) if meta.get("worktree.real") else None,
             )
             refuse_moved(ctx.workspace)
-            ctx.checks = (
-                json.loads(meta["checks"])
+            ctx.project = self.settings.project(ctx.workspace.repo)
+            # checks that the user has named since then replace the ones found at the start
+            ctx.checks = self._configured(ctx.workspace.repo) or (
+                [Check.load(item) for item in json.loads(meta["checks"])]
                 if "checks" in meta
                 else await self._commands(ctx.workspace.repo, ctx.workspace.repo)
             )
             ctx.ran_before = json.loads(meta.get("checks.before", "{}"))
+            private = tuple(json.loads(meta.get("private", "[]")))
+            ctx.workspace = replace(ctx.workspace, private=private)
+            if "prepared" in meta:  # what was installed then came from the code of that time
+                ctx.setup_tree = ctx.workspace.base
         if "repro.lock" in meta:
             stored = json.loads(meta["repro.lock"])
             ctx.lock = _Lock(stored["tree"], tuple(stored["files"]), tuple(stored["loose"]))
@@ -534,6 +687,8 @@ class RunEngine:
         report.notes.append(f"resumed run {run_id}")
         with self._busy(roles):
             try:
+                if ctx.workspace is not None and "prepared" not in meta:
+                    await self._prepare(ctx)  # it failed then, or the profile is new
                 return await self._execute(ctx, report)
             except Exception:
                 self._close_if_open(run_id)
@@ -570,9 +725,49 @@ class RunEngine:
             roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors=exclude)
         return roles
 
-    async def _commands(self, workspace_path: Path, repo: Path) -> list[list[str]]:
-        configured = [list(command) for command in self.settings.verify.commands]
-        return configured or await detect_commands(workspace_path, repo)
+    def _configured(self, repo: Path) -> list[Check]:
+        """The checks that the user named: for this project, else for all of them."""
+        own = project.checks(self.settings.project(repo).commands)
+        return own or [Check.of(command) for command in self.settings.verify.commands]
+
+    async def _commands(self, workspace_path: Path, repo: Path) -> list[Check]:
+        found = self._configured(repo)
+        return found or [Check.of(x) for x in await detect_commands(workspace_path, repo)]
+
+    async def _prepare(self, ctx: _Context) -> None:
+        """Give the new worktree what the checks need and git does not record. It happens
+        before the first agent is asked: a setup that fails must not cost quota."""
+        assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
+        await project.refuse_recorded(ctx.workspace.repo, ctx.project.files)
+        ctx.workspace = workspace = replace(ctx.workspace, private=ctx.project.files)
+        self.store.set_meta(ctx.run_id, "private", json.dumps(ctx.project.files))
+        await asyncio.to_thread(project.bring, workspace, workspace.path)
+        if ctx.project.setup:
+            before = await workspace_tree(workspace)
+            self._say(ctx, "[setup] " + " && ".join(c.name for c in self._setup(ctx)))
+            failure = await self._set_up(ctx, workspace.path)
+            if failure is not None:
+                raise OrchestraError(f"the setup of this project failed:\n{failure.log[-2000:]}")
+            ctx.setup_tree = await workspace_tree(workspace)
+            old = await tree_entries(workspace, before)
+            new = await tree_entries(workspace, ctx.setup_tree)
+            if changed := sorted({path for path, _ in old.items() ^ new.items()}):
+                raise OrchestraError(
+                    f"the setup of this project changed files that git would commit: "
+                    f"{_names(changed)}. Add them to .gitignore, or use a command that leaves "
+                    "recorded files alone (npm ci)"
+                )
+        self.store.set_meta(ctx.run_id, "prepared", "1")
+
+    @staticmethod
+    def _setup(ctx: _Context) -> list[Check]:
+        return project.checks(ctx.project.setup)
+
+    async def _set_up(self, ctx: _Context, path: Path) -> VerifyResult | None:
+        assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
+        roots = (ctx.workspace.repo, ctx.workspace.path, path)
+        limit = self.settings.verify.timeout_s
+        return await set_up(path, self._setup(ctx), timeout_s=limit, forbidden_roots=roots)
 
     def _publish(self, payload: Payload) -> None:
         """Hand an event to the host; a failing host never breaks the run."""
@@ -649,7 +844,14 @@ class RunEngine:
         (its Job Object closes), the run becomes ``cancelled`` and the worktree stays,
         so ``--resume`` can continue it."""
         report.run_id = ctx.run_id
-        finished, result = await self._cancellable(ctx.run_id, self._run_steps(ctx, report))
+        ctx.report = report
+        with ctx.held:
+            try:
+                finished, result = await self._cancellable(ctx.run_id, self._run_steps(ctx, report))
+            finally:
+                if ctx.base_check is not None:
+                    ctx.base_check.cancel()  # does nothing to one that is done
+                    await asyncio.gather(ctx.base_check, return_exceptions=True)
         if finished and result is not None:
             return result
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
@@ -680,6 +882,13 @@ class RunEngine:
                 return report
         done = {idx for idx, _kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
         total = len(ctx.mode.steps)
+        first = next((kind for idx, kind in enumerate(ctx.mode.steps) if idx not in done), None)
+        if (
+            first in ("plan", "repro")  # an agent is busy for a while, and the rest will ask
+            and not self.decider.confirms
+            and PARENT_KEY not in self.store.meta(ctx.run_id)  # racers would all do the same
+        ):
+            self._check_base(ctx)
         ok = True
         for idx, kind in enumerate(ctx.mode.steps):
             if idx in done:
@@ -778,6 +987,31 @@ class RunEngine:
         old, new = await tree_entries(workspace, before), await tree_entries(workspace, after)
         return [path for path in paths if old.get(path) != new.get(path)]
 
+    def _check_base(self, ctx: _Context) -> None:
+        """Start the checks on the code from before the run, in a worktree of their own."""
+        if ctx.base_check is None and ctx.workspace is not None and ctx.checks:
+            work = self._verify_copy(ctx, ctx.workspace, None, ctx.checks)
+            ctx.base_check = asyncio.create_task(work)
+
+    async def _base(self, ctx: _Context, *, wait_s: float | None = None) -> VerifyResult | None:
+        """What the checks said about the code from before the run, if they could say it (in
+        time)."""
+        self._check_base(ctx)
+        if ctx.base_check is None:
+            return None
+        await asyncio.wait({ctx.base_check}, timeout=wait_s)
+        if not ctx.base_check.done():
+            self._say(ctx, "    the old code is still being checked: going on without the result")
+            return None
+        try:
+            base = await ctx.base_check
+        except OrchestraError as exc:
+            self._say(ctx, f"    the checks did not run on the code from before: {exc}")
+            return None
+        if base.broken or set(base.commands) != {check.name for check in ctx.checks}:
+            return None  # no runner, or the setup of the project failed there
+        return base
+
     def _workdir(self, ctx: _Context) -> Path:
         return ctx.workspace.path if ctx.workspace else ctx.cwd
 
@@ -788,21 +1022,127 @@ class RunEngine:
         prompt: str,
         *,
         access: Access = "read-only",
-        schema: dict[str, Any] | None = None,
+        shape: type[BaseModel] | None = None,
+    ) -> TaskResult:
+        """One step of one agent. A passing error gets one more try, then the step goes, once,
+        to another agent, which keeps the role for the rest of the run.
+
+        ``shape`` is the answer to insist on: a malformed one is an error too. The critic
+        has rules of its own (:meth:`_spare_critic`)."""
+        result = await self._call(role_name, ctx, prompt, access=access, shape=shape)
+        if result.error in PASSING_ERRORS:
+            self._say(ctx, f"    {ctx.roles[role_name]} failed ({result.error}) — once more")
+            again = _after_failure(prompt, result, access)
+            result = await self._call(role_name, ctx, again, access=access, shape=shape)
+        if result.ok or result.error == "policy":
+            return result
+        why = f"{result.error}: {(result.error_message or '').strip()[:200]}"
+        if await self._replace(role_name, ctx, why, spent=result.error in SPENT_ERRORS) is None:
+            return result
+        again = _after_failure(prompt, result, access)
+        return await self._call(role_name, ctx, again, access=access, shape=shape)
+
+    async def _call(
+        self,
+        role_name: str,
+        ctx: _Context,
+        prompt: str,
+        *,
+        access: Access,
+        shape: type[BaseModel] | None,
     ) -> TaskResult:
         role = ctx.roles[role_name]
-        provider = self.providers[role.provider]
+        provider = provider_for(self.providers, role)
         request = TaskRequest(
             prompt=prompt,
             cwd=self._workdir(ctx),
             model=role.model,
             effort=role.effort,
             access=access,
-            json_schema=schema,
+            json_schema=strict_json_schema(shape) if shape is not None else None,
         )
-        result = await provider.run(request)
+        result = await call(provider, request)
         service.make_recorder(self.store, ctx.run_id)(role_name, provider, request, result)
-        return result
+        return result if shape is None else checked(shape, result)[1]
+
+    async def _replace(
+        self, role_name: str, ctx: _Context, why: str, *, spent: bool = False
+    ) -> RoleSpec | None:
+        """Another agent in place of one that failed: on another quota pool, and from another
+        vendor if there is one. ``None``: nobody is left, or the worker must not change
+        (a race and the ladder do that themselves)."""
+        failed = ctx.roles[role_name]
+        if spent:
+            ctx.down.add(_pool(failed))
+        if role_name == "worker" and not ctx.handoff:
+            return None
+        # A fresh router: the failure may have been this pool's limit.
+        router = await autoroute.make_router(
+            self.settings, self.providers, self.store, self.strategy, load=self.load
+        )
+        if role_name == "worker":
+            fresh = self._next_worker(ctx, router, failed, stuck=False)
+        else:
+            fresh = _other_agent(router, role_name, failed)
+        if fresh is None:
+            ctx.note(f"{role_name} {failed} failed ({why}) and nobody could take over")
+            return None
+        self._assign(ctx, role_name, fresh)
+        ctx.note(f"{role_name} {failed} failed ({why}); {fresh} took over")
+        self._say(ctx, f"    {failed} failed ({why}) — {fresh} takes over as {role_name}")
+        if role_name == "worker":
+            await self._allow_edits(ctx, f"instead of {failed}")
+        return fresh
+
+    def _assign(self, ctx: _Context, role_name: str, role: RoleSpec) -> None:
+        """Give a role to another agent, also for ``--resume`` and for what a person sees."""
+        old, ctx.roles[role_name] = ctx.roles.get(role_name), role
+        self.store.set_meta(ctx.run_id, f"role.{role_name}", str(role))
+        if ctx.report is not None:
+            ctx.report.roles[role_name] = str(role)
+        if role_name == "worker" and old is not None:  # its edits may be in the commit
+            before = self.store.meta(ctx.run_id).get("worker.before")
+            names = f"{before}, {old}" if before else str(old)
+            self.store.set_meta(ctx.run_id, "worker.before", names)
+        if self.load is not None:
+            ctx.held.enter_context(self.load.hold({role.provider}))
+
+    def _next_worker(
+        self, ctx: _Context, router: Router, old: RoleSpec, *, stuck: bool
+    ) -> RoleSpec | None:
+        """Who can go on in place of the worker ``old``, once a critic may review it.
+
+        The new worker should differ from the critic too, so the review stays
+        independent; failing that, the critic is re-picked from a vendor other than the
+        new worker's. With no such critic there is no new worker: the review gate is never
+        dropped to make room for one. Tier lists only (no paid overflow)."""
+        critic = ctx.roles.get("critic")
+        reviewer = {critic.vendor} if critic else set()
+        searches = [{old.vendor} | reviewer, {old.vendor}]
+        if not stuck:  # nothing is wrong with the vendor's other models
+            searches.insert(1, reviewer)
+        for avoid in searches:
+            decision = router.decide("worker", exclude_vendors=avoid, unpinned=True)
+            fresh = _usable(decision, ctx.down | {_pool(old)})
+            if fresh is not None:
+                break
+        else:
+            ctx.note(
+                "no worker of another vendor to take over: " + autoroute.explain_empty(decision)
+            )
+            return None
+        if critic is not None and critic.vendor == fresh.vendor:
+            again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
+            other = _usable(again, ctx.down)
+            if other is None:
+                ctx.note(
+                    f"no handoff to {fresh}: no critic of another vendor could review it ("
+                    + autoroute.explain_empty(again)
+                    + ")"
+                )
+                return None
+            self._assign(ctx, "critic", other)
+        return fresh
 
     async def _plan(self, ctx: _Context, *, start: Plan | None = None) -> tuple[bool, str]:
         """Plan, then pass the gate; ``start`` gates a stored plan before any new one."""
@@ -817,9 +1157,7 @@ class RunEngine:
             plan: Plan | None = pending
             pending = None
             if plan is None:
-                result = await self._agent(
-                    "planner", ctx, compose(*parts), schema=strict_json_schema(Plan)
-                )
+                result = await self._agent("planner", ctx, compose(*parts), shape=Plan)
                 plan, result = checked(Plan, result)
                 if plan is None:
                     return False, result.error_message or "no plan"
@@ -863,7 +1201,7 @@ class RunEngine:
             "references for every claim.",
             f"Question:\n{ctx.task}",
         )
-        result = await self._agent("scout", ctx, prompt, schema=strict_json_schema(Research))
+        result = await self._agent("scout", ctx, prompt, shape=Research)
         research, result = checked(Research, result)
         if research is None:
             return False, result.error_message or "no answer"
@@ -873,10 +1211,48 @@ class RunEngine:
     async def _work(self, kind: str, ctx: _Context, *, findings: str = "") -> tuple[bool, str]:
         if ctx.workspace is None:  # defence in depth: ModeSpec validation already forbids it
             raise OrchestraError(f"refusing step {kind!r}: writes happen only in a worktree")
+        await self._allow_edits(ctx, kind)
+        parts = self._worker_prompt(kind, ctx)
+        if findings:
+            parts += ["The previous attempt was rejected. Fix every problem below.", findings]
+        elif kind != "repro" and ctx.base_check is not None:
+            parts += _known_failures(await self._base(ctx, wait_s=self.base_wait_s))
+        before = await workspace_diff(ctx.workspace)
+        ctx.edits += 1
+        first = ctx.roles["worker"]
+        while True:
+            for prompt in (parts, [*parts, NUDGE]):
+                if prompt is not parts:
+                    # The agent *said* it worked; the tree says otherwise. Claims have zero
+                    # weight.
+                    self._say(ctx, "    worker changed nothing — asking once more")
+                result = await self._agent(
+                    "worker", ctx, compose(*prompt), access="workspace-write"
+                )
+                if not result.ok:
+                    return False, f"{result.error}: {result.error_message}"
+                # editing only the locked test is no work
+                await self._restore_reproduction(ctx, ctx.workspace)
+                claim = result.text.strip().splitlines()[-1] if result.text.strip() else ""
+                if await workspace_diff(ctx.workspace) != before:
+                    return True, claim[:300] or "edited"
+            # once; a worker that gets nowhere in a repair round is the handoff's business
+            if findings or ctx.roles["worker"] != first:
+                break
+            if await self._replace("worker", ctx, "it changed no file") is None:
+                break
+        said = f" (it claimed: {claim[:200]})" if claim else ""
+        return False, f"the worker changed no file{said}"
+
+    async def _allow_edits(self, ctx: _Context, why: str) -> None:
+        """A person who confirms every step agrees to one worker, not to whoever comes next."""
         workdir = self._workdir(ctx)
-        question = f"Let {ctx.roles['worker']} edit files in {workdir} ({kind})?"
+        question = f"Let {ctx.roles['worker']} edit files in {workdir} ({why})?"
         if not await self._confirmed(ctx, "edit", str(workdir), question):
             raise OrchestraError("stopped: edit not confirmed")
+
+    @staticmethod
+    def _worker_prompt(kind: str, ctx: _Context) -> list[str]:
         parts = [
             f"You are the implementer. {ctx.mode.instructions}",
             WORKER_RULES,
@@ -886,6 +1262,8 @@ class RunEngine:
         if allowed := scope.of_steps(ctx.mode.steps):
             names = " and ".join(_SCOPE_NAMES[item] for item in sorted(allowed))
             parts.append(SCOPE_RULE.format(names))
+        if ctx.checks and kind != "docs":
+            parts.append(_how_to_check(ctx.checks, ctx.workspace))
         if ctx.lock is not None and ctx.lock.files:
             parts += [LOCKED, data_block("LOCKED-FILES", "\n".join(ctx.lock.files))]
         if ctx.plan is not None:
@@ -902,30 +1280,7 @@ class RunEngine:
                 "are already in the working tree: keep what is right, undo what is wrong."
             )
             parts.append(data_block("STUCK-AGENT", ctx.handoff_note))
-        if findings:
-            parts.append("The previous attempt was rejected. Fix every problem below.")
-            parts.append(findings)
-        before = await workspace_diff(ctx.workspace) if ctx.workspace else ""
-        ctx.edits += 1
-        result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
-        if not result.ok:
-            return False, f"{result.error}: {result.error_message}"
-        await self._restore_reproduction(ctx, ctx.workspace)  # editing only it is no work
-        if ctx.workspace is not None and await workspace_diff(ctx.workspace) == before:
-            # The agent *said* it worked; the tree says otherwise. Claims have zero weight.
-            self._say(ctx, "    worker changed nothing — asking once more")
-            parts.append(NUDGE)
-            result = await self._agent("worker", ctx, compose(*parts), access="workspace-write")
-            if not result.ok:
-                return False, f"{result.error}: {result.error_message}"
-            await self._restore_reproduction(ctx, ctx.workspace)
-            if await workspace_diff(ctx.workspace) == before:
-                claim = result.text.strip().splitlines()[-1][:200] if result.text.strip() else ""
-                return False, "the worker changed no file" + (
-                    f" (it claimed: {claim})" if claim else ""
-                )
-        summary = result.text.strip().splitlines()[-1][:300] if result.text.strip() else "edited"
-        return True, summary
+        return parts
 
     async def _verify_step(self, kind: str, ctx: _Context) -> tuple[bool, str]:
         if ctx.workspace is None:
@@ -940,7 +1295,7 @@ class RunEngine:
                 "[verify] commands"
             )
         if kind == "expect-fail":
-            return self._reproduced(ctx, result)
+            return await self._reproduced(ctx, ctx.workspace, result)
         if kind == "baseline" and not result.skipped and not result.proven:
             if result.nothing_ran:
                 return False, "no test ran; refactoring needs tests that pass before it"
@@ -948,7 +1303,9 @@ class RunEngine:
         # a failed `verify` is not fatal: the repair loop gets the log
         return True if kind == "verify" else result.passed, self._checks_detail(ctx, result)
 
-    def _reproduced(self, ctx: _Context, result: VerifyResult) -> tuple[bool, str]:
+    async def _reproduced(
+        self, ctx: _Context, workspace: Workspace, result: VerifyResult
+    ) -> tuple[bool, str]:
         """Whether the new test fails with the code as it was."""
         if result.skipped:
             return False, "no verification command; cannot prove the reproduction"
@@ -958,7 +1315,20 @@ class RunEngine:
             return False, "pytest was ended before it could finish, so nothing was reproduced"
         if result.passed:
             return False, "the new test passes — the bug was NOT reproduced"
-        self._remember(ctx, result.commands[-1], ran=True)  # from now on it has a test to run
+        if ctx.lock is not None and ctx.lock.files and result.explained:
+            new = [failure for failure in result.failures if failure.file in ctx.lock.files]
+            known = await tree_entries(workspace, workspace.base)
+            if any(failure.file in known for failure in new):  # an older test may fail there
+                base = await self._base(ctx)
+                old = {failure.test for failure in base.failures} if base else set()
+                new = [failure for failure in new if failure.test not in old]
+            if not new:
+                return False, (
+                    "the new test passes, only others fail, so the bug was NOT reproduced: "
+                    + _failed_names(result)
+                )
+        for name in result.failed:
+            self._remember(ctx, name, ran=True)  # from now on it has a test to run
         return True, "reproduction test fails as expected"
 
     @staticmethod
@@ -973,12 +1343,14 @@ class RunEngine:
         if result.nothing_ran:
             return "no test ran"
         if ctx.failed_before:
-            return "FAILED, and without this change too: nothing to repair here"
+            return f"FAILED, and without this change too: {_failed_names(result)}"
         if ctx.changed_tests:
             return f"passed, but not with the original tests: {_names(ctx.changed_tests)}"
         if ctx.leans_on:
             return f"passed, but not without files git ignores: {_names(ctx.leans_on)}"
-        return "passed" if result.passed else "FAILED"
+        if result.flaky:
+            return f"passed at the second try, unstable: {_names(result.flaky)}"
+        return "passed" if result.passed else f"FAILED: {_failed_names(result)}"
 
     async def _run_checks(self, ctx: _Context, workspace: Workspace, kind: str) -> VerifyResult:
         """Run the verification commands and note which content they are evidence for."""
@@ -986,16 +1358,23 @@ class RunEngine:
         found = await self._commands(workdir, repo)
         commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
         hidden: list[str] = []  # what the commit will not have
+        # the reproduction alone: a red suite would hide whether it fails
+        only = ctx.lock.files if ctx.lock is not None and kind == "expect-fail" else ()
         for _attempt in range(2):
             await self._restore_reproduction(ctx, workspace)
             if kind == "verify" and not _attempt:  # later there are files of the checks too
-                hidden = await unrecorded(workspace)
+                hidden = [
+                    path
+                    for path in await unrecorded(workspace)
+                    if not project.untouched(workspace, path)
+                ]
             ctx.verified_tree = await workspace_tree(workspace)
-            result = await verify(
+            result = await self._set_up_again(ctx, workspace, ctx.verified_tree) or await verify(
                 workdir,
                 commands,
                 timeout_s=self.settings.verify.timeout_s,
                 forbidden_roots=(repo, workdir),
+                only=[str(workdir / path) for path in only],
             )
             # Checks may write files (snapshots, or on purpose): what is committed then
             # differs from what was checked, so check the new content once more.
@@ -1009,17 +1388,40 @@ class RunEngine:
         ctx.changed_tests, ctx.leans_on, ctx.original = (), (), None
         if kind == "verify" and result.proven and not ctx.tests_missing:
             await self._check_originals(ctx, workspace, result, commands, hidden)
-        ctx.failed_before = False
-        if kind == "verify" and ctx.checks_failed and scope.of_steps(ctx.mode.steps) == {"docs"}:
-            ctx.failed_before = await self._fails_without_change(workspace, commands)
+        ctx.failed_before, ctx.inherited = False, frozenset()
+        if kind == "verify" and ctx.checks_failed:
+            ctx.failed_before = await self._was_red_before(ctx, result)
+        elif kind == "baseline" and result.proven and ctx.base_check is None:
+            ctx.base_check = asyncio.create_task(_known(result))  # the same code, just checked
         return result
+
+    async def _set_up_again(
+        self, ctx: _Context, workspace: Workspace, tree: str
+    ) -> VerifyResult | None:
+        """Install again after a change of what the setup installs from. If that fails, it is
+        the result of the checks: the change did it."""
+        if ctx.setup_tree is None or not ctx.project.setup:
+            return None
+        paths = {
+            *await tree_entries(workspace, tree),
+            *await tree_entries(workspace, workspace.base),
+        }
+        manifests = [path for path in paths if project.is_manifest(path)]
+        changed = await self._differs(workspace, ctx.setup_tree, tree, manifests)
+        if not changed and not ctx.setup_broken:
+            return None
+        ctx.setup_tree = tree
+        self._say(ctx, "[setup] once more: the change touches what it installs from")
+        failure = await self._set_up(ctx, workspace.path)
+        ctx.setup_broken = failure is not None
+        return failure
 
     async def _check_originals(
         self,
         ctx: _Context,
         workspace: Workspace,
         result: VerifyResult,
-        commands: list[list[str]],
+        commands: list[Check],
         hidden: list[str],
     ) -> None:
         """Whether the green checks (``result``) owe it to edited tests or to files that
@@ -1033,16 +1435,19 @@ class RunEngine:
         locked = ctx.lock.files if ctx.lock else ()
         # first with the locked reproduction; if that is in an older test, also without it:
         # the step that wrote it could have weakened the other tests in the file
-        variants = [originals.find(changes, known, ctx.checks, locked, result.plugins)]
+        protect = ctx.project.protect
+        find = partial(originals.find, changes, known, ctx.checks, protect=protect)
+        variants = [find(locked, result.plugins)]
         if any(path in known for path in locked):
-            variants.append(originals.find(changes, known, ctx.checks, (), result.plugins))
+            variants.append(find((), result.plugins))
+        folders = {check.cwd for check in ctx.checks} | {""}
         for edits in variants:
             if not edits.paths:
                 continue
             shown = _names(edits.paths)
             self._say(ctx, f"    tests or their settings changed ({shown}): running the originals")
             old = await mixed_tree(workspace, tree, edits.put_back)
-            again = await self._verify_copy(workspace, old, ctx.checks)
+            again = await self._verify_copy(ctx, workspace, old, ctx.checks)
             lost = await self._lost_tests(ctx, workspace, again, ctx.checks)
             if again.proven and not lost:
                 continue
@@ -1050,7 +1455,10 @@ class RunEngine:
             # tests count if the runner shows that it ran some: "exit 0" does not.
             first = (
                 (again.skipped or again.nothing_ran)
-                and not (edits.shadows or originals.shadow_modules(hidden, known, result.plugins))
+                and not (
+                    edits.shadows
+                    or originals.shadow_modules(hidden, known, result.plugins, folders)
+                )
                 and result.tested
                 and not any(path in known and scope.is_test(path) for path in edits.paths)
                 and not await self._had_tests(ctx, workspace, commands)
@@ -1061,7 +1469,7 @@ class RunEngine:
         extra = [path for path in hidden if originals.matters(path)]
         if extra:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
-            exact = await self._verify_copy(workspace, tree, commands)
+            exact = await self._verify_copy(ctx, workspace, tree, commands)
             if not exact.proven or await self._lost_tests(ctx, workspace, exact, commands):
                 ctx.leans_on = tuple(extra)
 
@@ -1070,27 +1478,31 @@ class RunEngine:
         ctx: _Context,
         workspace: Workspace,
         result: VerifyResult,
-        commands: list[list[str]],
+        commands: list[Check],
     ) -> bool:
         """Whether a check that ran no test in ``result`` ran some before the change. Another
         green check must not hide that. A red result needs no such question."""
         if not (result.proven or result.nothing_ran):
             return False
-        silent = [command for command in commands if " ".join(command) in result.empty]
+        silent = [command for command in commands if command.name in result.empty]
         return await self._had_tests(ctx, workspace, silent)
 
-    async def _had_tests(
-        self, ctx: _Context, workspace: Workspace, commands: list[list[str]]
-    ) -> bool:
+    async def _had_tests(self, ctx: _Context, workspace: Workspace, commands: list[Check]) -> bool:
         """Whether one of ``commands`` ran a test before the change, green or red. A check that
         came with the change counts only if it is pytest: that could have found tests even if
         nothing asked for it."""
+        base = await self._base(ctx) if commands and ctx.base_check is not None else None
+        for check in ctx.checks if base else ():
+            if check.name not in ctx.ran_before:
+                self._remember(
+                    ctx, check.name, ran=base is not None and check.name not in base.empty
+                )
         for command in commands:
-            if command not in ctx.checks and not is_pytest(command):
+            if command not in ctx.checks and not is_pytest(command.argv):
                 continue
-            name = " ".join(command)
+            name = command.name
             if name not in ctx.ran_before:
-                found = await self._verify_copy(workspace, None, [command])
+                found = await self._verify_copy(ctx, workspace, None, [command])
                 self._remember(ctx, name, ran=not (found.nothing_ran or found.broken))
             if ctx.ran_before[name]:
                 return True
@@ -1101,10 +1513,13 @@ class RunEngine:
         self.store.set_meta(ctx.run_id, "checks.before", json.dumps(ctx.ran_before))
 
     async def _verify_copy(
-        self, workspace: Workspace, tree: str | None, commands: list[list[str]]
+        self, ctx: _Context, workspace: Workspace, tree: str | None, commands: list[Check]
     ) -> VerifyResult:
         """The checks in a clean worktree with ``tree``, or with the code from before the run."""
         async with base_copy(workspace, tree) as path:
+            await asyncio.to_thread(project.bring, workspace, path)
+            if ctx.project.setup and (failure := await self._set_up(ctx, path)):
+                return failure
             return await verify(
                 path,
                 commands,
@@ -1112,11 +1527,29 @@ class RunEngine:
                 forbidden_roots=(workspace.repo, workspace.path, path),
             )
 
-    async def _fails_without_change(self, workspace: Workspace, commands: list[list[str]]) -> bool:
-        """Whether the checks were red before the run. Documentation cannot repair that, so
-        it must neither cost repair rounds nor fail the run; it proves nothing either."""
-        result = await self._verify_copy(workspace, None, commands)
-        return not (result.passed or result.nothing_ran or result.broken)
+    async def _was_red_before(self, ctx: _Context, result: VerifyResult) -> bool:
+        """Whether the checks are red (``result``) for reasons older than the change, so that
+        a repair would cost rounds and could not help. It proves nothing either.
+
+        Documentation cannot repair any test. Otherwise every test that fails now must have
+        failed before the run for the same reason: a change that alters the failure reaches
+        the code under test, and then the test may well be what the task is about."""
+        docs = scope.of_steps(ctx.mode.steps) == {"docs"}
+        if not docs and not result.explained:
+            return False
+        base = await self._base(ctx)
+        if base is None or base.passed or base.nothing_ran:
+            return False
+        if docs:
+            return True
+        locked = ctx.lock.files if ctx.lock else ()
+        ctx.inherited = frozenset(
+            failure.test
+            for failure in result.failures
+            if any(map(failure.same_as, base.failures)) and failure.file not in locked
+            if not failure.asked_for(ctx.task)
+        )
+        return all(failure.test in ctx.inherited for failure in result.failures)
 
     async def _review(  # noqa: PLR0911, PLR0912 - one return per outcome
         self, ctx: _Context, report: RunReport
@@ -1139,6 +1572,11 @@ class RunEngine:
             return True, "skipped by policy"
         if ctx.workspace is None:
             return True, "skipped (nothing written)"
+        if policy == "always" and ctx.checks_failed:
+            # A repair comes first, or the run fails: either way nobody needs an opinion on
+            # this version. What the critic found in an earlier one still has to be fixed.
+            ctx.review, ctx.reviewed_tree = earlier, None
+            return True, "waits for green checks"
         critic = ctx.roles["critic"]
         try:
             diff = await workspace_diff(ctx.workspace, whole=True)
@@ -1251,6 +1689,9 @@ class RunEngine:
             edited = data_block("EDITED-TESTS", "\n".join(ctx.changed_tests))
             originals_log = data_block("ORIGINAL-TEST-LOG", ctx.original.log)
             concern = "\n\n".join([JUDGE_EDITS, edited, originals_log])
+        elif ctx.failed_before and ctx.verification is not None and ctx.verification.failures:
+            old = data_block("OLD-FAILURES", describe(ctx.verification.failures))
+            concern = f"{JUDGE_OLD_FAILURES}\n\n{old}"
         return await run_review(
             self.providers,
             diff,
@@ -1268,6 +1709,8 @@ class RunEngine:
     ) -> RoleSpec | None:
         """Another critic for one that gave no answer, once per run: never the author's
         vendor, never the failed critic's pool, and another vendor before another pool."""
+        if ctx.review and any(x.result.error in SPENT_ERRORS for x in ctx.review.outcomes):
+            ctx.down.add(_pool(failed))
         if ctx.critic_replaced:
             return None
         ctx.critic_replaced = True
@@ -1277,15 +1720,10 @@ class RunEngine:
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
         )
-        decision = router.decide(
-            "critic", exclude_vendors={worker.vendor} if worker else set(), unpinned=True
-        )
-        used = (failed.provider, pool_of(failed.with_defaults()))
-        others = [item.role for item in decision.ranked if (item.role.provider, item.pool) != used]
-        if not others:
+        spare = _other_agent(router, "critic", failed, avoid={worker.vendor} if worker else set())
+        if spare is None:
             report.notes.append(f"critic {failed} failed and no other critic is available")
-            return None
-        return min(others, key=lambda role: role.vendor == failed.vendor)
+        return spare
 
     def _needs_repair(self, ctx: _Context) -> str:
         problems = []
@@ -1295,9 +1733,9 @@ class RunEngine:
             if ctx.must_keep_tests and ctx.original is not None:
                 problems.append(ORIGINALS_FAIL)
                 problems.append(data_block("EDITED-TESTS", "\n".join(ctx.changed_tests)))
-                problems.append(data_block("TEST-LOG", ctx.original.log))
+                problems.append(_what_failed(ctx.original))
             else:
-                problems.append(data_block("TEST-LOG", ctx.verification.log))
+                problems.append(_what_failed(ctx.verification, ctx.inherited))
         if ctx.review is not None and ctx.review.blocks_at(self.settings.verify.fail_on):
             findings = [item.finding.model_dump() for item in ctx.review.findings]
             problems.append(
@@ -1310,50 +1748,42 @@ class RunEngine:
         # in a mode that only writes tests or documentation, the repair does so too
         kinds = [step for step in ("implement", "tests", "docs") if step in ctx.mode.steps]
         kind = kinds[0] if kinds else "implement"
-        with contextlib.ExitStack() as held:
-            while problems := self._needs_repair(ctx):
-                limit = max_fixes + (ctx.handoff_at or 0)
-                if ctx.fixes >= limit:
-                    report.notes.append(f"still failing after {ctx.fixes} repair round(s)")
-                    if not await self._handoff(ctx, report, held):
-                        return False
-                    continue
-                ctx.fixes += 1
-                self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
-                note = ""
-                if self.decider.takes_notes:
-                    prompt = RepairPrompt(ctx.run_id, ctx.fixes, limit)
-                    note = (await self.decider.repair_note(prompt)).strip()
-                if note:
-                    self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
-                    # the person's own words: plain text after the untrusted DATA blocks
-                    problems += f"\n\nNote from the user for this round:\n{note}"
-                ok, detail = await self._work(kind, ctx, findings=problems)
-                # saved once the round ran: a cancel or crash inside it does not use it up
-                self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
-                report.steps.append(
-                    StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail)
-                )
+        while problems := self._needs_repair(ctx):
+            limit = max_fixes + (ctx.handoff_at or 0)
+            if ctx.fixes >= limit:
+                report.notes.append(f"still failing after {ctx.fixes} repair round(s)")
+                if not await self._handoff(ctx, report):
+                    return False
+                continue
+            ctx.fixes += 1
+            self._say(ctx, f"[repair {ctx.fixes}/{limit}] …")
+            note = ""
+            if self.decider.takes_notes:
+                prompt = RepairPrompt(ctx.run_id, ctx.fixes, limit)
+                note = (await self.decider.repair_note(prompt)).strip()
+            if note:
+                self.store.set_meta(ctx.run_id, f"repair.note.{ctx.fixes}", note)
+                # the person's own words: plain text after the untrusted DATA blocks
+                problems += f"\n\nNote from the user for this round:\n{note}"
+            ok, detail = await self._work(kind, ctx, findings=problems)
+            # saved once the round ran: a cancel or crash inside it does not use it up
+            self.store.set_meta(ctx.run_id, "fixes", str(ctx.fixes))
+            report.steps.append(StepLog(f"repair-{ctx.fixes}", "done" if ok else "failed", detail))
+            if not ok:
+                report.notes.append(f"repair round {ctx.fixes} failed: {detail[:200]}")
+                if not await self._handoff(ctx, report):
+                    return False
+                continue  # the new worker repairs first; nothing changed to check yet
+            await self._verify_step("verify", ctx)
+            if "review" in ctx.mode.steps:
+                ok, detail = await self._review(ctx, report)
                 if not ok:
-                    report.notes.append(f"repair round {ctx.fixes} failed: {detail[:200]}")
-                    if not await self._handoff(ctx, report, held):
-                        return False
-                    continue  # the new worker repairs first; nothing changed to check yet
-                await self._verify_step("verify", ctx)
-                if "review" in ctx.mode.steps:
-                    ok, detail = await self._review(ctx, report)
-                    if not ok:
-                        report.notes.append(detail)
-                        return False
+                    report.notes.append(detail)
+                    return False
         return True
 
-    async def _handoff(self, ctx: _Context, report: RunReport, held: contextlib.ExitStack) -> bool:
-        """Give the stuck worker's task to a worker of another vendor, once per run.
-
-        The new worker should differ from the critic too, so the review stays
-        independent; failing that, the critic is re-picked from a vendor other than the
-        new worker's. With no such critic there is no handoff: the review gate is never
-        dropped to make room for a new worker. Tier lists only (no paid overflow)."""
+    async def _handoff(self, ctx: _Context, report: RunReport) -> bool:
+        """Give the stuck worker's task to a worker of another vendor, once per run."""
         stuck = ctx.roles.get("worker")
         if not ctx.handoff or ctx.handoff_at is not None or stuck is None:
             return False
@@ -1363,42 +1793,18 @@ class RunEngine:
         router = await autoroute.make_router(
             self.settings, self.providers, self.store, self.strategy, load=self.load
         )
-        critic = ctx.roles.get("critic")
-        avoid = {stuck.vendor} | ({critic.vendor} if critic else set())
-        decision = router.decide("worker", exclude_vendors=avoid, unpinned=True)
-        if decision.chosen is None and critic is not None:
-            decision = router.decide("worker", exclude_vendors={stuck.vendor}, unpinned=True)
-        if decision.chosen is None:
-            report.notes.append(
-                "no worker of another vendor to take over: " + autoroute.explain_empty(decision)
-            )
+        fresh = self._next_worker(ctx, router, stuck, stuck=True)
+        if fresh is None:
             return False
-        fresh = decision.chosen.role
-        if critic is not None and critic.vendor == fresh.vendor:
-            again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
-            if again.chosen is None:
-                report.notes.append(
-                    f"no handoff to {fresh}: no critic of another vendor could review it ("
-                    + autoroute.explain_empty(again)
-                    + ")"
-                )
-                return False
-            ctx.roles["critic"] = again.chosen.role
-            self.store.set_meta(ctx.run_id, "role.critic", str(again.chosen.role))
-            report.roles["critic"] = str(again.chosen.role)
         ctx.handoff_at = ctx.fixes
         ctx.handoff_note = self._stuck_summary(ctx, report, stuck)
-        ctx.roles["worker"] = fresh
-        if self.load is not None:
-            held.enter_context(self.load.hold({fresh.provider}))
+        self._assign(ctx, "worker", fresh)
         for key, value in (
-            ("role.worker", str(fresh)),
             ("handoff.from", str(stuck)),
             ("handoff.at", str(ctx.fixes)),
             ("handoff.note", ctx.handoff_note),
         ):
             self.store.set_meta(ctx.run_id, key, value)
-        report.roles["worker"] = str(fresh)
         report.roles["stuck-worker"] = str(stuck)
         report.notes.append(f"worker {stuck} was stuck; {fresh} took over")
         self._say(ctx, f"[handoff] {stuck} is stuck → {fresh} takes over")
@@ -1483,16 +1889,24 @@ class RunEngine:
             report.notes.append("commit not confirmed; changes left in the worktree")
             return False
         worker = ctx.roles.get("worker")
-        stuck = report.roles.get("stuck-worker") or self.store.meta(ctx.run_id).get("handoff.from")
-        took_over = f" (took over from {stuck})" if stuck else ""
+        meta = self.store.meta(ctx.run_id)
+        earlier = meta.get("worker.before") or meta.get("handoff.from")
+        took_over = f" (took over from {earlier})" if earlier else ""
         # after the questions: a person may have edited the worktree while one was open
         agreed = await self._guarded(ctx, ctx.workspace, report)
         if agreed is None:
             return False
         tree, head = agreed
         proof = ctx.proof(tree)
-        if ctx.failed_before:
-            report.notes.append("the checks fail without this change too: they prove nothing")
+        if ctx.failed_before and ctx.verification is not None:
+            report.notes.append(
+                "the checks fail without this change too, so they prove nothing: "
+                + _failed_names(ctx.verification)
+            )
+        if ctx.verification is not None and ctx.verification.flaky:
+            report.notes.append(
+                "unstable, failed once and then passed: " + _names(ctx.verification.flaky)
+            )
         if proof == "tests-changed":
             compared = ctx.original is not None and not (
                 ctx.original.skipped or ctx.original.nothing_ran

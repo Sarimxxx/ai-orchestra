@@ -112,6 +112,53 @@ person's yes. `docs` runs the checks too; when they fail, they run once more on 
 before the run. If they were red already, documentation cannot repair them: no repair rounds,
 and no `tests` in the `proof`.
 
+### What failed before (phase 17)
+- While the planner (or the worker that writes a reproduction) is busy, the checks also run on
+  the code from before the run, in a clean worktree. The worker is told what failed there.
+- A test that fails now for the same reason as then costs no repair round and does not fail
+  the run. The reason is the trace without addresses, durations and folders. If the trace
+  changed, the change reaches the code under test, so the worker has to go on: that is how a
+  task whose failing test already exists still ends with a green one. So does a failure of a
+  test, class or file that the task names, and of the locked reproduction.
+- Such a run proves nothing by its tests: the suite is red. The level is `review` or `none`,
+  the note names the tests, and the critic is asked whether the task requires one to pass.
+- Only pytest that came to its end tells which tests failed. A red check of any other tool is
+  the worker's to repair, as before; it sees the end of the log from before the run.
+- A reproduction has to fail itself: the locked files run alone, and a test in them that
+  failed all along does not count. Before, any red test in the suite would do.
+
+### An unstable test
+If pytest reports failed tests, these run once more alone. If they pass, everything runs once
+more, and only that complete green run counts: a test that breaks after others passes alone
+too. The notes name the tests that needed it.
+
+### When the critic is asked
+With `critic = "always"`, only about a version whose checks are green: a red one is repaired
+first, or the run fails. Findings of an earlier version stay in the repair prompt until a
+critic has seen the next green one. `on-failure` still asks about a red version.
+
+### A failed agent (phase 17)
+A limit, a missing login, a crash or a hang of one agent does not end the run. A passing error
+(a crash, a malformed answer) gets one more try. Then the step goes, once, to another agent:
+never on the same quota pool, and from another vendor if there is one. It keeps the role.
+- The critic is always of another vendor than the worker that finished. If the new worker
+  needs another critic and there is none, the worker is not replaced and the run stops.
+- A race and the escalation ladder choose their workers themselves, so there only the planner
+  and the scout are replaced. `handoff = false` does the same for a single run.
+- A new worker finds the changes of the one before in the worktree and is told so. The commit
+  names both.
+
+### The project profile (phase 17)
+A worktree has only what git records. `[projects."<folder>"]` in the user's file says what else
+the checks need: `commands` (each with a folder of its own), `setup` (`npm ci`), `copy`
+(`.env`) and `protect` (files that only an npm script or a Makefile names).
+- Every worktree gets it, the clean ones too, so a second run is a fair comparison.
+- The setup runs before the first agent is asked: a wrong profile costs no quota. It runs again
+  when the change touches what it installs from; if it fails then, the change is red.
+- Copied files are never part of a diff or a commit, whatever becomes of `.gitignore`. The
+  agents can read them.
+- A repository cannot bring such a table: it would choose commands and have files copied.
+
 ### A failed critic
 It is replaced once per run. The replacement never comes from the author's vendor or from
 the failed critic's quota pool; another vendor is preferred to another pool of the same one.
@@ -144,19 +191,26 @@ a user without a second vendor must still be able to work. What changes is what 
   adds are the agent's own: only the critic and a person judge them.
 - A helper outside the test folders that old tests import is code too, unless a check names it.
   So is a script or a settings file that only an npm script or a Makefile names
-  (`"test": "node tools/run.js"`).
+  (`"test": "node tools/run.js"`), unless the project profile lists it under `protect`.
 - A new dependency is not put back, because new code often needs it. It could bring a plugin
   that changes the checks: the critic and a person see it in the diff.
-- The step that proves a reproduction sees that the checks fail, not which test failed. Where
-  they were red already, the new test may reproduce nothing.
+- Outside pytest, the step that proves a reproduction sees that the checks fail, not which test
+  failed. Where they were red already, the new test may reproduce nothing.
+- With ten or more failures pytest stops early, so what failed before the run cannot be told
+  apart and the worker has to repair it all.
+- A test that failed before for the same reason, although the task is about it, does not stop
+  the run if the task does not name it. The level says that no test backs the result.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
   of them starts no second run. Neither does a new test file that patches the code for others.
 - An old build file (`pom.xml`, Gradle, `*.csproj`) may not build the new code, for example
   after a new dependency. An honest change then gets `tests-changed` and a person has to look.
-- The clean worktree has no `node_modules` or `.env`, so where the checks need them, the tests
-  do not count if an agent installed them, and an edit of an old test gives `tests-changed`
-  even if the originals would pass. The project profile (phase 17, step 4) has to prepare that
-  worktree too.
+- Without a project profile the clean worktree has no `node_modules` or `.env`, so where the
+  checks need them, the tests do not count if an agent installed them, and an edit of an old
+  test gives `tests-changed` even if the originals would pass.
+- What a setup installs lies outside git, so green checks run once more in a clean worktree with
+  a setup of its own. That costs time, not quota.
+- A part of a monorepo that is installed from the user's checkout (`pip install -e`) is tested
+  as it is there, unless it lies in the folder of the check or in its `src`.
 - A file that the code needs, git ignores and only the checks themselves write goes unnoticed.
 - If a code change makes only some of the tests skip, nothing notices.
 - Code can ask whether it is being tested (an environment variable, `sys.modules`) and answer

@@ -63,11 +63,13 @@ async def run_council(
     *,
     members: Sequence[RoleSpec],
     synthesizer: RoleSpec | None,
+    reserves: Sequence[RoleSpec] = (),
     record: Recorder = no_record,
 ) -> CouncilResult:
+    """``reserves`` take the place of members that fail, in this order."""
     if len(members) < 2:
         raise OrchestraError("a council needs at least two members")
-    if len(members) > len(string.ascii_uppercase):
+    if len(members) + len(reserves) > len(string.ascii_uppercase):
         raise OrchestraError("too many council members")
     schema = strict_json_schema(Answer)
     prompt = compose(MEMBER_INSTRUCTIONS, f"Question:\n{question}")
@@ -78,16 +80,23 @@ async def run_council(
         )
         return await run_role(providers, "member", role, request, record)
 
-    raw = await asyncio.gather(*(ask(role) for role in members))
-    validated = [checked(Answer, result) for result in raw]
+    spare = iter(reserves)
+
+    async def seat(role: RoleSpec) -> list[tuple[RoleSpec, Answer | None, TaskResult]]:
+        """Everyone who was asked for one place in the council; the last one may answer."""
+        asked = []
+        while True:
+            answer, result = checked(Answer, await ask(role))
+            asked.append((role, answer, result))
+            following = next(spare, None) if answer is None else None
+            if following is None:
+                return asked
+            role = following
+
+    seats = await asyncio.gather(*(seat(role) for role in members))
     answers = tuple(
-        MemberAnswer(
-            label=string.ascii_uppercase[index],
-            role=role,
-            result=result,
-            answer=answer,
-        )
-        for index, (role, (answer, result)) in enumerate(zip(members, validated, strict=True))
+        MemberAnswer(string.ascii_uppercase[index], role, result, answer)
+        for index, (role, answer, result) in enumerate(item for asked in seats for item in asked)
     )
     council = CouncilResult(question, answers, synthesizer, None)
     if synthesizer is None:

@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 17: a failing agent does not end the run
+- A crash or a malformed answer gets one more try. After that, or at once after a limit, a missing
+  login or a hang, another agent takes over the step and keeps the role. This holds for the
+  planner, the scout and the worker of `run`; the critic was replaced before already.
+- The critic stays of another vendor than the worker. If a new worker would leave nobody to review
+  it, the run stops as before and waits for `--resume`.
+- A worker that changes nothing twice is replaced too. A race and `--escalate` keep their workers.
+- In a council the next agent takes the place of a member that fails.
+
+### Changed — phase 17: a cheaper cycle
+- The critic is asked only about a version whose checks are green: one call for a run that
+  succeeds. Findings of an earlier version stay in the repair prompt.
+- A repair gets the failed tests with their traces instead of the end of the log, up to ten at once
+  (`--maxfail=10` instead of `-x`), and all commands run, also after one that failed.
+- The checks run on the old code while the planner works. Tests that failed there for the same
+  reason cost no repair rounds; the run can finish, but its tests prove nothing.
+- A failed test gets a second try. If it helps, everything runs once more, and the notes name the
+  unstable test.
+- Workers get the exact check commands, with the right Python and `PYTHONPATH`.
+- `fix` mode needs the new test itself to fail. A red neighbour is no reproduction any more.
+
+### Added — phase 17: project profiles
+- `[projects."E:/work/shop"]` in the user config: `commands` with a folder each (monorepos), `setup`
+  such as `npm ci`, `copy` for files outside git such as `.env`, and `protect` for files that
+  belong to the checks. Every worktree of a run is prepared this way.
+- `orchestra init --project` shows a table to start from.
+- After a change of the checks in the user config, `run --resume` uses the new ones.
+
 ### Fixed — phase 16: nothing hangs, the window shows the whole plan
 - A race or an escalation that ends with an unexpected error no longer stays `running`, and an
   unexpected error in one racer or one `batch` task does not end the others.

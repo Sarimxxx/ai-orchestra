@@ -79,7 +79,7 @@ before relying on this, especially before automated or high-volume use.
 - **How ai-orchestra fits:** runs the unmodified binary with `--no-auto-update`,
   `--no-ask-user`, `--disable-builtin-mcps`, read-only `--available-tools` and
   `--deny-tool` rules; never passes `--trust-folder`; never reads Copilot's credential
-  store. Write mode is refused until verified live.
+  store. Write mode allows edits inside the worktree only (live canary 2026-12-23).
 - **Quota and billing:** `copilot` exposes no login-status, model-list or quota command.
   `orchestra doctor` reminds you to keep additional paid usage off in Copilot settings
   (budget `$0`); optional user-only `max_ai_credits` passes `--max-ai-credits` as a hard
@@ -89,11 +89,11 @@ before relying on this, especially before automated or high-volume use.
 
 ### OpenCode (`opencode`)
 - Verified on `opencode` 1.19.6 (OpenCode V1, 2026-12-16; see `providers/opencode.py`).
-- **How ai-orchestra fits:** runs the unmodified binary read-only with
+- **How ai-orchestra fits:** runs the unmodified binary with
   `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `--pure`, inline `OPENCODE_CONFIG_CONTENT` and
   `--title` (preventing hidden small-model calls). `~/.local/share/opencode/auth.json` is
   never read, and `core/env.py` strips `*_API_KEY` from every child environment. Write
-  mode is refused until wired.
+  mode allows edits inside the worktree only (live canary 2026-12-23).
 - **Models and keys:** free-by-id models (`opencode/*-free`, `openrouter/*:free`) run by
   default; any other provider/model requires user-only `[providers.opencode] allowed_models`
   and uses the key stored inside OpenCode itself (`opencode providers login`).

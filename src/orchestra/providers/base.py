@@ -25,6 +25,9 @@ from orchestra.core.resolve import Executable, resolve_executable
 from orchestra.schemas import extract_json
 from orchestra.workspace import link_outside
 
+#: git's own folder. Windows also finds it by its short name, and ignores a dot or a space at
+#: the end of a name and what follows a colon.
+GIT_NAMES = (".git", "GIT~*", ".git.*", ".git *", ".git:*")
 Access = Literal["read-only", "workspace-write"]
 ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
 HealthStatus = Literal["ok", "warn", "fail", "info"]

@@ -36,8 +36,15 @@ All notable changes to this project are documented here. The format follows
 - OpenCode 1.19.6 runs plugins that a repository brings (`.opencode/`, `opencode.json`), even in a
   read-only run and in spite of `--pure`. ai-orchestra now refuses OpenCode in such projects. No
   release had OpenCode support yet.
+- A project file (`.orchestra.toml`) can no longer choose Copilot or OpenCode, or switch on a provider
+  that you switched off, unless your user config names it.
+- The judge of a race does not get a change with a possible secret; fewer repairs and the smaller
+  change decide then.
 
 ### Fixed — phase 18
+- A copy of the files of a project profile never follows a link in the worktree back to your own files.
+- A run whose race or escalation was cancelled can be resumed; before, it was cancelled again at once.
+- An answer in the wrong form counts as `invalid-output` in the history, not as a success.
 - On Linux and macOS only the owner can read the files that a project profile copies to a
   worktree (`.env`).
 

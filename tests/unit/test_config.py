@@ -154,6 +154,13 @@ class TestPaths:
             '[roles]\ncritic = "copilot"',
             False,
         ),
+        ("[providers.codex]\nenabled = false", "[providers.codex]\nenabled = 'yes'", False),
+        ("[providers.codex]\nenabled = 'off'", "[providers.codex]\nenabled = 1", False),
+        (
+            "profile = 'mine'\n[profiles.mine.providers.codex]\nenabled = false",
+            "[providers.codex]\nenabled = true",
+            False,
+        ),
         ("", '[roles]\nworker = "codex"\n[providers.codex]\nenabled = true', True),
     ],
 )

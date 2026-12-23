@@ -920,9 +920,9 @@ class RunEngine:
             base = None if ctx.base_check.exception() else ctx.base_check.result()
         critics, findings = evidence.of_review(ctx.review)
         found = evidence.Evidence(
-            before=evidence.Checked.of(base) if base else None,
-            after=evidence.Checked.of(ctx.verification) if ctx.verification else None,
-            original=evidence.Checked.of(ctx.original) if ctx.original else None,
+            before=evidence.Checked.of(base, ctx.checks) if base else None,
+            after=evidence.Checked.of(ctx.verification, ctx.checks) if ctx.verification else None,
+            original=evidence.Checked.of(ctx.original, ctx.checks) if ctx.original else None,
             changed_tests=ctx.changed_tests,
             leans_on=ctx.leans_on,
             failed_before=ctx.failed_before,

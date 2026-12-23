@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from orchestra.checks import Check
 from orchestra.core.state import StateStore
 from orchestra.modes.review import ReviewReport
 from orchestra.schemas import Finding
@@ -39,11 +40,13 @@ class Checked(_Part):
     flaky: tuple[str, ...] = ()
 
     @classmethod
-    def of(cls, result: VerifyResult) -> Checked:
+    def of(cls, result: VerifyResult, checks: Sequence[Check] = ()) -> Checked:
+        """``checks`` are the commands with their arguments apart, as far as they are known."""
+        public = {check.name: check.public_name for check in checks}
         return cls(
-            commands=result.commands,
+            commands=tuple(public.get(name, name) for name in result.commands),
             outcome=result.outcome,
-            failed=result.failed,
+            failed=tuple(public.get(name, name) for name in result.failed),
             failures=tuple(failure.test for failure in result.failures[:_MOST]),
             failure_count=len(result.failures),
             flaky=result.flaky[:_MOST],

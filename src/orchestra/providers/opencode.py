@@ -51,6 +51,7 @@ from orchestra.core.process import ProcessResult
 from orchestra.core.progress import describe_tool
 from orchestra.providers import ollama
 from orchestra.providers.base import (
+    GIT_NAMES,
     AuthStatus,
     ErrorKind,
     HealthStatus,
@@ -69,7 +70,9 @@ from orchestra.providers.manual import relay_prompt
 #: What makes OpenCode look for plugins in a project.
 PROJECT_SETTINGS = (".opencode", "opencode.json", "opencode.jsonc")
 #: git's own files; ``*`` also matches ``/`` here.
-GIT_PLACES = (".git", ".git/*", "*/.git", "*/.git/*")
+GIT_PLACES = tuple(
+    place.format(name) for name in GIT_NAMES for place in ("{}", "{}/*", "*/{}", "*/{}/*")
+)
 ZEN_POOL = "opencode-zen"
 #: Local models: no quota window, no bill; the router still prefers listed roles first.
 LOCAL_POOL = "local"

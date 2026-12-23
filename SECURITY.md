@@ -30,14 +30,20 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   (`~/.local/share/opencode/auth.json`), which ai-orchestra never reads.
 - Read-only roles are enforced per CLI and verified by `orchestra doctor --deep` (create,
   edit, shell and repository-hook escapes all checked).
-- **GitHub Copilot CLI (`copilot`):** read-only only (write mode is refused until
-  verified live). Runs pass `--available-tools` (`view`, `rg`, `glob`,
+- **Writing with Copilot and OpenCode** is limited by the CLIs' own rules, not by a sandbox of
+  the system. They may edit files inside the worktree, except `.git`, and have no shell, web or
+  temp folder. `orchestra doctor --deep` tries it live (both passed on 2026-12-23). A repository
+  with recorded links that lead out of it is refused. A project file cannot choose these two
+  providers unless your user config names them.
+- **GitHub Copilot CLI (`copilot`):** read-only runs pass `--available-tools` (`view`, `rg`, `glob`,
   `lexical_code_search`), `--deny-tool` (`shell`, `write`, `url`, `memory`),
   `--disable-builtin-mcps`, `--no-auto-update` and `--no-ask-user`. ai-orchestra never
   passes `--trust-folder`, so repository hooks (`.github/hooks`,
   `.github/copilot/settings.json`, `.claude/settings.json`), plugins and workspace MCP
   load only if you already trusted that folder in Copilot yourself.
-- **OpenCode (`opencode`):** read-only only (write mode is refused until wired). Runs set
+- **OpenCode (`opencode`):** refused in a project with `.opencode`, `opencode.json` or
+  `opencode.jsonc` in its folder or above: version 1.19.6 runs plugins from there at startup, also
+  in a read-only run and in spite of the flags below. Read-only runs set
   `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `--pure` and inline `OPENCODE_CONFIG_CONTENT`
   (denying `edit`, `bash`, `webfetch`, `external_directory`; disabling `write`, `edit`,
   `patch`, `bash`, `webfetch`, `task`; setting `autoupdate: false`; pinning

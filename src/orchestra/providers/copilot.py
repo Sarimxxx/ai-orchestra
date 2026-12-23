@@ -37,6 +37,7 @@ from orchestra.core.models import QuotaSnapshot
 from orchestra.core.process import ProcessResult
 from orchestra.core.progress import describe_tool
 from orchestra.providers.base import (
+    GIT_NAMES,
     AuthStatus,
     ErrorKind,
     ModelInfo,
@@ -57,8 +58,10 @@ AUTO_MODEL = "auto"
 READ_ONLY_TOOLS = ("view", "rg", "glob", "lexical_code_search")
 #: Tool kinds denied as well, in case a tool above ever gains a side effect.
 READ_ONLY_DENY = ("shell", "write", "url", "memory")
-#: git's own files, in the workspace and in repositories below it.
-GIT_PLACES = (".git", ".git/**", "**/.git", "**/.git/**")
+#: git's own files, in the workspace and in repositories below it. Case does not matter (live).
+GIT_PLACES = tuple(
+    place.format(name) for name in GIT_NAMES for place in ("{}", "{}/**", "**/{}", "**/{}/**")
+)
 WRITE_TOOLS = (*READ_ONLY_TOOLS, "apply_patch", "create", "edit")
 _ALWAYS = (
     "--output-format",

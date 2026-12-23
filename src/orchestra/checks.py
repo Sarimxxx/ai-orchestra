@@ -18,6 +18,26 @@ _KEPT_HEAD, _KEPT_TAIL = 2000, 6000
 _NOISE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b\d+(\.\d+)? ?m?s\b|\bpytest-\d+\b|\bpopen-gw\d+\b")
 
 
+#: An option or a variable whose value is a secret.
+_SECRET_NAME = re.compile(r"(?i)-{0,2}[\w-]*(passw|pwd|token|secret|api-?_?key|credential)[\w-]*")
+
+
+def without_secrets(argv: Sequence[str]) -> str:
+    """A command line for other people: no values of options that are named like a secret."""
+    shown: list[str] = []
+    hide = False
+    for arg in argv:
+        name, equals, _value = arg.partition("=")
+        if hide:
+            shown.append("[removed]")
+        elif equals and _SECRET_NAME.fullmatch(name):
+            shown.append(f"{name}=[removed]")
+        else:
+            shown.append(arg)
+        hide = not hide and not equals and arg[:1] == "-" and bool(_SECRET_NAME.fullmatch(arg))
+    return " ".join(shown)
+
+
 @dataclass(frozen=True, slots=True)
 class Check:
     """One command and the folder of the project where it runs (``""``: the root)."""
@@ -32,6 +52,11 @@ class Check:
     @property
     def name(self) -> str:
         return " ".join(self.argv) + (f" (in {self.cwd})" if self.cwd else "")
+
+    @property
+    def public_name(self) -> str:
+        """:attr:`name` as it may leave this machine."""
+        return without_secrets(self.argv) + (f" (in {self.cwd})" if self.cwd else "")
 
     def dump(self) -> Any:
         """For JSON; :meth:`load` also reads the plain lists of earlier versions."""

@@ -30,6 +30,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -55,6 +56,7 @@ _USER_ONLY_PROVIDER_KEYS = (
 _USER_ONLY_ROUTING_KEYS = ("claude_reserve", "codex_reserve", "block_at")
 #: Providers outside the default tiers: only the user decides to send code there.
 _OPT_IN = ("copilot", "opencode")
+_SWITCH = TypeAdapter(bool)
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
@@ -438,9 +440,18 @@ def sends_elsewhere(user: Mapping[str, Any], project: Mapping[str, Any]) -> list
         return {"copilot" if name == "github-copilot" else name for name in found}
 
     def switched(layer: Mapping[str, Any], *, on: bool) -> set[str]:
+        """Providers whose ``enabled`` is ``on``, read as the settings read it (``"yes"``, 1)."""
         providers = layer.get("providers")
         tables = providers.items() if isinstance(providers, Mapping) else ()
-        return {k for k, v in tables if isinstance(v, Mapping) and v.get("enabled") is on}
+        found = set()
+        for name, table in tables:
+            if isinstance(table, Mapping) and "enabled" in table:
+                try:
+                    if _SWITCH.validate_python(table["enabled"]) is on:
+                        found.add(name)
+                except ValidationError:
+                    continue  # the settings refuse it with a message of their own
+        return found
 
     off = switched(user, on=False)
     chosen = names(user) | switched(user, on=True)
@@ -507,17 +518,20 @@ def load_config(
             f"({user_file}); a repository must not choose which programs ai-orchestra "
             "runs, which paid models unlock or where it writes"
         )
-    if elsewhere := sends_elsewhere(user, project):
-        raise ConfigError(
-            f"{project_file}: {', '.join(elsewhere)}: only you can choose to send your code there; "
-            f"name it in your user config ({user_file}), e.g. [providers.copilot] enabled = true"
-        )
     chosen = profile or user.get("profile")
     layers: list[tuple[str, dict[str, Any]]] = [("user", user)]
     if chosen:
         raw_profiles = user.get("profiles")
         user_profiles: Mapping[str, Any] = raw_profiles if isinstance(raw_profiles, Mapping) else {}
         layers.append((f"profile:{chosen}", _profile_layer(str(chosen), user_profiles)))
+    own: dict[str, Any] = {}
+    for _label, layer in layers:
+        own = deep_merge(own, layer)
+    if elsewhere := sends_elsewhere(own, project):
+        raise ConfigError(
+            f"{project_file}: {', '.join(elsewhere)}: only you can choose to send your code there; "
+            f"name it in your user config ({user_file}), e.g. [providers.copilot] enabled = true"
+        )
     layers += [("project", project), ("flag", dict(overrides or {}))]
 
     merged: dict[str, Any] = {}

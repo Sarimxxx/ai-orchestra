@@ -929,5 +929,7 @@ def test_a_recorded_link_is_found_on_any_system(tmp_path: Path) -> None:
     subprocess.run([*git, "update-index", "--add", "--cacheinfo", info], check=True)
     assert asyncio.run(link_outside(tmp_path)) is None
     if sys.platform != "win32":
-        (tmp_path / "out").symlink_to("..")
-        assert asyncio.run(link_outside(tmp_path)) == "out"
+        for target, found in (("..", "out"), (".git/hooks", "out"), (".", None)):
+            (tmp_path / "out").symlink_to(target)
+            assert asyncio.run(link_outside(tmp_path)) == found
+            (tmp_path / "out").unlink()

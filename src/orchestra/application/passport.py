@@ -247,7 +247,7 @@ def _checks(
     meta: Mapping[str, str], found: evidence.Evidence | None, hide: _Hider
 ) -> Iterable[Part]:
     ran = (found.after or found.before) if found else None  # a resumed run may use others
-    commands = ran.commands if ran else tuple(check.name for check in _commands(meta))
+    commands = ran.commands if ran else tuple(check.public_name for check in _commands(meta))
     if commands:
         yield Paragraph(("Commands: ", *_listed(map(hide.command, commands))))
     else:

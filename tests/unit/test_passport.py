@@ -12,6 +12,7 @@ import pytest
 from orchestra import evidence
 from orchestra.application import passport
 from orchestra.application.passport import Block, Heading, Paragraph, Points, Quoted
+from orchestra.checks import Check
 from orchestra.cli import main
 from orchestra.core.state import StateStore
 from tests.unit.test_proof import go
@@ -163,6 +164,13 @@ def test_a_command_line_shows_no_password_and_no_folder() -> None:
         ("npm run test/unit --keep-going", "npm run test/unit --keep-going"),
     ):
         assert hide.command(text) == shown
+
+
+def test_a_secret_argument_goes_as_a_whole() -> None:
+    argv = ("tool", "--password", "two words", "--token=a b", "API_KEY=x", "-q", "--token")
+    assert Check(argv, "web").public_name == (
+        "tool --password [removed] --token=[removed] API_KEY=[removed] -q --token (in web)"
+    )
 
 
 def test_the_commands_that_really_ran_are_shown(tmp_path: Path, repo: Path) -> None:

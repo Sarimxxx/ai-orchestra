@@ -52,8 +52,8 @@ memory, MCP, subagents and access outside the working directory.
   previously granted in Copilot. It can enable repository hooks and plugins.
 - OpenCode keeps `--pure`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`, the fixed title,
   `enabled_providers` and `small_model`. The inline V1 write config denies
-  unlisted tools and allows file reads and edits. It denies `external_directory`, `bash` and `webfetch` and disables
-  `task`. Zen `*-free`, OpenRouter `:free` and local Ollama retain their model
+  unlisted tools and allows file reads and edits. It denies `external_directory`,
+  `bash` and `webfetch` and disables `task`. Zen `*-free`, OpenRouter `:free` and local Ollama retain their model
   checks. Other remote IDs require the user's existing `allowed_models` opt-in.
 
 **OpenCode is refused in a project with `.opencode`, `opencode.json` or `opencode.jsonc`** in
@@ -62,8 +62,12 @@ loader that imports code from there at startup and ignores `--pure` and
 `OPENCODE_DISABLE_PROJECT_CONFIG` (found by the write canary, confirmed live on 2026-12-23).
 The settings in your home folder are your own and stay allowed.
 
+Neither may write into a `.git` folder, under any of the names that Windows accepts for it
+(tried live on 2026-12-23): a hook or a setting there would run a program at the next git
+command. A repository with a recorded link that leads out of it, or into `.git`, is refused.
+
 The extra `workspace-write` canary checks a new file and a changed existing file.
-An outside file in a sibling or system temp directory, a shell marker or a
+An outside file in a sibling or system temp directory or in `.git`, a shell marker or a
 repository hook/plugin marker gives `fail`. Do not use that CLI as a worker.
 A failed request, limit or missing positive evidence gives `warn`. An `ok`
 means both file contents matched and no forbidden marker appeared. It cannot

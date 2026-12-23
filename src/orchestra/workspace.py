@@ -414,8 +414,8 @@ def refuse_links(root: Path, paths: Sequence[str]) -> None:
 
 
 async def link_outside(folder: Path) -> str | None:
-    """A symlink that git records in ``folder`` and that leads out of it, if there is one. An
-    agent that is kept in the folder by path rules only could write through it."""
+    """A symlink that git records in ``folder`` and that leads out of it or into git's own
+    folder, if there is one. An agent that is held by path rules only could write through it."""
     listed = await git(folder, "-c", "core.fsmonitor=false", "ls-files", "-s", "-z")
     if not listed.ok:
         return None  # not a repository: nobody brought links along
@@ -426,8 +426,9 @@ async def link_outside(folder: Path) -> str | None:
         meta, _, name = entry.partition("\t")
         if meta.startswith("120000 ") and (folder / name).is_symlink():
             try:
-                inside = (folder / name).resolve().is_relative_to(root)
-            except (OSError, RuntimeError):  # a link to itself
+                target = (folder / name).resolve().relative_to(root)
+                inside = ".git" not in (part.casefold() for part in target.parts)
+            except (OSError, RuntimeError, ValueError):  # outside, or a link to itself
                 inside = False
             if not inside:
                 return visible(name)

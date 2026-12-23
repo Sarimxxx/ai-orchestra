@@ -25,8 +25,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from orchestra import autoroute, service
+from orchestra import autoroute, estimate, service
 from orchestra.batch import unexpected_error
+from orchestra.core.config import ModeSpec
 from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.diffs import condense
 from orchestra.guard import visible
@@ -121,6 +122,24 @@ def _ready(router: Router, racers: Sequence[RoleSpec], notes: list[str]) -> list
     if len(ready) < MIN_RACERS:
         raise NoAgentError("fewer than two racers can start: " + "; ".join(notes), parked=blocked)
     return ready
+
+
+def estimate_calls(
+    router: Router, mode: ModeSpec, racers: Sequence[RoleSpec], notes: list[str]
+) -> list[estimate.Call]:
+    ready = _ready(router, racers, notes)
+    calls = []
+    for index, racer in enumerate(ready, 1):
+        calls.extend(
+            estimate.branch_calls(
+                router, mode, racer.with_defaults(), f"racer {index}", review=False
+            )
+        )
+    decision = router.decide("critic", exclude_vendors={r.vendor for r in ready})
+    judge = decision.chosen or router.decide("critic").chosen
+    if judge:
+        calls.append(estimate.Call("judge", judge.role, 0, 1))
+    return calls
 
 
 def _diff_lines(diff: str) -> int:

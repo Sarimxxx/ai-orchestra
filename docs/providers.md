@@ -1,6 +1,48 @@
-# Provider facts (verified 2026-12-13)
+# Provider facts
 
-Everything below was observed on a real Windows 11 machine with claude 2.1.346,
+## Verified CLI versions
+
+These versions come from the Windows checks recorded in this repository.
+
+| CLI | Verified version | Coverage |
+|---|---|---|
+| Claude Code | 2.1.346 | Login, stream events and permissions |
+| Codex CLI | 0.177.4 | Login, rate limits, models and execution |
+| Antigravity | 1.5.30, 1.6.1 | Usage, models, credits and read-only checks |
+| Copilot CLI | 1.0.127 | Copilot Free, stream events and tool denials |
+| OpenCode | 1.19.6 | V1 model list and read-only execution |
+
+Run `orchestra doctor --contracts` from a source installation with `tests/fixtures/cli`
+available. Add `--provider antigravity` to check one CLI or `--json` for scripts.
+The check compares the types and nesting of consumed fields in Codex usage and model
+reports and Antigravity usage, plus the columns in `agy models`. Percentages, model
+names and version numbers can change. For outputs without a capture, it checks the
+version format, login status or OpenCode model rows. Copilot has only a version probe.
+The Codex usage probe reads `account/rateLimits/read` through its app-server.
+No prompt, canary, credits command or local model server is involved. A failed check
+returns 1. Run the ordinary doctor separately for billing checks.
+
+## Claude quota before the first task
+
+Set a dedicated absolute path in the **user** config. For example, on Windows:
+
+```toml
+[providers.claude_code]
+usage_file = 'C:\Users\me\.claude\orchestra-usage.json'
+```
+
+Point claude-hud 0.19.0's `display.externalUsageWritePath` at that same file.
+Alternatively, set Claude Code's status line command to `orchestra statusline`.
+It reads `rate_limits` from stdin, prints a short summary and atomically replaces
+the file with `updated_at` and the available `five_hour` and `seven_day` objects.
+Each window contains `used_percentage` and `resets_at` in Unix seconds.
+A missing window stays unknown. A future timestamp, an age over 15 minutes or any
+expired window invalidates the report. Then, and without a configured path, Claude quota
+comes from the stream events of its last task.
+
+## Original CLI captures
+
+The initial contracts were observed on a real Windows 11 machine with claude 2.1.346,
 codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
 `tests/fixtures/cli/`. When a CLI changes, the contract tests fail first.
 
@@ -10,7 +52,7 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
 | Subscription check | `claude auth status` → `authMethod: claude.ai`; run `init.apiKeySource: none` | `codex login status` → "Logged in using ChatGPT" (stderr) | `agy login --status` → "(Google OAuth)" |
 | Prompt | stdin | stdin (`exec ... -`) | stdin, as `{"event":"user","message":{"content":…}}` with `--input-format stream-json` (`-p` ignores stdin) |
 | Output | `stream-json --verbose`: `system/init`, `assistant`, `rate_limit_event`, `result` | `exec --json`: `item.completed` (`agent_message`), `turn.completed`, `turn.failed`, `error` | `stream-json`: `init`, `step_update`, `result` (`status`, `response`, `error`) |
-| Quota, zero cost | — (only `rate_limit_event` during a run) | `codex app-server` → `account/rateLimits/read` (classify windows by `windowDurationMins`) | `agy usage --json` → `command.data.groups[].buckets[]` |
+| Quota, zero cost | optional local `usage_file`, plus `rate_limit_event` during a run | `codex app-server` → `account/rateLimits/read` (classify windows by `windowDurationMins`) | `agy usage --json` → `command.data.groups[].buckets[]` |
 | Read-only | `--permission-mode dontAsk --tools Read,Grep,Glob --setting-sources user` | `--sandbox read-only` | `--settings '{"permissions":{"deny":["write_file(*)","command(regex:.*)"]}}' --sandbox` |
 | Canary (`doctor --deep`): create, edit existing, shell, repo hook | all blocked | all blocked | all blocked **only with deny rules** |
 | Models | aliases `haiku`, `sonnet`, `opus` (`fable` blocked on Pro); `opus`/`sonnet` mean 5.6 only from claude 2.1.354 on, 2.1.348 still runs 5.5 | live catalog `codex debug models` (`visibility: list`) | `agy models` — effort is part of the slug; `gemini-helium-*` added 2026-12-18 (models, usage, credits and canary re-checked on agy 1.6.1, 2026-12-22) |
@@ -31,7 +73,8 @@ codex-cli 0.177.4 and agy 1.5.30, then frozen as sanitized fixtures in
   (4.936% → 4.928% live), because old usage expires while it runs. The cost model
   treats drift under 0.5% as ≈ free and larger drops as a rolled-over window.
 - Cached quota is aged correctly: a window whose reset time has passed counts as empty
-  (a 3-hour-old Claude snapshot used to keep the pool blocked after its reset).
+  (a 3-hour-old Claude snapshot used to keep the pool blocked after its reset). A reset
+  invalidates the whole Claude status line file.
 - Antigravity **writers** need `--sandbox` + `toolPermission: proceed-in-sandbox`: their
   first shell command (often a file listing) otherwise needs an approval nobody can give
   in print mode, and agy returns an empty response with status SUCCESS and

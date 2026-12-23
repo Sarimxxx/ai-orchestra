@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from orchestra import service
 from orchestra.core.config import PlanKind, Settings, Strategy, Tier
-from orchestra.core.errors import NoAgentError, OrchestraError
-from orchestra.core.models import ProviderName, QuotaSnapshot
+from orchestra.core.errors import NoAgentError
+from orchestra.core.models import ProviderName
 from orchestra.core.state import StateStore
 from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.providers.base import Access
+from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.roles import RoleSpec
-from orchestra.routing.costmodel import CostModel
+from orchestra.routing.costmodel import CostModel, window_delta
 from orchestra.routing.load import ProviderLoad
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Ranked, RouteDecision, Router
@@ -28,12 +30,21 @@ async def pool_views(
     settings: Settings, providers: Mapping[ProviderName, Provider], store: StateStore
 ) -> dict[tuple[ProviderName, str], PoolView]:
     views: dict[tuple[ProviderName, str], PoolView] = {}
+    errors: dict[ProviderName, str] = {}
     for view in await service.collect_quota(providers, store):
         if view.snapshot is None:
+            errors[view.provider] = view.error or "no answer"
             continue
         views[(view.provider, view.snapshot.pool)] = service.assess_pool(
             settings, view.snapshot, paid=view.paid
         )
+    for name, provider in providers.items():
+        # only a CLI that can be asked at any time; Claude's usage file goes stale by itself
+        if not provider.direct_quota or provider.settings.allow_paid:
+            continue
+        for pool in provider.quota_pools or (provider.pool_of_model(None),):
+            why = f"{errors.get(name, 'no report')[:200]}; paid usage is off"
+            views.setdefault((name, pool), PoolView(name, pool, "blocked", why))
     return views
 
 
@@ -44,7 +55,7 @@ async def provider_plans(
     machines = {name: p for name, p in providers.items() if not p.human}
     if not detect:
         return {name: p.settings.plan for name, p in machines.items()}
-    found = await asyncio.gather(*(p.plan() for p in machines.values()))
+    found = await asyncio.gather(*(service.detected_plan(p) for p in machines.values()))
     return dict(zip(machines, found, strict=True))
 
 
@@ -61,11 +72,13 @@ async def make_router(
     plans = await provider_plans(
         providers, detect=(strategy or settings.routing.strategy) == "free-first"
     )
+    name = service.command_name()
+    kind = name if name in ("ask", "council", "review") else "run"
     return Router(
         settings,
         pools,
         available=providers,
-        cost=CostModel(store).estimate,
+        cost=partial(CostModel(store).estimate, kind=kind),
         strategy=strategy,
         plans=plans,
         load=load,
@@ -80,26 +93,13 @@ def no_agent(decision: RouteDecision) -> NoAgentError:
 def explain_empty(decision: RouteDecision) -> str:
     reasons = "; ".join(f"{role}: {why}" for role, why in decision.excluded) or "no candidates"
     message = f"no agent available for role {decision.role_name!r} ({reasons})"
-    if any("blocked" in why for _, why in decision.excluded):
+    if any("blocked" in why and "quota unavailable" not in why for _, why in decision.excluded):
         # ADR 0002: an exhausted pool is parked until it resets, never topped up.
         message += "; try again after the reset (paid overflow is never used)"
     return message
 
 
 # ----------------------------------------------------------------- cost samples
-async def _quota_now(provider: Provider, store: StateStore, pool: str) -> QuotaSnapshot | None:
-    if provider.direct_quota:
-        try:
-            snapshots = await provider.quota()
-        except OrchestraError:
-            return None
-        for snapshot in snapshots:
-            store.record_quota(snapshot)
-    else:
-        snapshots = store.latest_quota(provider.name)
-    return next((s for s in snapshots if s.pool == pool), None)
-
-
 @dataclass(frozen=True, slots=True)
 class AutoRun:
     result: TaskResult
@@ -140,8 +140,8 @@ async def run_routed(
                 break
             provider = providers[choice.role.provider]
             before = (
-                await _quota_now(provider, store, choice.pool)
-                if settings.routing.measure_cost
+                next((s for s in store.latest_quota(provider.name) if s.pool == choice.pool), None)
+                if settings.routing.measure_cost and service.command_name() is None
                 else None
             )
             request = TaskRequest(
@@ -156,14 +156,19 @@ async def run_routed(
             record(role_name, provider, request, result)
             attempts.append(choice)
             tried_pools.add((choice.role.provider, choice.pool))
-            if before is not None and result.ok:
-                after = next((s for s in result.quota if s.pool == choice.pool), None)
-                if after is None:
-                    after = await _quota_now(provider, store, choice.pool)
-                if after is not None:
-                    sample = CostModel(store).record(
-                        provider.name, choice.role.model, choice.role.effort, before, after
+            if before is not None and result.ok and provider.name == "codex":
+                # Standalone library calls return a measured sample immediately. CLI
+                # commands instead learn from the next observation, including agy usage.
+                [view] = await service.collect_quota({provider.name: provider}, store)
+                after = view.snapshot
+                if (
+                    view.fresh
+                    and after is not None
+                    and store.isolated_attempts(
+                        provider.name, before.observed_at, after.observed_at
                     )
+                ):
+                    sample = window_delta(before, after)
             if result.ok or result.error not in FAILOVER_ERRORS:
                 break
     except asyncio.CancelledError:  # a host cancelled the operation: say so in history
@@ -192,6 +197,12 @@ def pick_members(router: Router, size: int) -> list[RoleSpec]:
     if len(members) < 2:
         raise NoAgentError("fewer than two vendors are available for a council")
     return members
+
+
+def pick_council(router: Router, size: int) -> tuple[list[RoleSpec], list[RoleSpec]]:
+    """``size`` members, and who takes the place of one that fails: other vendors again."""
+    everyone = pick_members(router, len(PROVIDER_TYPES))
+    return everyone[:size], everyone[size:]
 
 
 def pick_one(

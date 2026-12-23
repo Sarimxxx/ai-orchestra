@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Settings
+from orchestra.core.errors import NoAgentError
 from orchestra.core.models import ProviderName
 from orchestra.core.state import StateStore
 from orchestra.modes.council import run_council
@@ -120,12 +121,24 @@ def test_a_hanging_agent_is_replaced_without_a_second_wait(tmp_path: Path, repo:
 
 
 def test_a_missing_program_is_replaced(tmp_path: Path, repo: Path) -> None:
-    providers = agents(tmp_path, codex="solve", claude="ok")
-    gone = ProviderSettings(executable=(str(tmp_path / "gone.exe"),))
-    providers["antigravity"] = Antigravity(gone)
-    report, _calls = run(tmp_path, repo, providers)
+    # Claude's quota is not asked for beforehand, so the router cannot know
+    base = settings(tmp_path)
+    roles = base.roles.model_copy(update={"planner": "claude", "critic": "agy"})
+    providers = agents(tmp_path, codex="solve", agy="ok")
+    gone = ClaudeCodeSettings(executable=(str(tmp_path / "gone.exe"),))
+    providers["claude-code"] = ClaudeCode(gone)
+    config = base.model_copy(update={"roles": roles})
+    report, _calls = run(tmp_path, repo, providers, config=config)
     assert report.status == "done", report.steps
     assert any("gone.exe" in note for note in report.notes)
+
+
+def test_the_reason_for_a_closed_pool_names_the_missing_program(tmp_path: Path, repo: Path) -> None:
+    providers = agents(tmp_path, codex="solve", claude="ok")
+    providers["antigravity"] = Antigravity(ProviderSettings(executable=(str(tmp_path / "no.exe"),)))
+    with pytest.raises(NoAgentError, match=r"no\.exe") as found:
+        run(tmp_path, repo, providers)
+    assert "after the reset" not in str(found.value), "waiting does not help"
 
 
 def test_a_limit_at_the_first_edit_brings_another_worker(tmp_path: Path, repo: Path) -> None:

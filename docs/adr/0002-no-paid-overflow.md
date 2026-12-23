@@ -41,3 +41,23 @@ user's choice per vendor, never the default (audit G2, G9).
   `claude_reserve` does for Claude (audit G1). Both reserves and `routing.block_at` are
   user file only now, so a repository cannot lower them or push pools to exhaustion; the
   user's `budget` is checked on its own, so no `block_at` value can lift it.
+
+## Addendum (2026-12-23) — unavailable quota
+
+- A failed probe affects only its provider. Retry once, then use the latest stored
+  observation per pool if its age is between zero and 15 minutes inclusive. Keep the
+  paid-credit warnings with it.
+- When a CLI that reports its quota on demand (Codex, Antigravity) still has no usable
+  observation, block its missing pools while `allow_paid` is off. This includes both
+  Antigravity groups.
+- Claude is not blocked that way. Its usage file is as old as the last look at the status
+  line, so a file that is older than 15 minutes, or has a window that was reset, is only
+  no live value. Then the last stored observation counts, whatever its age: use only grows
+  until the window resets. Without any, the state stays unknown, as before.
+- Windows are optional. Apply limits to the windows actually reported. No usable
+  window means the probe failed. A failed probe gives no evidence of a reset.
+- One CLI command shares a quota read across its routing decisions for 15 minutes, or until
+  an agent of that provider hits its limit. A new observation
+  can measure the previous task without an extra usage command. Skip ambiguous
+  intervals, including overlapping runs and mixed models in one pool. Estimates for
+  writing runs use run samples. Historical samples from routed asks stay with asks.

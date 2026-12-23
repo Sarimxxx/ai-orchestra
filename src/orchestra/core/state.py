@@ -6,6 +6,7 @@ transaction when the store is opened.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -88,6 +89,11 @@ _MIGRATIONS: Final[tuple[str, ...]] = (
         line    TEXT    NOT NULL
     );
     CREATE INDEX run_events_run ON run_events(run_id, id);
+    """,
+    """
+    ALTER TABLE quota_windows ADD COLUMN paid TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE cost_samples ADD COLUMN kind TEXT NOT NULL DEFAULT 'ask';
+    ALTER TABLE attempts ADD COLUMN requested_model TEXT;
     """,
 )
 
@@ -180,7 +186,8 @@ def _summary(row: sqlite3.Row) -> RunSummary:
 class StateStore:
     """Thin, explicit wrapper around one SQLite connection."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, measure_cost: bool = True) -> None:
+        self.measure_cost = measure_cost
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
@@ -301,11 +308,12 @@ class StateStore:
         return _summary(row)
 
     # ------------------------------------------------------------- attempts
-    def record_attempt(self, attempt: AttemptRecord) -> int:
+    def record_attempt(self, attempt: AttemptRecord, *, requested_model: str | None = None) -> int:
         cursor = self._db.execute(
             """INSERT INTO attempts
-               (run_id, provider, model, effort, role, outcome, duration_s, error, started_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (run_id, provider, model, effort, role, outcome, duration_s, error, started_at,
+                requested_model)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 attempt.run_id,
                 attempt.provider,
@@ -316,13 +324,14 @@ class StateStore:
                 attempt.duration_s,
                 attempt.error,
                 attempt.started_at.timestamp(),
+                requested_model,
             ),
         )
         if cursor.lastrowid is None:  # pragma: no cover
             raise RuntimeError("sqlite did not return a row id")
         return cursor.lastrowid
 
-    def attempts(self, run_id: int) -> list[AttemptRecord]:
+    def attempts(self, run_id: int, *, requested: bool = False) -> list[AttemptRecord]:
         rows = self._db.execute(
             "SELECT * FROM attempts WHERE run_id = ? ORDER BY id", (run_id,)
         ).fetchall()
@@ -330,7 +339,7 @@ class StateStore:
             AttemptRecord(
                 run_id=row["run_id"],
                 provider=row["provider"],
-                model=row["model"],
+                model=(row["requested_model"] or row["model"]) if requested else row["model"],
                 effort=row["effort"],
                 role=row["role"],
                 outcome=row["outcome"],
@@ -345,10 +354,15 @@ class StateStore:
     def record_quota(self, snapshot: QuotaSnapshot) -> None:
         observed = snapshot.observed_at.timestamp()
         with self._transaction():
+            if self._db.execute(
+                "SELECT 1 FROM quota_windows WHERE provider=? AND pool=? AND observed_at=?",
+                (snapshot.provider, snapshot.pool, observed),
+            ).fetchone():
+                return
             self._db.executemany(
                 """INSERT INTO quota_windows
-                   (provider, pool, kind, used_fraction, resets_at, observed_at, source)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (provider, pool, kind, used_fraction, resets_at, observed_at, source, paid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
                     (
                         snapshot.provider,
@@ -358,6 +372,7 @@ class StateStore:
                         _ts(window.resets_at),
                         observed,
                         snapshot.source,
+                        json.dumps(snapshot.paid),
                     )
                     for window in snapshot.windows
                 ],
@@ -391,6 +406,7 @@ class StateStore:
                 ),
                 observed_at=datetime.fromtimestamp(pool_rows[0]["observed_at"], UTC),
                 source=pool_rows[0]["source"],
+                paid=tuple(json.loads(pool_rows[0]["paid"])),
             )
             for pool, pool_rows in grouped.items()
         ]
@@ -577,24 +593,57 @@ class StateStore:
             self.finish_run(run_id, status)
 
     # ----------------------------------------------------------------- costs
+    def isolated_attempts(
+        self, provider: ProviderName, start: datetime, end: datetime
+    ) -> tuple[str, list[AttemptRecord]] | None:
+        """One run between observations. Even a finished parallel run taints a delta."""
+        rows = self._db.execute(
+            """SELECT id, mode FROM runs WHERE created_at <= ?
+               AND (finished_at IS NULL OR finished_at >= ?) LIMIT 2""",
+            (end.timestamp(), start.timestamp()),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        calls = [
+            a
+            for a in self.attempts(row["id"], requested=True)
+            if a.provider == provider and start <= a.started_at <= end
+        ]
+        return row["mode"], calls
+
     def record_cost_sample(
-        self, provider: ProviderName, model: str, effort: str, pool: str, delta: float
+        self,
+        provider: ProviderName,
+        model: str,
+        effort: str,
+        pool: str,
+        delta: float,
+        *,
+        kind: str = "run",
     ) -> None:
         self._db.execute(
-            """INSERT INTO cost_samples (provider, model, effort, pool, delta, observed_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (provider, model, effort, pool, delta, datetime.now(UTC).timestamp()),
+            """INSERT INTO cost_samples (provider, model, effort, pool, delta, observed_at, kind)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (provider, model, effort, pool, delta, datetime.now(UTC).timestamp(), kind),
         )
 
     def cost_samples(
-        self, provider: ProviderName, model: str, effort: str, limit: int = 50
+        self,
+        provider: ProviderName,
+        model: str,
+        effort: str,
+        limit: int = 50,
+        *,
+        kind: str | None = None,
     ) -> list[float]:
         """Most recent ``limit`` deltas, oldest first."""
         rows = self._db.execute(
             """SELECT delta FROM (SELECT id, delta FROM cost_samples
                                   WHERE provider = ? AND model = ? AND effort = ?
+                                    AND (? IS NULL OR kind = ?)
                                   ORDER BY id DESC LIMIT ?) ORDER BY id""",
-            (provider, model, effort, limit),
+            (provider, model, effort, kind, kind, limit),
         ).fetchall()
         return [float(row["delta"]) for row in rows]
 

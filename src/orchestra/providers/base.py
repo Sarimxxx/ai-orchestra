@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import tempfile
 from abc import ABC, abstractmethod
@@ -155,13 +156,17 @@ def as_str(value: object) -> str:
 
 
 def epoch_to_datetime(value: object) -> datetime | None:
-    if isinstance(value, int | float) and value > 0:
-        return datetime.fromtimestamp(float(value), UTC)
+    if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
+        try:
+            seconds = value / 1000 if value >= 100_000_000_000 else value
+            return datetime.fromtimestamp(seconds, UTC)
+        except (ValueError, OSError, OverflowError):
+            return None
     return None
 
 
 def clamp_fraction(value: object) -> float | None:
-    if isinstance(value, int | float):
+    if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
         return min(1.0, max(0.0, float(value)))
     return None
 
@@ -174,6 +179,8 @@ class Provider(ABC):
     label: ClassVar[str]
     #: Whether quota can be read without spending any (a zero-token command).
     direct_quota: ClassVar[bool]
+    quota_pools: ClassVar[tuple[str, ...]] = ()
+
     #: Cheapest model/effort for probes such as the read-only canary.
     probe_model: ClassVar[str]
     probe_effort: ClassVar[str | None] = None
@@ -192,6 +199,10 @@ class Provider(ABC):
     #: (ADR 0011); ``orchestra setup`` prints them, it never runs them.
     install_hint: ClassVar[str | None] = None
     login_hint: ClassVar[str | None] = None
+
+    @property
+    def reads_quota(self) -> bool:
+        return self.direct_quota
 
     @classmethod
     def is_free_model(cls, model: str | None) -> bool:  # noqa: ARG003 - overrides use it
@@ -366,7 +377,7 @@ class Provider(ABC):
             return self.settings.plan
         try:
             return (await self.auth_status()).plan
-        except OrchestraError:
+        except Exception:
             return None
 
     @abstractmethod

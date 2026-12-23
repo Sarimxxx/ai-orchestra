@@ -5,16 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from orchestra import guard
-from orchestra.core.config import ProviderSettings, Settings
+from orchestra.core.config import PlanKind, ProviderSettings, Settings
 from orchestra.core.env import build_child_env, find_leaks
 from orchestra.core.errors import OrchestraError
-from orchestra.core.models import AttemptRecord, Outcome, ProviderName, QuotaSnapshot
+from orchestra.core.models import (
+    FRESH_FOR,
+    AttemptRecord,
+    Outcome,
+    ProviderName,
+    QuotaSnapshot,
+)
 from orchestra.core.scratch import agent_dir
 from orchestra.core.state import StateStore
 from orchestra.gui import runtime
@@ -22,10 +30,12 @@ from orchestra.modes.common import Recorder
 from orchestra.modes.council import CouncilResult, run_council
 from orchestra.modes.review import ReviewReport, run_review
 from orchestra.providers import Provider, TaskRequest, TaskResult
+from orchestra.providers import contracts as cli_contracts
 from orchestra.providers.base import HealthStatus
 from orchestra.providers.manual import ManualRelay
 from orchestra.providers.registry import PROVIDER_TYPES, section_name
 from orchestra.roles import RoleSpec
+from orchestra.routing.costmodel import CostModel
 from orchestra.routing.pools import PoolView, assess
 
 STATE_FILE_NAME = "state.sqlite3"
@@ -173,11 +183,26 @@ def build_providers(
 
 
 def open_store(settings: Settings) -> StateStore:
-    return StateStore(settings.resolved_state_dir() / STATE_FILE_NAME)
+    return StateStore(
+        settings.resolved_state_dir() / STATE_FILE_NAME, measure_cost=settings.routing.measure_cost
+    )
 
 
 # --------------------------------------------------------------------------- doctor
-async def doctor(providers: Mapping[ProviderName, Provider], *, deep: bool = False) -> list[Check]:
+async def doctor(
+    providers: Mapping[ProviderName, Provider], *, deep: bool = False, contracts: bool = False
+) -> list[Check]:
+    if contracts:
+        if deep:
+            raise OrchestraError("--contracts cannot be combined with --deep")
+        rows: list[Check] = []
+        for provider in providers.values():
+            if not provider.human:
+                rows.extend(
+                    Check(provider.name, name, "ok" if ok else "fail", detail)
+                    for name, ok, detail in await cli_contracts.check(provider)
+                )
+        return rows
     checks = [_env_check()]
     window = runtime.check()
     if window is not None:  # only once the window extra is installed
@@ -246,6 +271,22 @@ def _env_check() -> Check:
     return Check("*", "child env", "ok", detail)
 
 
+async def _quota_checks(provider: Provider) -> list[Check]:
+    name = provider.name
+    if not provider.reads_quota:
+        return [Check(name, "quota", "info", "known after the first run")]
+    try:
+        snapshots, warnings = await _probe_quota(provider, check_paid=True)
+    except OrchestraError as exc:
+        # Claude's usage file is as old as the last look at its status line: no fault
+        status: CheckStatus = "fail" if provider.direct_quota else "info"
+        return [Check(name, "quota", status, str(exc))]
+    return [
+        Check(name, "quota", "ok", "; ".join(map(describe, snapshots))),
+        *(Check(name, "overflow", "warn", warning) for warning in warnings),
+    ]
+
+
 async def _provider_checks(provider: Provider) -> list[Check]:
     name = provider.name
     if provider.human:
@@ -257,6 +298,7 @@ async def _provider_checks(provider: Provider) -> list[Check]:
     checks = [Check(name, "binary", "ok", f"{exe.path} (via {exe.via})")]
     try:
         checks.append(Check(name, "version", "ok", await provider.version()))
+        quota_checks = await _quota_checks(provider)
         auth = await provider.auth_status()
         if not auth.signed_in:
             checks.append(Check(name, "login", "fail", auth.detail or "not signed in"))
@@ -271,12 +313,7 @@ async def _provider_checks(provider: Provider) -> list[Check]:
             checks.append(
                 Check(name, "login", "ok", f"subscription ({auth.method}), plan {shown}{source}")
             )
-        if provider.direct_quota:
-            snapshots, warnings = await provider.quota_report()
-            checks.append(Check(name, "quota", "ok", "; ".join(map(describe, snapshots))))
-            checks += [Check(name, "overflow", "warn", warning) for warning in warnings]
-        else:
-            checks.append(Check(name, "quota", "info", "known after the first run"))
+        checks += quota_checks
         models = await provider.catalog()
         detail = f"{len(models)} models"
         if provider.settings.blocked_models:
@@ -286,7 +323,7 @@ async def _provider_checks(provider: Provider) -> list[Check]:
         checks += [
             Check(name, row, status, detail) for row, status, detail in await provider.health()
         ]
-    except OrchestraError as exc:
+    except Exception as exc:
         checks.append(Check(name, "probe", "fail", str(exc)))
     return checks
 
@@ -328,28 +365,124 @@ async def _canary(provider: Provider) -> Check:
 
 
 # --------------------------------------------------------------------------- status
+@dataclass
+class _Command:
+    name: str
+    #: When each read was started, and the read.
+    reads: dict[str, tuple[datetime, asyncio.Task[list[QuotaView]]]] = field(default_factory=dict)
+    plans: dict[str, asyncio.Task[PlanKind | None]] = field(default_factory=dict)
+
+
+_command: ContextVar[_Command | None] = ContextVar("quota_command", default=None)
+
+
+@contextmanager
+def command_quota(name: str = "run") -> Iterator[None]:
+    """Share in-flight reads across tasks, never across invocations in a long-lived host."""
+    token = _command.set(_Command(name))
+    try:
+        yield
+    finally:
+        _command.reset(token)
+
+
+def command_name() -> str | None:
+    command = _command.get()
+    return command.name if command else None
+
+
+def forget_quota(provider: ProviderName) -> None:
+    """A limit was hit: what this command read before is no longer true."""
+    if (command := _command.get()) is not None:
+        command.reads.pop(provider, None)
+
+
+async def detected_plan(provider: Provider) -> PlanKind | None:
+    command = _command.get()
+    if command is None:
+        return await provider.plan()
+    if provider.name not in command.plans:
+        command.plans[provider.name] = asyncio.create_task(provider.plan())
+    return await asyncio.shield(command.plans[provider.name])
+
+
+async def _probe_quota(
+    provider: Provider, *, check_paid: bool
+) -> tuple[list[QuotaSnapshot], list[str]]:
+    async def read() -> tuple[list[QuotaSnapshot], list[str]]:
+        if check_paid:
+            snapshots, paid = await provider.quota_report()
+        else:
+            snapshots, paid = await provider.quota(), []
+        if not snapshots or any(
+            not any(w.used_fraction is not None for w in s.windows) for s in snapshots
+        ):
+            raise OrchestraError("no readable quota windows")
+        return snapshots, paid
+
+    try:
+        return await read()
+    except Exception:
+        try:
+            return await read()
+        except Exception as exc:
+            raise OrchestraError(f"quota unavailable: {exc}") from exc
+
+
+def _cached(provider: Provider, store: StateStore, error: str | None = None) -> list[QuotaView]:
+    """What was read last. A CLI that can be asked at any time vouches for 15 minutes only.
+    For Claude (known after a run, or while its status line is drawn) and the others an old
+    observation still counts: use only grows until the window resets."""
+    now = datetime.now(UTC)
+    views = [
+        QuotaView(provider.name, s, False, error, s.paid)
+        for s in store.latest_quota(provider.name)
+        if (s.current(now) or not provider.direct_quota)
+        and any(w.used_fraction is not None for w in s.windows)
+    ]
+    return views or [
+        QuotaView(provider.name, None, False, error or "no data yet — run a task first")
+    ]
+
+
+def _observe(store: StateStore, snapshot: QuotaSnapshot) -> None:
+    if not store.measure_cost:
+        store.record_quota(snapshot)
+        return
+    for before in store.latest_quota(snapshot.provider):
+        if before.pool == snapshot.pool:
+            CostModel(store).observe(before, snapshot)
+    store.record_quota(snapshot)
+
+
+async def _read_quota(provider: Provider, store: StateStore) -> list[QuotaView]:
+    try:
+        snapshots, paid = await _probe_quota(provider, check_paid=not provider.settings.allow_paid)
+    except OrchestraError as exc:
+        return _cached(provider, store, str(exc))
+    for snapshot in snapshots:
+        warnings = ("paid credits not checked",) if provider.settings.allow_paid else tuple(paid)
+        _observe(store, snapshot.model_copy(update={"paid": warnings}))
+    return [QuotaView(provider.name, s, True, paid=tuple(paid)) for s in snapshots]
+
+
 async def collect_quota(
     providers: Mapping[ProviderName, Provider], store: StateStore
 ) -> list[QuotaView]:
     async def one(provider: Provider) -> list[QuotaView]:
         if provider.human:
-            return []  # a person has no quota window
-        if not provider.direct_quota:
-            cached = store.latest_quota(provider.name)
-            return [QuotaView(provider.name, s, fresh=False) for s in cached] or [
-                QuotaView(provider.name, None, fresh=False, error="no data yet — run a task first")
-            ]
-        paid: list[str] = []
-        try:
-            if provider.settings.allow_paid:
-                snapshots = await provider.quota()
-            else:  # also ask whether paid credits could be spent (audit G2)
-                snapshots, paid = await provider.quota_report()
-        except OrchestraError as exc:
-            return [QuotaView(provider.name, None, fresh=False, error=str(exc))]
-        for snapshot in snapshots:
-            store.record_quota(snapshot)
-        return [QuotaView(provider.name, s, fresh=True, paid=tuple(paid)) for s in snapshots]
+            return []
+        if not getattr(provider, "reads_quota", provider.direct_quota):
+            return _cached(provider, store)
+        command = _command.get()
+        if command is None:
+            return await _read_quota(provider, store)
+        now = datetime.now(UTC)
+        started, read = command.reads.get(provider.name, (now, None))
+        if read is None or now - started > FRESH_FOR:  # a long run asks again
+            started, read = now, asyncio.create_task(_read_quota(provider, store))
+            command.reads[provider.name] = (started, read)
+        return await asyncio.shield(read)
 
     results = await asyncio.gather(*(one(p) for p in providers.values()))
     return [view for views in results for view in views]
@@ -404,10 +537,11 @@ def make_recorder(store: StateStore, run_id: int) -> Recorder:
                 duration_s=result.duration_s,
                 error=result.error_message,
                 started_at=datetime.now(UTC) - timedelta(seconds=result.duration_s),
-            )
+            ),
+            requested_model=request.model,
         )
         for snapshot in result.quota:
-            store.record_quota(snapshot)
+            _observe(store, snapshot)
 
     return record
 
@@ -429,6 +563,7 @@ async def council(
     *,
     members: list[RoleSpec],
     synthesizer: RoleSpec | None,
+    reserves: Sequence[RoleSpec] = (),
 ) -> CouncilResult:
     run_id = store.start_run("council")
     try:
@@ -438,6 +573,7 @@ async def council(
             cwd,
             members=members,
             synthesizer=synthesizer,
+            reserves=reserves,
             record=make_recorder(store, run_id),
         )
     except BaseException:

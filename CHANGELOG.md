@@ -27,6 +27,22 @@ All notable changes to this project are documented here. The format follows
 - Workers get the exact check commands, with the right Python and `PYTHONPATH`.
 - `fix` mode needs the new test itself to fail. A red neighbour is no reproduction any more.
 
+### Changed — phase 17: quota is read once, and one failure stays with one vendor
+- Unreadable quota concerns its own vendor only. It is read twice, then a reading not older than 15
+  minutes counts. Without one, Codex and Antigravity are closed while paid usage is off, and the
+  message says why. An old Claude reading still protects your reserve.
+- One command reads the quota once (`agy usage` writes 5 MB to disk each time) and again after 15
+  minutes or when an agent hits its limit.
+- The cost of `run` is estimated from runs, not from `ask`. Overlapping runs are not measured.
+
+### Added — phase 17: Claude's quota before the first run, contracts, estimates
+- `usage_file` for `claude-code` (user config) reads the file that claude-hud 0.19 writes.
+  `orchestra statusline` writes the same file from Claude Code's status line, without the HUD.
+- `orchestra doctor --contracts` compares the output of the installed CLIs with the recorded one,
+  from a source checkout and without spending quota. `docs/providers.md` lists verified versions.
+- `--estimate` works for `--race`, `--escalate` and `batch`.
+- Questions of `--confirm` go to stderr, so `--json` stays valid.
+
 ### Added — phase 17: project profiles
 - `[projects."E:/work/shop"]` in the user config: `commands` with a folder each (monorepos), `setup`
   such as `npm ci`, `copy` for files outside git such as `.env`, and `protect` for files that

@@ -3,8 +3,8 @@
 Verified on claude 2.1.346 (2026-12-13):
 
 * ``claude -p --output-format stream-json --verbose`` emits a ``rate_limit_event`` with
-  ``unifiedWindows.five_hour`` / ``seven_day`` utilisation — our only quota source, so
-  Claude quota is known only after a run (``direct_quota = False``).
+  ``unifiedWindows.five_hour`` / ``seven_day`` utilisation. An optional local status line
+  file supplies the same information before a run.
 * ``--permission-mode plan`` silently swaps the requested model; read-only is enforced
   with ``--tools Read,Grep,Glob`` + ``--permission-mode dontAsk`` instead.
 * ``init.apiKeySource == "none"`` and ``auth status → authMethod == "claude.ai"`` prove
@@ -15,10 +15,14 @@ Verified on claude 2.1.346 (2026-12-13):
 from __future__ import annotations
 
 import json
+import tempfile
+import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from orchestra.core.config import ClaudeCodeSettings
 from orchestra.core.models import QuotaSnapshot, QuotaWindow, WindowKind
 from orchestra.core.process import ProcessResult
 from orchestra.core.progress import describe_tool
@@ -96,8 +100,24 @@ class ClaudeCode(Provider):
             if not self.is_blocked(alias)
         ]
 
+    @property
+    def usage_file(self) -> Path | None:
+        return self.settings.usage_file if isinstance(self.settings, ClaudeCodeSettings) else None
+
+    @property
+    def reads_quota(self) -> bool:
+        return self.usage_file is not None
+
     async def quota(self) -> list[QuotaSnapshot]:
-        return []  # only observable as a side effect of a run (rate_limit_event)
+        path = self.usage_file
+        if path is None:
+            return []
+        try:
+            return [_read_usage(usage_path(path))]
+        except (OSError, ValueError, OverflowError, RecursionError) as exc:
+            raise ProviderError(
+                "invalid-output", f"unavailable or stale Claude usage_file: {path}"
+            ) from exc
 
     @classmethod
     def pool_of_model(cls, model: str | None) -> str:  # noqa: ARG003 - one pool for all
@@ -221,6 +241,86 @@ class ClaudeCode(Provider):
             quota=quota,
             warnings=tuple(warnings),
         )
+
+
+def usage_path(path: Path) -> Path:
+    path = path.expanduser()
+    if not path.is_absolute():
+        raise ProviderError("invalid-output", "usage_file needs an absolute path or ~/...")
+    return path
+
+
+def _read_usage(path: Path) -> QuotaSnapshot:
+    data = as_dict(json.loads(path.read_text(encoding="utf-8-sig")))
+    updated = data.get("updated_at")
+    observed = (
+        datetime.fromisoformat(updated) if isinstance(updated, str) else epoch_to_datetime(updated)
+    )
+    if observed is None or observed.tzinfo is None:
+        raise ValueError("missing timestamp")
+    snapshot = _usage_snapshot(data, observed)
+    if not snapshot.current(datetime.now(UTC)):
+        raise ValueError("expired or future timestamp")
+    return snapshot
+
+
+def _usage_snapshot(data: dict[str, Any], observed: datetime) -> QuotaSnapshot:
+    windows = []
+    for key, kind in _WINDOWS:
+        if data.get(key) is None:
+            continue
+        window = as_dict(data[key])
+        used = window.get("used_percentage")
+        reset = epoch_to_datetime(window.get("resets_at"))
+        if (
+            not isinstance(used, int | float)
+            or isinstance(used, bool)
+            or not 0 <= used <= 100
+            or reset is None
+            or reset <= observed
+        ):
+            raise ValueError(f"invalid {key} window")
+        windows.append(QuotaWindow(kind=kind, used_fraction=used / 100, resets_at=reset))
+    if not windows:
+        raise ValueError("missing rate_limits")
+    return QuotaSnapshot(
+        provider="claude-code",
+        pool=POOL,
+        windows=tuple(windows),
+        observed_at=observed,
+        source="usage_file",
+    )
+
+
+def write_usage(path: Path, limits: dict[str, Any]) -> str:
+    """Publish only the two public windows. Concurrent writers never share a temp file."""
+    path = usage_path(path)
+    now = datetime.now(UTC)
+    _usage_snapshot(limits, now)
+    data: dict[str, Any] = {"updated_at": now.timestamp()}
+    parts = []
+    for key, kind in _WINDOWS:
+        window = as_dict(limits.get(key))
+        if window:
+            data[key] = {field: window[field] for field in ("used_percentage", "resets_at")}
+            parts.append(f"{kind} {window['used_percentage']:.0f}%")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(json.dumps(data).encode("utf-8"))
+            stream.close()
+            for attempt in range(5):
+                try:
+                    temp.replace(path)
+                    break
+                except PermissionError:  # Windows reader still holds the previous file open
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            temp.unlink(missing_ok=True)
+    return "Claude " + " · ".join(parts)
 
 
 def quota_from_rate_info(info: dict[str, Any]) -> QuotaSnapshot:

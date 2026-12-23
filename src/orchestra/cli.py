@@ -54,7 +54,8 @@ from orchestra.modes.pipelines import all_modes, get_mode
 from orchestra.modes.review import ReviewReport, git_diff
 from orchestra.modes.run import PlanDecision, RunReport
 from orchestra.providers import ModelInfo, Provider, TaskRequest
-from orchestra.providers.base import Access
+from orchestra.providers.base import Access, as_dict
+from orchestra.providers.claude_code import write_usage
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.routing.router import Router
 from orchestra.routing.weights import model_weight
@@ -84,8 +85,7 @@ def _positive_int(text: str) -> int:
 def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argparse spec
     parser = argparse.ArgumentParser(
         prog="orchestra",
-        description="Subscription-only orchestrator for the Claude Code, Codex and "
-        "Antigravity CLIs.",
+        description="Use free or paid plans, local models or keys held by your agent CLI.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
@@ -111,10 +111,16 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     doctor.add_argument(
         "--deep", action="store_true", help="also run the read-only canary (spends a little quota)"
     )
+    doctor.add_argument(
+        "--contracts",
+        action="store_true",
+        help="check zero-cost CLI output shapes against fixtures",
+    )
     doctor.add_argument("--provider", action="append", choices=sorted(PROVIDER_TYPES))
     doctor.add_argument("--json", action="store_true")
 
-    status = commands.add_parser("status", help="show subscription quota of every pool")
+    commands.add_parser("statusline", help="save Claude Code rate_limits from stdin")
+    status = commands.add_parser("status", help="show quota of every pool")
     status.add_argument("--json", action="store_true")
 
     ask = commands.add_parser("ask", help="run one task (routed automatically by default)")
@@ -253,6 +259,9 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         "file", type=Path, help="tasks: .toml with [[task]] tables, or one task per line"
     )
     _add_run_options(many)
+    many.add_argument(
+        "--estimate", action="store_true", help="estimate all tasks without running them"
+    )
     many.add_argument(
         "--parallel",
         type=_positive_int,
@@ -451,6 +460,18 @@ def _cmd_paths(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_statusline(args: argparse.Namespace) -> int:
+    path = _loaded(args).settings.providers.claude_code.usage_file
+    if path is None:
+        raise OrchestraError("set [providers.claude_code] usage_file in your user config")
+    try:
+        data = as_dict(json.load(sys.stdin))
+        print(write_usage(path, as_dict(data.get("rate_limits"))))
+    except (ValueError, OSError, OverflowError, RecursionError) as exc:
+        raise OrchestraError(f"cannot update Claude usage_file: {exc}") from exc
+    return 0
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     providers = service.build_providers(_loaded(args).settings, only=args.provider)
     if not args.json:
@@ -459,7 +480,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         names = ", ".join(providers) or "no providers"
         extra = " and a short read-only task on each (1-3 minutes)" if args.deep else ""
         print(f"checking {names}: binaries, versions, logins{extra}...", file=sys.stderr)
-    checks = asyncio.run(service.doctor(providers, deep=args.deep))
+    checks = asyncio.run(service.doctor(providers, deep=args.deep, contracts=args.contracts))
     if args.json:
         _print_json([asdict(check) for check in checks])
     else:
@@ -468,7 +489,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 f"[{_STATUS_MARK[check.status]}] {check.provider:<12} {check.name:<10} "
                 f"{check.detail}"
             )
-        if not args.deep:
+        if not args.deep and not args.contracts:
             print("\nRun 'orchestra doctor --deep' to verify read-only mode with a canary.")
     return 1 if any(check.status == "fail" for check in checks) else 0
 
@@ -1042,7 +1063,8 @@ def _ask_yes(question: str) -> bool:
     if sys.stdin is None or not sys.stdin.isatty():
         print(i18n.t("yes_no", question=question) + i18n.t("no_terminal"), file=sys.stderr)
         return False
-    answer = input(i18n.t("yes_no", question=question)).strip().lower()
+    print(i18n.t("yes_no", question=question), end="", file=sys.stderr, flush=True)
+    answer = input("").strip().lower()
     return answer in ("y", "yes", "д", "да")
 
 
@@ -1102,6 +1124,29 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
     get_mode(settings, args.mode)
     _say_routing(args)
     found = asyncio.run(app_runs.estimate_run(settings, args.mode, strategy=args.strategy))
+    return _show_estimate(args, found)
+
+
+def _estimate_multi(
+    args: argparse.Namespace, settings: config.Settings, racers: Sequence[roles.RoleSpec] = ()
+) -> int:
+    mode = get_mode(settings, args.mode)
+    title = "race" if racers else "escalate"
+    if not mode.writes or not set(mode.steps).intersection(estimate.WORKER_STEPS):
+        raise OrchestraError(f"mode {args.mode!r} writes nothing; there is nothing to {title}")
+    _say_routing(args)
+    with service.open_store(settings) as store:
+        providers = service.build_providers(settings)
+        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
+        notes: list[str] = []
+        calls = []
+        if "plan" in mode.steps:
+            calls.append(estimate.Call("planner", autoroute.pick_one(router, "planner"), 1, 1))
+        if racers:
+            calls.extend(race.estimate_calls(router, mode, racers, notes))
+        else:
+            calls.extend(escalate.estimate_calls(router, mode, args.escalate_from, notes))
+        found = estimate.build(f"{title} {args.mode}", calls, store, router.pools, notes=notes)
     return _show_estimate(args, found)
 
 
@@ -1205,7 +1250,6 @@ def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
     """``run --task A --task B [--parallel N]``: the tasks, each one a separate run."""
     for flag, used in (
         ("--resume", args.resume is not None),
-        ("--estimate", args.estimate),
         ("--confirm", args.confirm),
         ("--approve-plan", args.approve_plan),
     ):
@@ -1223,7 +1267,6 @@ def _run_tasks(args: argparse.Namespace) -> list[batch.BatchTask]:
 def _run_race(args: argparse.Namespace, settings: config.Settings, project: Project) -> int:
     for flag, used in (
         ("--resume", args.resume is not None),
-        ("--estimate", args.estimate),
         ("--confirm", args.confirm),
         ("--task/--parallel", bool(args.tasks) or args.parallel is not None),
     ):
@@ -1231,6 +1274,8 @@ def _run_race(args: argparse.Namespace, settings: config.Settings, project: Proj
             raise OrchestraError(f"--race cannot be combined with {flag}")
     racers = roles.parse_roles(args.race)
     race.check_racers(racers)
+    if args.estimate:
+        return _estimate_multi(args, settings, racers)
     if args.approve_plan:
         app_runs.check_plan_step(settings, args.mode)
     task = _read_prompt(args.task)
@@ -1262,12 +1307,13 @@ def _run_race(args: argparse.Namespace, settings: config.Settings, project: Proj
 def _run_escalate(args: argparse.Namespace, settings: config.Settings, project: Project) -> int:
     for flag, used in (
         ("--resume", args.resume is not None),
-        ("--estimate", args.estimate),
         ("--confirm", args.confirm),
         ("--task/--parallel", bool(args.tasks) or args.parallel is not None),
     ):
         if used:
             raise OrchestraError(f"--escalate cannot be combined with {flag}")
+    if args.estimate:
+        return _estimate_multi(args, settings)
     if args.approve_plan:
         app_runs.check_plan_step(settings, args.mode)
     task = _read_prompt(args.task)
@@ -1461,6 +1507,23 @@ def _run_many(
     tasks: list[batch.BatchTask],
     project: Project,
 ) -> int:
+    if args.estimate:
+        if args.parallel and args.parallel > batch.MAX_PARALLEL:
+            raise OrchestraError(f"--parallel must be between 1 and {batch.MAX_PARALLEL}")
+        modes = [task.mode or args.mode for task in tasks]
+        for name in set(modes):
+            get_mode(settings, name)
+
+        async def estimates() -> estimate.Estimate:
+            by_mode = {
+                name: await app_runs.estimate_run(settings, name, strategy=args.strategy)
+                for name in dict.fromkeys(modes)
+            }
+            return estimate.combine([by_mode[name] for name in modes], parallel=args.parallel or 1)
+
+        _say_routing(args)
+        return _show_estimate(args, asyncio.run(estimates()))
+
     def emit(line: str) -> None:
         if not args.json:
             print(_task_tag.get() + line, file=sys.stderr)
@@ -2102,6 +2165,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "app": lambda: _cmd_app(args),
         "mcp": lambda: _cmd_mcp(args),
         "doctor": lambda: _cmd_doctor(args),
+        "statusline": lambda: _cmd_statusline(args),
         "status": lambda: _cmd_status(args),
         "ask": lambda: _cmd_ask(args),
         "council": lambda: _cmd_council(args),
@@ -2131,7 +2195,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         # tasks are cancelled and every agent's process group is killed; by default
         # Python would just exit and leave the agents running as orphans (audit R3).
         signal.signal(signal.SIGTERM, _terminate_as_interrupt)
-    with i18n.using(i18n.resolve(args.lang)), terminal.guarded():
+    quota = (
+        contextlib.nullcontext()
+        if args.command in ("app", "mcp")
+        else service.command_quota(args.command)
+    )
+    with i18n.using(i18n.resolve(args.lang)), terminal.guarded(), quota:
         try:
             _refuse_nested(args)
             return handler()

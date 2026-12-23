@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from orchestra import autoroute
 from orchestra.core.config import ModeSpec, Verify
 from orchestra.core.models import ProviderName
 from orchestra.core.state import StateStore
@@ -18,7 +19,7 @@ from orchestra.history import is_free_call, share_text
 from orchestra.roles import RoleSpec
 from orchestra.routing.costmodel import CostModel
 from orchestra.routing.pools import PoolView
-from orchestra.routing.router import pool_of
+from orchestra.routing.router import Router, pool_of
 
 #: Steps in which the worker edits files; each is one worker call.
 WORKER_STEPS = ("repro", "implement", "tests", "docs")
@@ -149,6 +150,28 @@ def mode_calls(mode: ModeSpec, roles: Mapping[str, RoleSpec], verify: Verify) ->
     return calls
 
 
+def branch_calls(
+    router: Router,
+    mode: ModeSpec,
+    worker: RoleSpec,
+    label: str,
+    *,
+    optional: bool = False,
+    review: bool = True,
+) -> list[Call]:
+    """A racer or rung gets the shared plan and never hands off."""
+    verify = router.settings.verify
+    roles = {"worker": worker}
+    if "research" in mode.steps:
+        roles["scout"] = autoroute.pick_one(router, "scout")
+    if review and "review" in mode.steps and verify.critic != "never":
+        roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors={worker.vendor})
+    return [
+        Call(f"{label} {c.label}", c.role, 0 if optional else c.low, c.high)
+        for c in mode_calls(mode, roles, verify)
+    ]
+
+
 def build(
     title: str,
     calls: Sequence[Call],
@@ -158,14 +181,17 @@ def build(
     notes: Sequence[str] = (),
 ) -> Estimate:
     model = CostModel(store)
+    kind = title if title in ("ask", "council") else "run"
     lines: list[Line] = []
     for call in calls:
         role = call.role
         free = is_free_call(role.provider, role.model)
         found = (
-            None if free else model.estimate(role.provider, role.model, role.effort, min_samples=1)
+            None
+            if free
+            else model.estimate(role.provider, role.model, role.effort, min_samples=1, kind=kind)
         )
-        samples = len(store.cost_samples(role.provider, role.model or "", role.effort or ""))
+        samples = found.samples if found else 0
         lines.append(
             Line(
                 call,
@@ -175,13 +201,40 @@ def build(
                 free,
             )
         )
+    return _total(title, lines, {key: view.used_5h for key, view in pools.items()}, notes)
+
+
+def combine(tasks: Sequence[Estimate], *, parallel: int) -> Estimate:
+    lines = [
+        Line(
+            Call(f"#{i} {line.call.label}", line.call.role, line.call.low, line.call.high),
+            line.pool,
+            line.per_call,
+            line.samples,
+            line.free,
+        )
+        for i, task in enumerate(tasks, 1)
+        for line in task.lines
+    ]
+    used = {(p.provider, p.pool): p.used_now for task in tasks for p in task.pools}
+    notes = list(dict.fromkeys(note for task in tasks for note in task.notes))
+    if parallel > 1:
+        notes.append("Busy providers can change the routing of parallel tasks.")
+    return _total(f"batch ({len(tasks)} tasks)", lines, used, notes)
+
+
+def _total(
+    title: str,
+    lines: list[Line],
+    used: Mapping[tuple[ProviderName, str], float | None],
+    notes: Sequence[str],
+) -> Estimate:
     totals: dict[tuple[ProviderName, str], list[Line]] = {}
     for line in lines:
         totals.setdefault((line.call.role.provider, line.pool), []).append(line)
     pool_lines = []
     for (provider, pool), members in totals.items():
         priced = [m for m in members if m.per_call is not None]
-        view = pools.get((provider, pool))
         pool_lines.append(
             PoolLine(
                 provider,
@@ -190,7 +243,7 @@ def build(
                 sum(m.call.high * (m.per_call or 0.0) for m in priced),
                 unknown=any(not m.free and m.per_call is None for m in members),
                 free=all(m.free for m in members),
-                used_now=view.used_5h if view else None,
+                used_now=used.get((provider, pool)),
             )
         )
     return Estimate(title, lines, pool_lines, tuple(notes))

@@ -74,6 +74,7 @@ class Antigravity(Provider):
     binary: ClassVar = "agy"
     label: ClassVar = "Antigravity"
     direct_quota: ClassVar = True
+    quota_pools: ClassVar = (GEMINI_POOL, THIRD_PARTY_POOL)
     probe_model: ClassVar = "gemini-4-hydrogen-low"
     default_model: ClassVar = "gemini-4-neon-medium"
     vendor: ClassVar = "google"
@@ -313,7 +314,9 @@ def credit_warnings(text: str) -> list[str]:
     if command.get("name") != "credits":
         return ["could not read Google AI credits; check them in Antigravity (/credits)"]
     remaining = as_dict(command.get("data")).get("remaining_credits")
-    if isinstance(remaining, int | float) and not isinstance(remaining, bool) and remaining > 0:
+    if not isinstance(remaining, int | float) or isinstance(remaining, bool) or not remaining >= 0:
+        return ["could not read Google AI credits; check them in Antigravity (/credits)"]
+    if remaining > 0:
         return [
             f"Google AI credits available ({remaining:g}): Antigravity can spend them "
             "beyond the plan quota (paid overflow)"
@@ -329,11 +332,12 @@ def parse_usage(data: dict[str, Any]) -> list[QuotaSnapshot]:
     command = as_dict(data.get("command"))
     payload = as_dict(command.get("data"))
     snapshots = []
-    for group in payload.get("groups", []):
+    groups = payload.get("groups")
+    for group in groups if isinstance(groups, list) else []:
         if not isinstance(group, dict) or not group.get("name"):
             continue
         windows = []
-        for bucket in group.get("buckets", []):
+        for bucket in group.get("buckets") or []:
             if not isinstance(bucket, dict):
                 continue
             remaining = clamp_fraction(bucket.get("remaining_fraction"))

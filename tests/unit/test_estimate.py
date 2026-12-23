@@ -176,3 +176,71 @@ def test_cli_estimate_errors(capsys: pytest.CaptureFixture[str]) -> None:
     assert "unknown mode" in capsys.readouterr().err
     assert main(["ask", "--estimate", "--model", "x"]) == 2
     assert "explicit --provider" in capsys.readouterr().err
+
+
+def test_run_cost_excludes_ask(store: StateStore) -> None:
+    store.record_cost_sample("codex", "gpt-x", "high", "codex", 0.8, kind="ask")
+    store.record_cost_sample("codex", "gpt-x", "high", "codex", 0.02, kind="run")
+    calls = [estimate.Call("worker", CODEX, 1, 1)]
+    [line] = estimate.build("run auto", calls, store, {}).lines
+    assert line.per_call == 0.02 and line.samples == 1
+    assert estimate.build("ask", calls, store, {}).lines[0].per_call == 0.8
+
+
+@pytest.mark.usefixtures("fake_config")
+def test_composite_estimates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    tasks = tmp_path / "tasks.txt"
+    tasks.write_text("plan: first\ndocs: second\n", encoding="utf8")
+
+    def calls(*args: str) -> list[dict[str, object]]:
+        assert main([*args, "--estimate", "--json"]) == 0
+        return list(json.loads(capsys.readouterr().out)["calls"])
+
+    racing = calls("run", "--race", "codex,claude")
+    assert [c["label"] for c in racing].count("planner") == 1
+    assert len([c for c in racing if "worker" in str(c["label"])]) == 2
+    assert racing[-1]["label"] == "judge" and racing[-1]["min"] == 0
+    ladder = calls("run", "--escalate", "--escalate-from", "standard")
+    assert [c["min"] for c in ladder if "worker" in str(c["label"])] == [1, 0]
+    assert len(calls("batch", str(tasks))) == 3
+    assert len(calls("run", "-t", "a", "-t", "b", "--parallel", "2")) == 6
+    assert no_runs(tmp_path)
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_cost_between_reads(store: StateStore, parallel: bool) -> None:
+    from datetime import timedelta
+
+    from orchestra.core.models import AttemptRecord, QuotaSnapshot, QuotaWindow
+    from orchestra.routing.costmodel import CostModel
+
+    def sample(used: float) -> QuotaSnapshot:
+        return QuotaSnapshot(
+            provider="codex",
+            pool="codex",
+            source="test",
+            windows=(QuotaWindow(kind="5h", used_fraction=used),),
+        )
+
+    before = sample(0.1)
+    before = before.model_copy(update={"observed_at": before.observed_at - timedelta(seconds=1)})
+    run = store.start_run("run:auto")
+    other = store.start_run("run:docs") if parallel else None
+    store.record_attempt(
+        AttemptRecord(
+            run_id=run,
+            provider="codex",
+            model="gpt-x",
+            effort="high",
+            role="worker",
+            duration_s=0,
+            outcome="success",
+        )
+    )
+    store.finish_run(run, "done")
+    if other:
+        store.finish_run(other, "done")
+    CostModel(store).observe(before, sample(0.14))
+    assert store.cost_samples("codex", "gpt-x", "high") == (
+        [] if parallel else [pytest.approx(0.04)]
+    )

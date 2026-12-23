@@ -454,7 +454,7 @@ def test_resume_with_approve_plan_gates_an_unapproved_plan(tmp_path: Path, repo:
     from orchestra.modes.run import PlanDecision
     from tests.unit.test_run import run
 
-    report, store = run(tmp_path, repo, "auto", worker="quota")  # planned, then stopped
+    report, store = run(tmp_path, repo, "auto", worker="quota-on-turn")  # planned, then stopped
     assert store.meta(report.run_id or 0).get("plan.approved") is None
     providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
     shown: list[str] = []

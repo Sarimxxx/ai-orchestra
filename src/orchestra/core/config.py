@@ -48,6 +48,7 @@ _USER_ONLY_PROVIDER_KEYS = (
     "plan",
     "budget",
     "allow_paid",
+    "usage_file",
     "max_ai_credits",
 )
 #: Routing keys that decide how much of the user's own quota is spent: user file only.
@@ -94,6 +95,7 @@ class ProviderSettings(_Section):
 
 
 class ClaudeCodeSettings(ProviderSettings):
+    usage_file: Path | None = None
     #: Fable is not included in Claude Pro: it bills usage credits from the first request.
     #: The default lives on the type so a partial user table keeps it.
     blocked_models: tuple[str, ...] = ("fable",)

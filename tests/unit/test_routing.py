@@ -392,7 +392,7 @@ def test_run_routed_fails_over_to_another_vendor(tmp_path: Path) -> None:
             }
         }
     )
-    providers = {"codex": make(Codex, "quota"), "claude-code": make(ClaudeCode)}
+    providers = {"codex": make(Codex, "quota-on-turn"), "claude-code": make(ClaudeCode)}
     with StateStore(tmp_path / "s.sqlite3") as store:
         run = asyncio.run(
             autoroute.run_routed(

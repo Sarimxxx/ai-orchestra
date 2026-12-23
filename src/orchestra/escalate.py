@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from orchestra import autoroute
+from orchestra import autoroute, estimate
 from orchestra.core.config import ModeSpec, Tier
 from orchestra.core.errors import OrchestraError
 from orchestra.modes.pipelines import get_mode
@@ -127,6 +127,23 @@ def _pick(router: Router, tier: Tier, tried: list[RoleSpec]) -> tuple[RoleSpec |
     if decision.chosen is None:
         return None, autoroute.explain_empty(decision)
     return decision.chosen.role, ""
+
+
+def estimate_calls(
+    router: Router, mode: ModeSpec, start: Tier, notes: list[str]
+) -> list[estimate.Call]:
+    tried: list[RoleSpec] = []
+    calls = []
+    for tier in ladder(start):
+        worker, why = _pick(router, tier, tried)
+        if worker is None:
+            notes.append(f"{tier} skipped: {why}")
+            continue
+        calls.extend(estimate.branch_calls(router, mode, worker, tier, optional=bool(tried)))
+        tried.append(worker)
+    if not tried:
+        raise OrchestraError("; ".join(notes))
+    return calls
 
 
 async def _shared_plan(

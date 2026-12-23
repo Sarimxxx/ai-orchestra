@@ -386,6 +386,8 @@ def codex(scenario: str, args: list[str]) -> int:
                 else:
                     emit({"id": message["id"], "result": rate})
         return 0
+    if scenario == "quota-on-turn":
+        scenario = "quota"
     prompt = sys.stdin.read()
     if writes(args) and scenario not in ("quota", "hang", "garbage"):
         fake_edit(prompt, scenario)
@@ -423,6 +425,14 @@ def agy(scenario: str, args: list[str]) -> int:
         print((FIXTURES / "agy_models.txt").read_text(encoding="utf-8"), end="")
         return 0
     if args[:2] == ["usage", "--json"]:
+        if scenario == "null-groups":
+            emit({"command": {"data": {"groups": None}}})
+            return 0
+        if scenario == "changed-shape":
+            data = json.loads((FIXTURES / "agy_usage.json").read_text(encoding="utf-8"))
+            data["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = "90%"
+            emit(data)
+            return 0
         print((FIXTURES / "agy_usage.json").read_text(encoding="utf-8"))
         return 0
     if args[:2] == ["-p", "/credits"]:

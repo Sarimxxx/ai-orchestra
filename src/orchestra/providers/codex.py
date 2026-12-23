@@ -70,13 +70,17 @@ class Codex(Provider):
             extra["CODEX_MANAGED_PACKAGE_ROOT"] = str(root)
         return extra
 
+    _plan_name: str | None = None
+
     async def auth_status(self) -> AuthStatus:
         result = await self.call(["login", "status"], timeout_s=60)
         text = f"{result.stdout_text}\n{result.stderr_text}".strip()
         signed_in = result.ok and "logged in" in text.lower()
         chatgpt = "chatgpt" in text.lower()
         name = ""
-        if signed_in and chatgpt:
+        if signed_in and chatgpt and self._plan_name is not None:
+            name = self._plan_name
+        elif signed_in and chatgpt:
             # `login status` names no plan; the zero-cost rate-limit read does.
             try:
                 limits = as_dict((await self.rpc_rate_limits()).get("rateLimits"))
@@ -105,9 +109,21 @@ class Codex(Provider):
 
     async def quota_report(self) -> tuple[list[QuotaSnapshot], list[str]]:
         response = await self.rpc_rate_limits()
-        return [quota_from_rate_limits(response)], overage_warnings(response)
+        limits = as_dict(response.get("rateLimits"))
+        credit_info = limits.get("credits")
+        warnings = overage_warnings(response)
+        if "credits" not in limits or (
+            credit_info is not None
+            and not all(
+                isinstance(as_dict(credit_info).get(key), bool)
+                for key in ("hasCredits", "unlimited")
+            )
+        ):
+            warnings.append("could not read Codex credits")
+        return [quota_from_rate_limits(response)], warnings
 
     async def rpc_rate_limits(self) -> dict[str, Any]:
+        self._plan_name = ""
         spec = ProcessSpec(argv=self.executable().argv("app-server"), env=self.child_env())
         async with ProcessSession(spec) as session:
             await _rpc(
@@ -116,7 +132,9 @@ class Codex(Provider):
                 "initialize",
                 {"clientInfo": {"name": "ai-orchestra", "version": __version__}},
             )
-            return await _rpc(session, 2, "account/rateLimits/read", None)
+            response = await _rpc(session, 2, "account/rateLimits/read", None)
+            self._plan_name = as_str(as_dict(response.get("rateLimits")).get("planType"))
+            return response
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         sandbox = "read-only" if request.access == "read-only" else "workspace-write"
@@ -278,7 +296,9 @@ def quota_from_rate_limits(response: dict[str, Any]) -> QuotaSnapshot:
                 QuotaWindow(
                     kind=_window_kind(window.get("windowDurationMins")),
                     used_fraction=clamp_fraction(
-                        used / 100 if isinstance(used, int | float) else None
+                        used / 100
+                        if isinstance(used, int | float) and not isinstance(used, bool)
+                        else None
                     ),
                     resets_at=epoch_to_datetime(window.get("resetsAt")),
                 )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
@@ -52,6 +52,10 @@ class QuotaWindow(Record):
         return None if self.used_fraction is None else 1.0 - self.used_fraction
 
 
+#: How long a quota that was read counts as the present one.
+FRESH_FOR = timedelta(minutes=15)
+
+
 class QuotaSnapshot(Record):
     """Quota of one pool (e.g. Antigravity "Gemini Models") at one moment."""
 
@@ -60,6 +64,14 @@ class QuotaSnapshot(Record):
     windows: tuple[QuotaWindow, ...]
     observed_at: datetime = Field(default_factory=utc_now)
     source: str = Field(min_length=1)
+    paid: tuple[str, ...] = Field(default=(), exclude=True)
+
+    def current(self, now: datetime) -> bool:
+        """A clock behind the observation cannot establish freshness."""
+        return timedelta(0) <= now - self.observed_at <= FRESH_FOR and (
+            self.source != "usage_file"
+            or all(w.resets_at is not None and w.resets_at > now for w in self.windows)
+        )
 
     @field_validator("observed_at")
     @classmethod

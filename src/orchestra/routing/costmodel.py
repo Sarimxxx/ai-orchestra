@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from orchestra.core.models import ProviderName, QuotaSnapshot
 from orchestra.core.state import StateStore
+from orchestra.providers.registry import PROVIDER_TYPES
 
 ALPHA = 0.3
 MIN_SAMPLES = 3
@@ -48,6 +49,35 @@ class CostModel:
     def __init__(self, store: StateStore) -> None:
         self._store = store
 
+    def observe(self, before: QuotaSnapshot, after: QuotaSnapshot) -> None:
+        """Use the next ordinary observation instead of starting a CLI to measure a call."""
+        if not before.current(after.observed_at) or before.observed_at == after.observed_at:
+            return
+        provider = after.provider
+        isolated = self._store.isolated_attempts(provider, before.observed_at, after.observed_at)
+        if isolated is None or provider not in PROVIDER_TYPES:
+            return
+        mode, attempts = isolated
+        calls = [
+            a for a in attempts if PROVIDER_TYPES[provider].pool_of_model(a.model) == after.pool
+        ]
+        if not calls or any(a.outcome != "success" for a in calls):
+            return
+        models = {(a.model, a.effort) for a in calls}
+        if len(models) != 1:
+            return  # no way to price two models from a single delta
+        model, effort = models.pop()
+        delta = window_delta(before, after)
+        if delta is not None:
+            kind = mode.split(":")[0]
+            if kind in ("race", "escalate", "bench"):
+                return
+            if kind not in ("ask", "council", "review"):
+                kind = "run"
+            self._store.record_cost_sample(
+                provider, model or "", effort or "", after.pool, delta / len(calls), kind=kind
+            )
+
     def record(
         self,
         provider: ProviderName,
@@ -55,10 +85,14 @@ class CostModel:
         effort: str | None,
         before: QuotaSnapshot,
         after: QuotaSnapshot,
+        *,
+        kind: str = "run",
     ) -> float | None:
         delta = window_delta(before, after)
         if delta is not None:
-            self._store.record_cost_sample(provider, model or "", effort or "", after.pool, delta)
+            self._store.record_cost_sample(
+                provider, model or "", effort or "", after.pool, delta, kind=kind
+            )
         return delta
 
     def estimate(
@@ -68,9 +102,10 @@ class CostModel:
         effort: str | None,
         *,
         min_samples: int = MIN_SAMPLES,
+        kind: str | None = None,
     ) -> CostEstimate | None:
         """EWMA of the recorded shares; routing waits for :data:`MIN_SAMPLES` of them."""
-        samples = self._store.cost_samples(provider, model or "", effort or "")
+        samples = self._store.cost_samples(provider, model or "", effort or "", kind=kind)
         if not samples or len(samples) < min_samples:
             return None
         mean = samples[0]

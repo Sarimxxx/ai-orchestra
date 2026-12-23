@@ -309,7 +309,7 @@ def test_declined_confirmation_stops_before_editing(tmp_path: Path, repo: Path) 
 
 
 def test_resume_continues_after_a_quota_stop(tmp_path: Path, repo: Path) -> None:
-    report, store = run(tmp_path, repo, "auto", worker="quota")
+    report, store = run(tmp_path, repo, "auto", worker="quota-on-turn")
     assert report.status == "failed"
     assert [s.status for s in report.steps] == ["done", "failed"]
     run_id = report.run_id or 0
@@ -631,7 +631,9 @@ def test_a_note_before_a_repair_round_reaches_the_worker(tmp_path: Path, repo: P
 
 
 def test_resume_does_not_ask_again_for_an_approved_plan(tmp_path: Path, repo: Path) -> None:
-    report, store, shown, _ = gated(tmp_path, repo, [PlanDecision("approve")], worker="quota")
+    report, store, shown, _ = gated(
+        tmp_path, repo, [PlanDecision("approve")], worker="quota-on-turn"
+    )
     assert report.status == "failed" and shown == ["agy plan"]
     providers = {"codex": make(Codex, "solve"), "antigravity": make(Antigravity)}
 

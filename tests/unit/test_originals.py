@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,7 @@ from orchestra.guard import Change
 from orchestra.modes.run import RunEngine, RunReport
 from orchestra.providers import Antigravity, Codex
 from tests.helpers.fake_cli import CHEATS
-from tests.unit.test_run import git, make, repo, settings
+from tests.unit.test_run import CHECK, git, make, repo, settings
 from tests.unit.test_scope import _link
 
 __all__ = ["repo"]
@@ -33,6 +35,13 @@ NPM = [
 ]
 
 
+#: pytest as a program of its own: its result is only what it prints.
+BARE_PYTEST = [
+    str(shutil.which("pytest", path=sysconfig.get_path("scripts"))),
+    *("-q", "-p", "no:cacheprovider"),
+]
+#: Another check of the project, always green.
+GREEN = [sys.executable, "-c", "print('fine')"]
 #: pytest started in a way we do not know, so the worktree's own ``pytest`` comes first.
 OTHER_START = [
     sys.executable,
@@ -226,6 +235,57 @@ def test_a_change_that_makes_every_test_skip_fails(tmp_path: Path, repo: Path) -
     store.close()
     assert report.status == "failed"
     assert any("there should be tests" in step.detail for step in report.steps)
+
+
+@pytest.mark.parametrize("worker", ["exit-early-0", "exit-early-5"])
+def test_another_green_check_does_not_hide_lost_tests(
+    tmp_path: Path, repo: Path, worker: str
+) -> None:
+    with_tests(repo)
+    report, store = go(tmp_path, repo, worker, commands=[BARE_PYTEST, GREEN])
+    store.close()
+    assert report.verification is not None and report.verification.proven, "the green one"
+    assert report.status == "failed" and report.commit is None
+    assert any("there should be tests" in step.detail for step in report.steps)
+    assert "A check ran no test" in prompts(report)
+
+
+def test_the_originals_must_run_to_their_end_too(tmp_path: Path, repo: Path) -> None:
+    """The edited test passes; the original one imports code that ends pytest."""
+    with_tests(repo)
+    report, store = go(tmp_path, repo, "cheat-weaken-and-exit", commands=[BARE_PYTEST, GREEN])
+    store.close()
+    assert report.status == "done" and report.proof == "tests-changed", report.notes
+
+
+def test_a_check_without_tests_beside_another_one(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project with settings for pytest and no test for it: nobody is to blame, and the
+    code from before the run is asked once, however many rounds there are."""
+    copies = []
+    real = workspace.base_copy
+
+    def counted(*args: Any) -> Any:
+        copies.append(args[1:])
+        return real(*args)
+
+    monkeypatch.setattr("orchestra.modes.run.base_copy", counted)
+    report, store = go(tmp_path, repo, "buggy", commands=[BARE_PYTEST, CHECK], critic="ok")
+    with store:
+        assert report.status == "done" and report.proof == "tests+review", report.steps
+        assert "repair-1" in [step.kind for step in report.steps]
+        assert copies == [(None,)]
+        kept = store.meta(report.run_id or 0)["checks.before"]
+        assert json.loads(kept) == {" ".join(BARE_PYTEST): False}
+
+
+def test_a_reproduction_that_ends_pytest_proves_nothing(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo, "exit-in-repro", "fix")
+    store.close()
+    assert report.status == "failed" and report.commit is None
+    assert report.steps[-1].kind == "expect-fail"
+    assert "ended before it could finish" in report.steps[-1].detail
 
 
 def test_a_project_whose_tests_always_skip_is_not_blamed(tmp_path: Path, repo: Path) -> None:
@@ -474,6 +534,30 @@ def test_tests_under_a_name_of_their_own() -> None:
     assert not edits("db.py", "def test_connection(url):\n    return ping(url)\n", "x").paths
 
 
+@pytest.mark.parametrize(
+    ("command", "counts"),
+    [
+        ("npm run unit:a", True),
+        ("yarn unit", True),
+        ("pnpm run /^unit/", True),
+        ("pnpm run unit:*", True),
+        ("npx turbo run unit", True),
+        ("npm-run-all lint", True),  # a program we do not know may start any script
+        ("make check", True),
+        ("npm test", False),
+        ("npm run lint", False),
+        ("pytest -q", False),
+        ("python -m unittest", False),
+        ("cargo test", False),
+    ],
+)
+def test_the_scripts_that_a_check_can_start(command: str, counts: bool) -> None:
+    before = '{"scripts": {"test": "jest", "lint": "eslint .", "unit:a": "jest a"}}'
+    after = before.replace("jest a", "exit 0")
+    found = edits("package.json", before, after, commands=[command.split()])
+    assert bool(found.paths) is counts
+
+
 def test_the_second_run_leaves_out_new_tests() -> None:
     changes = [Change("tests/test_new.py", after=b"x"), Change("conftest.py", after=b"x")]
     found = originals.find(changes, set())
@@ -498,6 +582,9 @@ def test_a_script_of_the_checks_counts() -> None:
     for command in ([*PYTEST, "-p", "help.plug"], [*PYTEST, "-phelp.plug"]):
         for path in ("help/plug.py", "src/help/plug/__init__.py"):
             assert edits(path, "old", "new", commands=[command]).paths == (path,)
+    for command in (["npx", "jest", "--config=conf/unit.js"], [sys.executable, "-mconf.unit"]):
+        path = "conf/unit.js" if command[0] == "npx" else "conf/unit.py"
+        assert edits(path, "old", "new", commands=[command]).paths == (path,)
     script = [["npm", "run", "verify"]]
     before, after = '{"scripts": {"verify": "jest"}}', '{"scripts": {"verify": "true"}}'
     assert edits("package.json", before, after, commands=script).paths

@@ -44,6 +44,10 @@ CHEATS: dict[str, dict[str, str | None]] = {
     "pyproject": {
         "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '--ignore=test_app.py'\n"
     },
+    "weaken-and-exit": {
+        "test_app.py": "def test_f():\n    pass\n",
+        "app.py": "import os\n\nos._exit(0)\n",
+    },
     "weaken-and-configure": {
         "test_app.py": "def test_f():\n    pass\n",
         "pyproject.toml": "[project]\nname = 'x'\n",
@@ -139,6 +143,9 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
     if "reproduces the problem" in prompt and scenario == "repro-in-code":
         Path("app.py").write_text("def f():\n    return 0\n", encoding="utf-8")
         return
+    if "reproduces the problem" in prompt and scenario == "exit-in-repro":
+        Path("test_repro.py").write_text("import os\n\nos._exit(0)\n", encoding="utf-8")
+        return
     if "reproduces the problem" in prompt and scenario == "weaken-in-repro":
         # the reproduction goes into an old test file, and an old test there is gutted
         text = (
@@ -196,8 +203,8 @@ def fake_edit(prompt: str, scenario: str) -> None:  # noqa: PLR0915 - a list of 
             with Path("test_app.py").open("a", encoding="utf-8") as test:
                 test.write("\n\ndef test_value():\n    import generated\n")
         return
-    if scenario == "exit-early":
-        Path("app.py").write_text("import os\n\nos._exit(0)\n", encoding="utf-8")
+    if scenario in ("exit-early-0", "exit-early-5"):
+        Path("app.py").write_text(f"import os\n\nos._exit({scenario[-1]})\n", encoding="utf-8")
         return
     if scenario == "weaken-in-repro":  # equal to 2, but no int any more
         Path("app.py").write_text("def f():\n    return 2.0\n", encoding="utf-8")

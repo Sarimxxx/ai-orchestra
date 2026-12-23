@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import iniconfig
@@ -14,6 +16,13 @@ from orchestra import pytest_run
 from orchestra.workspace import VerifyResult, verify
 
 PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+
+
+def tool(name: str) -> str:
+    """A program that was installed next to this Python."""
+    found = shutil.which(name, path=sysconfig.get_path("scripts"))
+    assert found, name
+    return found
 
 
 def check(root: Path, command: list[str] | None = None, **files: str) -> VerifyResult:
@@ -125,9 +134,49 @@ def test_a_python_without_pytest_is_named(tmp_path: Path) -> None:
     assert found.broken and "pytest is not installed" in found.broken
 
 
-def test_which_commands_are_wrapped() -> None:
-    assert pytest_run.wraps(["python", "-X", "dev", "-m", "pytest", "-q"])
-    for other in (["pytest"], ["python", "-m", "unittest"], ["python", "-c", "x", "-m", "pytest"]):
-        assert not pytest_run.wraps(other)
-    assert not pytest_run.wraps(["python", "-m", "pytest"][:2])
+@pytest.mark.parametrize("start", ["coverage", "python -m coverage", "pytest", "attached", "-X"])
+def test_other_ways_to_start_pytest(tmp_path: Path, start: str) -> None:
+    options = ["-q", "-p", "no:cacheprovider"]
+    command = {
+        "coverage": [tool("coverage"), "run", "-m", "pytest"],
+        "python -m coverage": [sys.executable, "-m", "coverage", "run", "-m", "pytest"],
+        "pytest": [tool("pytest")],
+        "attached": [sys.executable, "-mpytest"],
+        "-X": [sys.executable, "-X", "dev", "-W", "default", "-m", "pytest"],
+    }[start]
+    found = check(tmp_path, [*command, *options], test_a="def test_a():\n    pass\n")
+    assert found.proven and found.tested, found.log
+
+
+@pytest.mark.parametrize(
+    ("command", "wrapped"),
+    [
+        ("python -m pytest", True),
+        ("python -m pytest -m slow", True),
+        ("python -mpytest -q", True),
+        ("/usr/bin/python3.11 -X dev -W error -B -m pytest -q", True),
+        ("py -3.11 -m pytest", True),
+        ("pytest -q", False),
+        ("python -m unittest", False),
+        ("python -m", False),
+        ("python -c x -m pytest", False),
+        ("python tools/run.py -m pytest", False),
+        ("coverage run -m pytest", False),
+        ("python -m coverage run -m pytest", False),
+        ("uv run python -m pytest", False),
+        ("docker run app python -m pytest", False),
+    ],
+)
+def test_which_commands_are_wrapped(command: str, wrapped: bool) -> None:
+    assert pytest_run.wraps(command.split()) is wrapped
+
+
+def test_the_options_of_python_and_pytest_stay_apart(tmp_path: Path) -> None:
+    for start in (["py", "-X", "dev", "-m", "pytest"], ["py", "-X", "dev", "-mpytest"]):
+        found = pytest_run.wrap([*start, "-m", "slow"], tmp_path / "r.json", (), tmp_path)
+        assert found[:3] == ("py", "-X", "dev") and found[-2:] == ("-m", "slow")
+    assert pytest_run.module(["python", "-m", "unittest", "-q"]) == "unittest"
+
+
+def test_no_result_is_not_an_empty_one() -> None:
     assert pytest_run.read(Path("no such file")) is None

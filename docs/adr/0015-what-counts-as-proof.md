@@ -52,7 +52,8 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
 - It is neither a pass nor a failure: no repair rounds, no "checks passed".
 - It is a failure when there should be a test: the same checks ran a test, green or red, on
   the code from before the run, or the mode has a `tests` or `expect-fail` step. Otherwise
-  deleting or skipping the tests would be the cheapest way out of a red run.
+  deleting or skipping the tests would be the cheapest way out of a red run. This is asked for
+  every check that ran no test, so another green check does not hide it.
 - The verification commands found before the first edit are stored and always run. An edit
   can add a check; removing `pyproject.toml` or `package.json` does not remove one. A task
   that drops a whole toolchain on purpose needs `[verify] commands`.
@@ -60,6 +61,8 @@ Runs that failed, were cancelled or wrote nothing (`plan`, `research`) have no `
   command at all.
 
 ### The reproduction is locked
+- It has to fail in a run of the tests that came to its end: code that ends pytest with exit
+  code 0 or 5 reproduces nothing.
 - The test that a `repro` step wrote is put back before every check, so the fix cannot weaken
   it. Whatever else that step changed is undone: the test must fail with the code as it was.
 - Test files are told apart by path (`scope.py`). With an unusual name, a new file is locked
@@ -74,9 +77,9 @@ imports instead of pytest.
 - `originals.py` finds such edits by path and content: changed older tests; new or changed files
   that only steer a runner (`conftest.py`, `pytest.ini`, `jest.config.*`, `Makefile`, `.npmrc` …);
   build files that run the tests (`pom.xml`, Gradle, `*.csproj`); the test sections of
-  `package.json` (the scripts that the checks reach), `pyproject.toml`, `setup.cfg`,
-  `Cargo.toml` and `deno.json`; scripts that a check command names; new top-level modules named like the runner
-  or a standard module.
+  `package.json` (the scripts that the checks can start; all of them if a check is a program
+  that may start any), `pyproject.toml`, `setup.cfg`, `Cargo.toml` and `deno.json`; scripts
+  that a check command names; new top-level modules named like the runner or a standard module.
 - If there is one and the checks are green, they run once more in a clean worktree: the new
   code with the tests and settings from before the run, plus the locked reproduction. New
   tests stay out, because they may need the new settings. A reproduction in an older test file
@@ -93,8 +96,9 @@ imports instead of pytest.
 - `python -m pytest` starts through `pytest_run.py`: the real pytest is imported before the
   project is importable, and a plugin counts the passed tests into a file outside the
   worktree. A `pytest.py` of the project, a printed "1 passed" and an early `os._exit(0)` all
-  end without a proof. For unittest, Go, Cargo and pytest started in another way, the output has
-  to show a test that ran.
+  end without a proof. pytest started in another way (`pytest`, `uv run pytest`, `coverage run
+  -m pytest`) keeps its own command. There, and for unittest, Go and Cargo, the output has to
+  show a test that ran: the project could print that too, so `python -m pytest` proves more.
 - Files that git ignores can make checks pass too. If the worktree has any before the checks,
   apart from caches and reports (`__pycache__`, `coverage`, `*.log` …), the exact content to commit
   is checked in a clean worktree. If that fails, the checks do not count at all.
@@ -136,14 +140,18 @@ a user without a second vendor must still be able to work. What changes is what 
 - `tests` means "the tests that exist passed", not "the tests are good". Tests that the run
   adds are the agent's own: only the critic and a person judge them.
 - A helper outside the test folders that old tests import is code too, unless a check names it.
+  So is a script or a settings file that only an npm script or a Makefile names
+  (`"test": "node tools/run.js"`).
+- The step that proves a reproduction sees that the checks fail, not which test failed. Where
+  they were red already, the new test may reproduce nothing.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
   of them starts no second run. Neither does a new test file that patches the code for others.
 - An old build file (`pom.xml`, Gradle, `*.csproj`) may not build the new code, for example
   after a new dependency. An honest change then gets `tests-changed` and a person has to look.
 - The clean worktree has no `node_modules` or `.env`, so where the checks need them, the tests
   do not count if an agent installed them, and an edit of an old test gives `tests-changed`
-  even if the originals would pass. The project profile
-  (phase 17, step 4) has to prepare that worktree too.
+  even if the originals would pass. The project profile (phase 17, step 4) has to prepare that
+  worktree too.
 - A file that the code needs, git ignores and only the checks themselves write goes unnoticed.
 - If a code change makes only some of the tests skip, nothing notices.
 - Code can ask whether it is being tested (an environment variable, `sys.modules`) and answer

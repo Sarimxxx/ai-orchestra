@@ -13,9 +13,10 @@ pytest's place, a printed summary, an early exit.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 
 #: Starts :data:`_LAUNCH` from its file. As ``-c`` and not as a script: a process that the
 #: tests spawn runs the main script again. The current folder leaves the path first of all.
@@ -90,12 +91,41 @@ class Counted:
     plugins: tuple[str, ...] = ()
 
 
+#: ``python3.11``, ``pypy3``, and the ``py`` launcher of Windows.
+_PYTHON = re.compile(r"(python|pypy)[\w.]*|py", re.IGNORECASE)
+
+
+def _split(command: Sequence[str]) -> tuple[Sequence[str], str, Sequence[str]]:
+    """The three parts of ``<python> [options] -m MODULE …``: the start, the module and its
+    arguments. Any other command has no module.
+
+    Only Python itself may come first: ``coverage run -m pytest`` takes other options, and
+    ``docker`` or ``uv run`` may run the tests where the files of this module are not."""
+    value = False  # of the option before
+    for at, part in enumerate(command):
+        if at == 0:
+            if not _PYTHON.fullmatch(PurePath(part).stem):
+                break
+        elif value:
+            value = False
+        elif part.startswith("-m"):
+            rest = [part[2:], *command[at + 1 :]] if part != "-m" else command[at + 1 :]
+            return command[:at], "".join(rest[:1]), rest[1:]
+        elif re.match(r"-[^c\s-]", part):
+            value = part in ("-X", "-W")
+        else:  # a script, or code
+            break
+    return command, "", ()
+
+
+def module(command: Sequence[str]) -> str:
+    """``MODULE`` if ``command`` is ``<python> [options] -m MODULE …``, else nothing."""
+    return _split(command)[1]
+
+
 def wraps(command: Sequence[str]) -> bool:
-    """Whether ``command`` is ``<python> [options] -m pytest …``."""
-    if "-m" not in command[1:-1]:
-        return False
-    at = command.index("-m")
-    return command[at + 1] == "pytest" and "-c" not in command[1:at]
+    """Whether :func:`wrap` can start this command."""
+    return module(command) == "pytest"
 
 
 def wrap(argv: Sequence[str], result: Path, roots: Sequence[Path], work: Path) -> tuple[str, ...]:
@@ -109,9 +139,9 @@ def wrap(argv: Sequence[str], result: Path, roots: Sequence[Path], work: Path) -
     # the order of ``python -m pytest`` there: the current folder, then PYTHONPATH
     folders = {"roots": [str(root) for root in roots], "work": [str(work), str(work / "src")]}
     settings.write_text(json.dumps({"result": str(result), **folders}), encoding="utf-8")
-    at = list(argv).index("-m")
+    start, _, arguments = _split(argv)
     options = ("-E", "-B", "-X", "utf8", "-X", f"pycache_prefix={result.parent}")
-    return (*argv[:at], *options, "-c", _START, str(launcher), str(settings), *argv[at + 2 :])
+    return (*start, *options, "-c", _START, str(launcher), str(settings), *arguments)
 
 
 def read(result: Path) -> Counted | None:

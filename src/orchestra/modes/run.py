@@ -104,8 +104,9 @@ WORK_STEPS = frozenset({"implement", "repro", "tests", "docs"})
 #: Steps after which a test must exist: "no tests ran" is then a failure of the worker.
 TEST_STEPS = frozenset({"tests", "expect-fail"})
 TESTS_MISSING = (
-    "No test ran, although this project or this task has tests: they were removed, renamed "
-    "or cannot be collected. Restore them so that the verification command runs them."
+    "A check ran no test, although this project or this task has tests for it: they were "
+    "removed, renamed, skipped or cannot be collected, or the code ends the test runner before "
+    "it is done. Repair that, so that the verification command runs them."
 )
 ORIGINALS_FAIL = (
     "The checks pass only because this change edits tests, or settings of the test runner, that "
@@ -236,6 +237,8 @@ class _Context:
     original: VerifyResult | None = None
     #: Files git does not record without which the checks do not pass.
     leans_on: tuple[str, ...] = ()
+    #: Whether a check ran tests before the change. That never changes, so it is asked once.
+    ran_before: dict[str, bool] = field(default_factory=dict)
     #: The checks fail without the change too (documentation cannot repair that).
     failed_before: bool = False
     #: The reproduction test, once it is written.
@@ -515,6 +518,7 @@ class RunEngine:
                 if "checks" in meta
                 else await self._commands(ctx.workspace.repo, ctx.workspace.repo)
             )
+            ctx.ran_before = json.loads(meta.get("checks.before", "{}"))
         if "repro.lock" in meta:
             stored = json.loads(meta["repro.lock"])
             ctx.lock = _Lock(stored["tree"], tuple(stored["files"]), tuple(stored["loose"]))
@@ -936,16 +940,7 @@ class RunEngine:
                 "[verify] commands"
             )
         if kind == "expect-fail":
-            if result.skipped:
-                return False, "no verification command; cannot prove the reproduction"
-            if result.no_tests:
-                return False, "no test ran, so nothing was reproduced"
-            return (
-                not result.passed,
-                "reproduction test fails as expected"
-                if not result.passed
-                else "the new test passes — the bug was NOT reproduced",
-            )
+            return self._reproduced(ctx, result)
         if kind == "baseline" and not result.skipped and not result.proven:
             if result.nothing_ran:
                 return False, "no test ran; refactoring needs tests that pass before it"
@@ -953,12 +948,26 @@ class RunEngine:
         # a failed `verify` is not fatal: the repair loop gets the log
         return True if kind == "verify" else result.passed, self._checks_detail(ctx, result)
 
+    def _reproduced(self, ctx: _Context, result: VerifyResult) -> tuple[bool, str]:
+        """Whether the new test fails with the code as it was."""
+        if result.skipped:
+            return False, "no verification command; cannot prove the reproduction"
+        if result.no_tests:
+            return False, "no test ran, so nothing was reproduced"
+        if result.cut_short:
+            return False, "pytest was ended before it could finish, so nothing was reproduced"
+        if result.passed:
+            return False, "the new test passes — the bug was NOT reproduced"
+        self._remember(ctx, result.commands[-1], ran=True)  # from now on it has a test to run
+        return True, "reproduction test fails as expected"
+
     @staticmethod
     def _checks_detail(  # noqa: PLR0911 - one return per outcome
         ctx: _Context, result: VerifyResult
     ) -> str:
         if ctx.tests_missing:
-            return "FAILED: no test ran, although there should be tests"
+            missing = " && ".join(result.empty)
+            return f"FAILED: no test ran, although there should be tests: {missing}"
         if result.skipped:
             return "skipped (no commands)"
         if result.nothing_ran:
@@ -994,14 +1003,11 @@ class RunEngine:
                 break
         ctx.verification, ctx.verified_at = result, ctx.edits
         ctx.tests_missing = kind == "verify" and (
-            result.nothing_ran
-            and (
-                not TEST_STEPS.isdisjoint(ctx.mode.steps)
-                or await self._had_tests(ctx, workspace, commands)
-            )
+            (result.nothing_ran and not TEST_STEPS.isdisjoint(ctx.mode.steps))
+            or await self._lost_tests(ctx, workspace, result, commands)
         )
         ctx.changed_tests, ctx.leans_on, ctx.original = (), (), None
-        if kind == "verify" and result.proven:
+        if kind == "verify" and result.proven and not ctx.tests_missing:
             await self._check_originals(ctx, workspace, result, commands, hidden)
         ctx.failed_before = False
         if kind == "verify" and ctx.checks_failed and scope.of_steps(ctx.mode.steps) == {"docs"}:
@@ -1037,7 +1043,8 @@ class RunEngine:
             self._say(ctx, f"    tests or their settings changed ({shown}): running the originals")
             old = await mixed_tree(workspace, tree, edits.put_back)
             again = await self._verify_copy(workspace, old, ctx.checks)
-            if again.proven:
+            lost = await self._lost_tests(ctx, workspace, again, ctx.checks)
+            if again.proven and not lost:
                 continue
             # Only a project that had no tests yet has no originals to compare with. Its first
             # tests count if the runner shows that it ran some: "exit 0" does not.
@@ -1054,19 +1061,44 @@ class RunEngine:
         extra = [path for path in hidden if originals.matters(path)]
         if extra:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
-            if not (await self._verify_copy(workspace, tree, commands)).proven:
+            exact = await self._verify_copy(workspace, tree, commands)
+            if not exact.proven or await self._lost_tests(ctx, workspace, exact, commands):
                 ctx.leans_on = tuple(extra)
+
+    async def _lost_tests(
+        self,
+        ctx: _Context,
+        workspace: Workspace,
+        result: VerifyResult,
+        commands: list[list[str]],
+    ) -> bool:
+        """Whether a check that ran no test in ``result`` ran some before the change. Another
+        green check must not hide that. A red result needs no such question."""
+        if not (result.proven or result.nothing_ran):
+            return False
+        silent = [command for command in commands if " ".join(command) in result.empty]
+        return await self._had_tests(ctx, workspace, silent)
 
     async def _had_tests(
         self, ctx: _Context, workspace: Workspace, commands: list[list[str]]
     ) -> bool:
-        """Whether the checks ran any test before the change, green or red. Of ``commands``,
-        the checks of now, pytest could have found tests even if nothing asked for it."""
-        checks = ctx.checks or [command for command in commands if is_pytest(command)]
-        if not checks:
-            return False
-        result = await self._verify_copy(workspace, None, checks)
-        return not (result.nothing_ran or result.broken)
+        """Whether one of ``commands`` ran a test before the change, green or red. A check that
+        came with the change counts only if it is pytest: that could have found tests even if
+        nothing asked for it."""
+        for command in commands:
+            if command not in ctx.checks and not is_pytest(command):
+                continue
+            name = " ".join(command)
+            if name not in ctx.ran_before:
+                found = await self._verify_copy(workspace, None, [command])
+                self._remember(ctx, name, ran=not (found.nothing_ran or found.broken))
+            if ctx.ran_before[name]:
+                return True
+        return False
+
+    def _remember(self, ctx: _Context, command: str, *, ran: bool) -> None:
+        ctx.ran_before[command] = ran
+        self.store.set_meta(ctx.run_id, "checks.before", json.dumps(ctx.ran_before))
 
     async def _verify_copy(
         self, workspace: Workspace, tree: str | None, commands: list[list[str]]

@@ -605,6 +605,9 @@ class VerifyResult:
     tested: tuple[str, ...] = ()
     #: Modules that pytest loads as plugins (``pytest_run.Counted``).
     plugins: tuple[str, ...] = ()
+    #: The code ended pytest with an exit code that claims all was well, or that there were no
+    #: tests: a failure, but not one that a test found.
+    cut_short: bool = False
 
     @property
     def skipped(self) -> bool:
@@ -878,7 +881,8 @@ async def verify(
 
 def is_pytest(command: Sequence[str]) -> bool:
     """pytest or unittest: they need no settings in the project to find tests."""
-    return any(Path(part).stem.lower() in ("pytest", "unittest") for part in command)
+    names = (Path(part.removeprefix("-m")).stem.lower() for part in command)
+    return any(name in ("pytest", "unittest") for name in names)
 
 
 def shows_tests(  # noqa: PLR0911 - one return per tool
@@ -962,7 +966,7 @@ async def _run_checks(
             why = f"exit {result.returncode} is no result"
             log_parts.append(f"[pytest was ended before it could finish: {why}]")
             log = _tail("\n".join(log_parts))
-            return VerifyResult(False, log, tuple(shown), 1, tuple(empty))
+            return VerifyResult(False, log, tuple(shown), 1, tuple(empty), cut_short=True)
         if found is not None:
             plugins.update(found.plugins)
             ran = found.passed > 0

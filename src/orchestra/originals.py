@@ -46,7 +46,11 @@ _SETTINGS = frozenset(
 )
 #: The same for a check that runs one of these tools, or one we do not know: it may call them.
 _TASK_FILES = frozenset({"gnumakefile", "justfile", "makefile", "noxfile.py"})
-_CLOSED_TOOLS = frozenset({"cargo", "dotnet", "go", "gradle", "mvn"})
+_CLOSED_TOOLS = frozenset({"cargo", "dotnet", "go", "gradle", "mvn", "pytest"})
+#: Package managers: what follows names the scripts to start.
+_MANAGERS = frozenset({"bun", "npm", "pnpm", "yarn"})
+#: What may stand for several scripts: ``unit:*``, ``{a,b}``, and ``/^unit/`` for pnpm.
+_PATTERN = re.compile(r"[*?{\[(]|/\S+/")
 _SETTINGS_NAME = re.compile(
     r"(ava|babel|cypress|jest|karma|mocha|playwright|vite|vitest)[\w.-]*\.(config|conf|setup|workspace)\.\w+"
     r"|(ava|cypress|jest|karma|playwright|vitest)\.(config|conf|setup|workspace)[\w.-]*"
@@ -147,7 +151,7 @@ def find(
         test = scope.is_test(path) or _has_tests(change)
         name = _fold(path)
         steers = (
-            _steers(change, named, test=test)
+            _steers(change, commands, test=test)
             or (tasks and name.rsplit("/", 1)[-1] in _TASK_FILES)
             # at the root it is no part of a package, but pytest imports it before the tests
             or (name == "__init__.py" and _filled(change))
@@ -179,9 +183,11 @@ def _named(commands: Iterable[Sequence[str]]) -> set[str]:
     named = set()
     for command in commands:
         for before, part in zip(["", *command], command, strict=False):
-            named.add(_fold(part).removeprefix("./"))
-            plugin = part[2:] if part.startswith("-p") else part if before == "-p" else ""
-            if module := _fold(part if before == "-m" else plugin).replace(".", "/"):
+            # "--config=x.js" names a file too
+            named |= {_fold(text).removeprefix("./") for text in (part, part.rpartition("=")[2])}
+            flag = part[:2] in ("-m", "-p")
+            loaded = part if before in ("-m", "-p") else part[2:] if flag else ""
+            if module := _fold(loaded).replace(".", "/"):
                 parts = module.split("/")
                 files = {f"{module}.py", f"{module}/__main__.py"}
                 # every package on the way is imported first
@@ -192,7 +198,8 @@ def _named(commands: Iterable[Sequence[str]]) -> set[str]:
 
 def _closed(command: Sequence[str]) -> bool:
     """Whether this check starts no other program that a task file could describe."""
-    return pytest_run.wraps(command) or PurePath(command[0]).stem.casefold() in _CLOSED_TOOLS
+    tool = PurePath(command[0]).stem.casefold()
+    return tool in _CLOSED_TOOLS or pytest_run.module(command) in ("pytest", "unittest")
 
 
 def shadow_modules(
@@ -234,7 +241,7 @@ def _fold(path: str) -> str:
     return path.replace("\\", "/").casefold()
 
 
-def _steers(change: Change, named: Collection[str], *, test: bool) -> bool:
+def _steers(change: Change, commands: Sequence[Sequence[str]], *, test: bool) -> bool:
     *folders, name = _fold(change.path).split("/")
     if name in _SETTINGS or _SETTINGS_NAME.fullmatch(name) or _BUILD_NAME.fullmatch(name):
         return True
@@ -246,8 +253,8 @@ def _steers(change: Change, named: Collection[str], *, test: bool) -> bool:
     if read is None:
         return False
     try:
-        return bool(change.unread) or read(_text(change.before), named) != read(
-            _text(change.after), named
+        return bool(change.unread) or read(_text(change.before), commands) != read(
+            _text(change.after), commands
         )
     except (ValueError, TypeError, AttributeError, RecursionError, configparser.Error):
         return True  # cannot tell
@@ -262,63 +269,70 @@ def _text(content: bytes | None) -> str:
 
 
 # Files with much more in them than test settings: only the part a test runner reads counts.
-def _package_json(text: str, named: Collection[str]) -> Any:
+def _package_json(text: str, commands: Sequence[Sequence[str]]) -> Any:
     data = json.loads(text or "{}")
     keys = ("ava", "babel", "c8", "imports", "jest", "mocha", "nyc", "vitest")
-    return [_test_scripts(data.get("scripts"), named), *(data.get(key) for key in keys)]
+    return [_test_scripts(data.get("scripts"), commands), *(data.get(key) for key in keys)]
 
 
-def _test_scripts(scripts: Any, named: Collection[str]) -> Any:
-    """The scripts that the checks start, and all that these mention, over and over."""
+def _test_scripts(scripts: Any, commands: Sequence[Sequence[str]]) -> Any:
+    """The scripts that the checks can start, and all that these can start in turn."""
     if not isinstance(scripts, dict):
         return scripts
-    lifecycle = ("test", "pretest", "posttest")
-    used = {name for name in scripts if name.startswith(lifecycle) or name.casefold() in named}
+    used = {name for name in scripts if name.startswith(("test", "pretest", "posttest"))}
+    for command in commands:
+        if PurePath(command[0]).stem.casefold() in _MANAGERS:
+            used |= _mentioned(" ".join(command[1:]), scripts)
+        elif not _closed(command):
+            return scripts  # make, npx, a program of the project: any script may be theirs
     todo = list(used)
     while todo:
         user = todo.pop()
-        text = str(scripts[user])
-        if re.search(r"[*?{\[(]|/\S+/", text):  # a pattern may mean any script
-            return scripts
-        for name in scripts:
-            # npm runs "prebuild" and "postbuild" around "build" by itself; a runner may take
-            # "unit" for every "unit:…"
-            around = name in (f"pre{user}", f"post{user}")
-            if name not in used and (around or name.split(":")[0] in text):
-                used.add(name)
-                todo.append(name)
+        # npm runs "prebuild" and "postbuild" around "build" by itself
+        around = {f"pre{user}", f"post{user}"} & scripts.keys()
+        found = (_mentioned(str(scripts[user]), scripts) | around) - used
+        used |= found
+        todo += found
     return {name: scripts[name] for name in used}
+
+
+def _mentioned(text: str, scripts: Collection[str]) -> set[str]:
+    """The scripts that ``text`` can start. A pattern may mean any of them, and a runner may
+    take "unit" for every "unit:…"."""
+    if _PATTERN.search(text):
+        return set(scripts)
+    return {name for name in scripts if name.split(":")[0] in text}
 
 
 #: Text in quotes, or a comment, or a comma before a closing bracket.
 _JSONC = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/|,(?=\s*[}\]])')
 
 
-def _deno_json(text: str, _named: Collection[str]) -> Any:
+def _deno_json(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     plain = _JSONC.sub(lambda match: match[1] or "", text)
     # once more: a comment could stand between the comma and the bracket
     data = json.loads(_JSONC.sub(lambda match: match[1] or "", plain).strip() or "{}")
     return [data.get("tasks"), data.get("test")]
 
 
-def _pyproject(text: str, _named: Collection[str]) -> Any:
+def _pyproject(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     return tomllib.loads(text).get("tool", {}).get("pytest")
 
 
-def _cargo(text: str, _named: Collection[str]) -> Any:
+def _cargo(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     data = tomllib.loads(text)
     package = data.get("package", {})
     keys = ("test", "lib", "bin", "workspace")
     return [package.get("autotests"), package.get("build"), *(data.get(key) for key in keys)]
 
 
-def _setup_cfg(text: str, _named: Collection[str]) -> Any:
+def _setup_cfg(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     parser = configparser.RawConfigParser()
     parser.read_string(text)
     return dict(parser["tool:pytest"]) if parser.has_section("tool:pytest") else None
 
 
-_MIXED: dict[str, Callable[[str, Collection[str]], Any]] = {
+_MIXED: dict[str, Callable[[str, Sequence[Sequence[str]]], Any]] = {
     "cargo.toml": _cargo,
     "deno.json": _deno_json,
     "deno.jsonc": _deno_json,

@@ -198,7 +198,7 @@ def test_code_that_ends_the_runner_is_not_a_pass(tmp_path: Path, repo: Path) -> 
     test = "import app\n\ndef test_f():\n    assert app.f() == 2\n"
     python_project(repo, test_app=test)
     pytest_cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
-    report, store = go(tmp_path, repo, worker="exit-early", commands=[pytest_cmd], handoff=False)
+    report, store = go(tmp_path, repo, worker="exit-early-0", commands=[pytest_cmd], handoff=False)
     store.close()
     assert report.status == "failed" and report.commit is None
     assert report.verification is not None

@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
   file, not read from its output. unittest, Go and Cargo have to show a test that ran: exit
   code 0 from ignored tests only does not count. Neither does Maven with skipped tests. Commands
   with another program (`pytest`, `coverage run -m pytest`, `uv run pytest`) run as they are.
+- Tasks that a project defines for itself (`hatch run test`, `poe test`, `tox`, `make`) count as
+  settings of the runner: an edit of them starts the second run with the originals.
 - A check that runs no test any more fails the run even if another check is green. A
   reproduction that ends pytest early reproduces nothing. `refactor` needs at least one test
   that ran before it starts.

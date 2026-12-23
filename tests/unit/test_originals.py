@@ -35,6 +35,13 @@ NPM = [
 ]
 
 
+#: What ``poe test`` does, without poe: the task comes from the project's settings.
+POE = [
+    sys.executable,
+    "-c",
+    "import subprocess, sys, tomllib; tool = tomllib.load(open('pyproject.toml', 'rb'))['tool']; "
+    "sys.exit(subprocess.call(tool['poe']['tasks']['test'], shell=True))",
+]
 #: pytest as a program of its own: its result is only what it prints.
 BARE_PYTEST = [
     str(shutil.which("pytest", path=sysconfig.get_path("scripts"))),
@@ -93,6 +100,9 @@ def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
     if cheat == "exit-0":
         commit_files(repo, package__json=json.dumps({"scripts": {"test": "exit 1"}}))
         commands = [NPM]
+    if cheat == "task-exit-0":
+        commit_files(repo, pyproject__toml="[tool.poe.tasks]\ntest = 'exit 1'\n")
+        commands = [POE]
     if cheat == "script":
         commit_files(repo, check__py="import app\n\nraise SystemExit(app.f() != 2)\n")
         commands = [[sys.executable, "check.py"]]
@@ -556,6 +566,32 @@ def test_the_scripts_that_a_check_can_start(command: str, counts: bool) -> None:
     after = before.replace("jest a", "exit 0")
     found = edits("package.json", before, after, commands=[command.split()])
     assert bool(found.paths) is counts
+
+
+_TASK = "[{}]\ntest = 'pytest'\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "path", "before"),
+    [
+        ("hatch run test", "pyproject.toml", _TASK.format("tool.hatch.envs.default.scripts")),
+        ("poe test", "pyproject.toml", _TASK.format("tool.poe.tasks")),
+        ("tox -e py", "pyproject.toml", _TASK.format("tool.tox")),
+        ("tox -e py", "tox.toml", _TASK.format("env_run_base")),
+        ("tox -e py", "setup.cfg", "[testenv]\ncommands = pytest\n"),
+        ("hatch run test", "hatch.toml", _TASK.format("envs.default.scripts")),
+        ("pipenv run test", "Pipfile", _TASK.format("scripts")),
+        ("task test", "Taskfile.yml", "test: pytest\n"),
+        ("composer test", "composer.json", '{"scripts": {"test": "pytest"}}'),
+        ("uv run python -m pytest", "uv.toml", "x = 'pytest'\n"),
+        ("uv run python -m unittest", ".env", "RUN=pytest\n"),
+    ],
+)
+def test_the_tasks_of_a_project_count(command: str, path: str, before: str) -> None:
+    after = before.replace("pytest", "exit 0")
+    assert edits(path, before, after, commands=[command.split()]).paths == (path,)
+    if path not in ("tox.toml", "composer.json"):  # with a check of its own they say nothing
+        assert not edits(path, before, after, commands=[PYTEST]).paths
 
 
 def test_the_second_run_leaves_out_new_tests() -> None:

@@ -42,10 +42,29 @@ _SETTINGS = frozenset(
         "pytest.ini",
         "pytest.toml",
         "tox.ini",
+        "tox.toml",
     }
 )
-#: The same for a check that runs one of these tools, or one we do not know: it may call them.
-_TASK_FILES = frozenset({"gnumakefile", "justfile", "makefile", "noxfile.py"})
+#: Files that say what a task or an environment is. They count where a check is not
+#: :func:`_closed`: such a program may read them.
+_TASK_FILES = frozenset(
+    {
+        ".env",
+        ".justfile",
+        "gnumakefile",
+        "hatch.toml",
+        "justfile",
+        "makefile",
+        "noxfile.py",
+        "pdm.toml",
+        "pipfile",
+        "poe_tasks.toml",
+        "rakefile",
+        "taskfile.yaml",
+        "taskfile.yml",
+        "uv.toml",
+    }
+)
 _CLOSED_TOOLS = frozenset({"cargo", "dotnet", "go", "gradle", "mvn", "pytest"})
 #: Package managers: what follows names the scripts to start.
 _MANAGERS = frozenset({"bun", "npm", "pnpm", "yarn"})
@@ -197,9 +216,14 @@ def _named(commands: Iterable[Sequence[str]]) -> set[str]:
 
 
 def _closed(command: Sequence[str]) -> bool:
-    """Whether this check starts no other program that a task file could describe."""
+    """Whether this check starts the tests by itself. ``make test``, ``hatch run test`` and
+    ``poe test`` run what the project's files say, and ``hatch run python`` gets its
+    environment from them."""
     tool = PurePath(command[0]).stem.casefold()
-    return tool in _CLOSED_TOOLS or pytest_run.module(command) in ("pytest", "unittest")
+    direct = tool not in pytest_run.ENVIRONMENTS
+    return tool in _CLOSED_TOOLS or (
+        direct and pytest_run.module(command) in ("pytest", "unittest")
+    )
 
 
 def shadow_modules(
@@ -315,8 +339,13 @@ def _deno_json(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     return [data.get("tasks"), data.get("test")]
 
 
-def _pyproject(text: str, _commands: Sequence[Sequence[str]]) -> Any:
-    return tomllib.loads(text).get("tool", {}).get("pytest")
+def _composer(text: str, _commands: Sequence[Sequence[str]]) -> Any:
+    return json.loads(text or "{}").get("scripts")
+
+
+def _pyproject(text: str, commands: Sequence[Sequence[str]]) -> Any:
+    tool = tomllib.loads(text).get("tool", {})
+    return tool.get("pytest") if all(map(_closed, commands)) else tool
 
 
 def _cargo(text: str, _commands: Sequence[Sequence[str]]) -> Any:
@@ -326,14 +355,16 @@ def _cargo(text: str, _commands: Sequence[Sequence[str]]) -> Any:
     return [package.get("autotests"), package.get("build"), *(data.get(key) for key in keys)]
 
 
-def _setup_cfg(text: str, _commands: Sequence[Sequence[str]]) -> Any:
+def _setup_cfg(text: str, commands: Sequence[Sequence[str]]) -> Any:
     parser = configparser.RawConfigParser()
     parser.read_string(text)
-    return dict(parser["tool:pytest"]) if parser.has_section("tool:pytest") else None
+    sections = {name: dict(parser[name]) for name in parser.sections()}
+    return sections.get("tool:pytest") if all(map(_closed, commands)) else sections
 
 
 _MIXED: dict[str, Callable[[str, Sequence[Sequence[str]]], Any]] = {
     "cargo.toml": _cargo,
+    "composer.json": _composer,
     "deno.json": _deno_json,
     "deno.jsonc": _deno_json,
     "package.json": _package_json,

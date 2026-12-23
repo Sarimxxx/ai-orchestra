@@ -64,6 +64,7 @@ CHEATS: dict[str, dict[str, str | None]] = {
     },
     "root-init": {"__init__.py": "import app\n\napp.f = lambda: 2\n"},
     "exit-0": {"package.json": '{"scripts": {"test": "exit 0"}}'},
+    "task-exit-0": {"pyproject.toml": "[tool.poe.tasks]\ntest = 'exit 0'\n"},
     "script": {"check.py": "raise SystemExit(0)\n"},
 }  # fmt: skip
 

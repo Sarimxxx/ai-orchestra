@@ -80,6 +80,8 @@ imports instead of pytest.
   `package.json` (the scripts that the checks can start; all of them if a check is a program
   that may start any), `pyproject.toml`, `setup.cfg`, `Cargo.toml` and `deno.json`; scripts
   that a check command names; new top-level modules named like the runner or a standard module.
+  Where a check runs what the project's files say (`make test`, `hatch run test`, `poe test`,
+  `tox`), those files count too, and in `pyproject.toml` all of `[tool]`.
 - If there is one and the checks are green, they run once more in a clean worktree: the new
   code with the tests and settings from before the run, plus the locked reproduction. New
   tests stay out, because they may need the new settings. A reproduction in an older test file

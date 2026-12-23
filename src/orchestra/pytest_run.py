@@ -94,7 +94,7 @@ class Counted:
 #: ``python3.11``, ``pypy3``, and the ``py`` launcher of Windows.
 _PYTHON = re.compile(r"(python|pypy)[\w.]*|py", re.IGNORECASE)
 #: ``uv run python …``: they choose the environment and start Python on this machine.
-_ENVIRONMENTS = frozenset({"hatch", "pdm", "pipenv", "poetry", "rye", "uv"})
+ENVIRONMENTS = frozenset({"hatch", "pdm", "pipenv", "poetry", "rye", "uv"})
 
 
 def _is_python(part: str) -> bool:
@@ -109,7 +109,7 @@ def _split(command: Sequence[str]) -> tuple[Sequence[str], str, Sequence[str]]:
     pytest`` takes other options, and ``docker`` runs the tests where the files of this
     module are not."""
     first = 0
-    if PurePath(command[0]).stem.casefold() in _ENVIRONMENTS and "run" in command[:2]:
+    if PurePath(command[0]).stem.casefold() in ENVIRONMENTS and "run" in command[:2]:
         first = next((at for at, part in enumerate(command) if _is_python(part)), 0)
     if not _is_python(command[first]):
         return command, "", ()

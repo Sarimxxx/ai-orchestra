@@ -83,9 +83,10 @@ class Count:
     def failed(self, report):
         file = os.path.join(self.root, report.nodeid.split("::")[0])
         text = str(getattr(report, "longreprtext", ""))
-        if len(text) > 8000:
-            text = text[:2000] + " ... " + text[-6000:]
-        self.failures.setdefault(report.nodeid, [file, text if len(self.failures) < 50 else ""])
+        # nearly in full: secrets are masked before a trace is shortened for good
+        if len(text) > 200000:
+            text = text[:100000] + text[-100000:]
+        self.failures.setdefault(report.nodeid, [file, text if len(self.failures) < 100 else ""])
     def pytest_collectreport(self, report):
         if report.failed:
             self.failed(report)

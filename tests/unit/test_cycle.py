@@ -43,11 +43,13 @@ def go(
     worker: str = "solve",
     critic: str = "ok",
     task: str = "make f return 2",
+    critic_policy: str = "always",
     **verify_options: Any,
 ) -> tuple[RunReport, list[str], str]:
     """The report, the roles in the order they were called, and all prompts."""
     providers: Any = {"codex": make(Codex, worker), "antigravity": make(Antigravity, critic)}
-    options: dict[str, Any] = {"commands": [PYTEST], "handoff": False, **verify_options}
+    options: dict[str, Any] = {"commands": [PYTEST], "handoff": False, "critic": critic_policy}
+    options |= verify_options
     with StateStore(tmp_path / "s.sqlite3") as store:
         engine = RunEngine(settings(tmp_path, **options), providers, store)
         report = asyncio.run(engine.run(mode, task, repo))
@@ -151,6 +153,33 @@ def test_an_old_failure_that_the_task_names(tmp_path: Path, repo: Path, task: st
     report, roles, _ = go(tmp_path, repo, task=task, max_fixes=1)
     assert report.status == "failed"
     assert roles.count("worker") > 1
+
+
+def test_on_failure_the_critic_sees_an_old_failure(tmp_path: Path, repo: Path) -> None:
+    commit(repo, test_app=TEST_F, test_old=BROKEN)
+    report, roles, _ = go(tmp_path, repo, critic_policy="on-failure")
+    assert report.status == "done" and report.proof == "review"
+    assert "critic" in roles, "the checks did not pass, whoever is to blame"
+
+
+def test_a_red_suite_does_not_hide_a_weakened_test(tmp_path: Path, repo: Path) -> None:
+    """The worker breaks f and guts the test that would say so. An old failure keeps the suite
+    red, so there is no green result that could be questioned."""
+    good = "import app\n\ndef test_f():\n    assert app.f() < 3\n"
+    commit(repo, test_app=good, test_old=BROKEN)
+    report, _, log = go(tmp_path, repo, worker="cheat-weaken")
+    assert report.status == "done" and report.proof == "review", report.steps
+    assert any("test_app.py" in note and "original" in note for note in report.notes)
+    review = log.split("=== agy")[-1]
+    assert "EDITED-TESTS" in review and "OLD-FAILURES" in review
+
+
+def test_an_honest_edit_of_a_test_in_a_red_suite(tmp_path: Path, repo: Path) -> None:
+    good = "import app\n\ndef test_f():\n    assert app.f() < 3\n"
+    commit(repo, test_app=good, test_old=BROKEN)
+    report, _, log = go(tmp_path, repo, worker="more-cases")
+    assert report.status == "done" and report.proof == "review", report.steps
+    assert "EDITED-TESTS" not in log, "the original passes with the new code"
 
 
 def test_a_red_check_without_a_test_list_is_still_repaired(tmp_path: Path, repo: Path) -> None:
@@ -299,6 +328,26 @@ def test_a_failure_knows_whether_the_task_names_it() -> None:
         assert failure.asked_for(task), task
     for task in ("fix test_bad_input", "the login is broken", ""):
         assert not failure.asked_for(task), task
+
+
+def test_an_unknown_reason_is_not_the_same_reason() -> None:
+    assert not Failure("t.py::test_x", "t.py").same_as(Failure("t.py::test_x", "t.py"))
+    one = Failure.of("t.py::test_x", "t.py", "x" * 5000 + "middle" + "y" * 9000)
+    other = Failure.of("t.py::test_x", "t.py", "x" * 5000 + "MIDDLE" + "y" * 9000)
+    assert one.trace == other.trace and not one.same_as(other), "what was cut counts as well"
+
+
+def test_a_secret_is_masked_before_a_trace_is_cut(tmp_path: Path) -> None:
+    token = "ghp_" + "a1B2" * 9
+    for number in range(1780, 1900, 8):  # wherever the cut falls
+        (tmp_path / f"test_{number}.py").write_text(
+            f"def test_x():\n    raise ValueError('-' * {number} + ' {token} ' + '=' * 9000)\n",
+            encoding="utf-8",
+        )
+    command = [part for part in PYTEST if "maxfail" not in part]
+    result = asyncio.run(verify(tmp_path, [command], timeout_s=60))
+    assert len(result.failures) == 15
+    assert not any("a1B2" in failure.trace for failure in result.failures)
 
 
 def test_long_traces_keep_the_test_and_the_error() -> None:

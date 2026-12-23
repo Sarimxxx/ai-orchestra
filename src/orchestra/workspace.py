@@ -1049,7 +1049,7 @@ class _Runner:
         # a clean copy has another path: the same failure should read the same there
         for root in (str(self.root).replace("\\", "\\\\"), str(self.root), self.root.as_posix()):
             trace = trace.replace(root, ".")
-        return Failure(test, file, mask(trace))
+        return Failure.of(test, file, mask(trace))
 
 
 async def _without_flaky(run: _Runner) -> _Ran:

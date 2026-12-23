@@ -1392,6 +1392,9 @@ class RunEngine:
         ctx.failed_before, ctx.inherited = False, frozenset()
         if kind == "verify" and ctx.checks_failed:
             ctx.failed_before = await self._was_red_before(ctx, result)
+            if ctx.failed_before and result.explained:
+                # nor may the change have hidden a new failure: an edited test would pass
+                await self._check_originals(ctx, workspace, result, commands, hidden)
         elif kind == "baseline" and result.proven and ctx.base_check is None:
             ctx.base_check = asyncio.create_task(_known(result))  # the same code, just checked
         return result
@@ -1426,7 +1429,8 @@ class RunEngine:
         hidden: list[str],
     ) -> None:
         """Whether the green checks (``result``) owe it to edited tests or to files that
-        are not in the commit.
+        are not in the commit. Checks that are red for old reasons only are judged the same
+        way: the originals may fail for these, but for no other.
 
         A second run in a clean worktree tells: the new code with the tests and settings
         from before the run, or the exact content to commit if none of them changed."""
@@ -1450,7 +1454,9 @@ class RunEngine:
             old = await mixed_tree(workspace, tree, edits.put_back)
             again = await self._verify_copy(ctx, workspace, old, ctx.checks)
             lost = await self._lost_tests(ctx, workspace, again, ctx.checks)
-            if again.proven and not lost:
+            if not lost and (
+                again.proven or (ctx.failed_before and await self._all_old(ctx, again))
+            ):
                 continue
             # Only a project that had no tests yet has no originals to compare with. Its first
             # tests count if the runner shows that it ran some: "exit 0" does not.
@@ -1471,8 +1477,16 @@ class RunEngine:
         if extra:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
             exact = await self._verify_copy(ctx, workspace, tree, commands)
-            if not exact.proven or await self._lost_tests(ctx, workspace, exact, commands):
+            green = exact.proven or (ctx.failed_before and await self._all_old(ctx, exact))
+            if not green or await self._lost_tests(ctx, workspace, exact, commands):
                 ctx.leans_on = tuple(extra)
+
+    async def _all_old(self, ctx: _Context, result: VerifyResult) -> bool:
+        """Whether every test that fails in ``result`` failed so before the run."""
+        base = await self._base(ctx)
+        if base is None or not result.explained:
+            return False
+        return all(any(map(failure.same_as, base.failures)) for failure in result.failures)
 
     async def _lost_tests(
         self,
@@ -1558,7 +1572,7 @@ class RunEngine:
         policy = self.settings.verify.critic
         # a review of an earlier version of the code does not prove this one
         earlier, ctx.review, ctx.reviewed_at = ctx.review, None, ctx.edits
-        failed = ctx.checks_failed or bool(ctx.changed_tests)
+        failed = ctx.checks_failed or ctx.failed_before or bool(ctx.changed_tests)
         if (
             "critic" not in ctx.roles
             or policy == "never"
@@ -1685,14 +1699,14 @@ class RunEngine:
         worker = ctx.roles.get("worker")
         spec = ctx.task + (f"\n\nPlan:\n{ctx.plan.model_dump_json(indent=2)}" if ctx.plan else "")
         log = ctx.verification.log if ctx.verification else None
-        concern = None
+        concerns = []
         if ctx.changed_tests and ctx.original is not None:
             edited = data_block("EDITED-TESTS", "\n".join(ctx.changed_tests))
             originals_log = data_block("ORIGINAL-TEST-LOG", ctx.original.log)
-            concern = "\n\n".join([JUDGE_EDITS, edited, originals_log])
-        elif ctx.failed_before and ctx.verification is not None and ctx.verification.failures:
+            concerns += [JUDGE_EDITS, edited, originals_log]
+        if ctx.failed_before and ctx.verification is not None and ctx.verification.failures:
             old = data_block("OLD-FAILURES", describe(ctx.verification.failures))
-            concern = f"{JUDGE_OLD_FAILURES}\n\n{old}"
+            concerns += [JUDGE_OLD_FAILURES, old]
         return await run_review(
             self.providers,
             diff,
@@ -1700,7 +1714,7 @@ class RunEngine:
             [critic],
             spec=spec,
             test_log=log,
-            concern=concern,
+            concern="\n\n".join(concerns) or None,
             author_vendor=worker.vendor if worker else None,
             record=service.make_recorder(self.store, ctx.run_id),
         )
@@ -1918,6 +1932,11 @@ class RunEngine:
                 else "no test from before this run backs the result, only checks it set up itself"
             )
             report.notes.append(f"{why}; check every edit of {_names(ctx.changed_tests)}")
+        elif ctx.changed_tests:
+            report.notes.append(
+                "the original tests fail for new reasons, which the edited ones do not show; "
+                f"check every edit of {_names(ctx.changed_tests)}"
+            )
         if ctx.leans_on:
             report.notes.append(
                 "the checks pass only with files that are not in the commit, so they do not "

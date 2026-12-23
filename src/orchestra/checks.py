@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from typing import Any
 #: the end.
 _TRACE_HEAD, _TRACE_TAIL = 700, 1800
 _MAX_TRACES = 10
+#: What is kept of a trace at all.
+_KEPT_HEAD, _KEPT_TAIL = 2000, 6000
 #: What differs between two runs of the same failure: addresses, durations, pytest's folders.
 _NOISE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b\d+(\.\d+)? ?m?s\b|\bpytest-\d+\b|\bpopen-gw\d+\b")
 
@@ -50,11 +53,22 @@ class Failure:
     #: Its file, relative to the project, with ``/``.
     file: str
     trace: str = ""
+    #: A digest of the whole trace without what differs from run to run; empty: not known.
+    reason: str = ""
+
+    @classmethod
+    def of(cls, test: str, file: str, trace: str) -> Failure:
+        """``trace`` in full, with secrets already masked: it is shortened here."""
+        plain = _NOISE.sub("#", trace).strip()
+        reason = hashlib.sha256(plain.encode("utf-8", "replace")).hexdigest() if plain else ""
+        if len(trace) > _KEPT_HEAD + _KEPT_TAIL:
+            trace = f"{trace[:_KEPT_HEAD]}\n…\n{trace[-_KEPT_TAIL:]}"
+        return cls(test, file, trace, reason)
 
     def same_as(self, other: Failure) -> bool:
         """Whether a test fails as it did in another run. If the reason has changed, the code
-        under test has, too."""
-        return self.test == other.test and _reason(self.trace) == _reason(other.trace)
+        under test has, too. A reason that is not known is not the same."""
+        return self.test == other.test and self.reason == other.reason != ""
 
     def asked_for(self, task: str) -> bool:
         """Whether the task names this test, its class or its file."""
@@ -62,10 +76,6 @@ class Failure:
         file = path.rsplit("/", 1)[-1]
         words = {self.file, file, file.rpartition(".")[0], *names} - {""}
         return any(re.search(rf"(?<!\w){re.escape(word)}(?!\w)", task) for word in words)
-
-
-def _reason(trace: str) -> str:
-    return _NOISE.sub("#", trace).strip()
 
 
 def describe(failures: Iterable[Failure]) -> str:

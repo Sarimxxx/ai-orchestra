@@ -325,3 +325,28 @@ def test_init_shows_a_table_and_writes_nothing(
     assert shown.out.startswith("[projects.") and "pytest" in shown.out
     assert str(config_file) in shown.err and not config_file.exists()
     assert main(["init", "--project", str(tmp_path / "gone")]) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no such file rights on Windows")
+def test_a_copy_is_for_its_owner_only(tmp_path: Path) -> None:
+    repo, target = tmp_path / "repo", tmp_path / "w"
+    (repo / "keys").mkdir(parents=True)
+    target.mkdir()
+    for name, mode in ((".env", 0o644), ("keys/a", 0o644), ("keys/run.sh", 0o755)):
+        (repo / name).write_text("secret", encoding="utf-8")
+        (repo / name).chmod(mode)
+    space = Workspace(repo, target, "main", "x")
+    for _again in range(2):
+        project.bring(space, [".env", "keys"], target)
+        modes = [(target / x).stat().st_mode & 0o777 for x in (".env", "keys/a", "keys/run.sh")]
+        assert modes == [0o600, 0o600, 0o700]
+
+
+def test_a_second_copy_replaces_the_first(tmp_path: Path) -> None:
+    repo, target = tmp_path / "repo", tmp_path / "w"
+    repo.mkdir()
+    space = Workspace(repo, target, "main", "x")
+    for text in ("long first text", "second"):
+        (repo / ".env").write_text(text, encoding="utf-8")
+        project.bring(space, [".env"], target)
+        assert (target / ".env").read_text(encoding="utf-8") == text

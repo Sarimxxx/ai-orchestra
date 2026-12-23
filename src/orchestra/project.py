@@ -17,7 +17,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
 from orchestra.checks import Check
-from orchestra.core.config import ProjectCommand
+from orchestra.core.config import ProjectCommand, Settings
 from orchestra.core.errors import OrchestraError
 from orchestra.guard import visible
 from orchestra.workspace import Workspace, detect_commands, git, refuse_links
@@ -44,6 +44,18 @@ _DEPTH = 3
 
 def checks(commands: Iterable[ProjectCommand]) -> list[Check]:
     return [Check(command.run, command.cwd) for command in commands]
+
+
+def configured(settings: Settings, repo: Path) -> list[Check]:
+    """The checks that the user named: for this project, else for all of them."""
+    own = checks(settings.project(repo).commands)
+    return own or [Check.of(command) for command in settings.verify.commands]
+
+
+async def find_checks(settings: Settings, worktree: Path, repo: Path) -> list[Check]:
+    """The user's checks, else what the files of ``worktree`` suggest."""
+    found = configured(settings, repo)
+    return found or [Check.of(command) for command in await detect_commands(worktree, repo)]
 
 
 def is_manifest(path: str) -> bool:
@@ -86,9 +98,22 @@ def bring(workspace: Workspace, names: Sequence[str], target: Path) -> None:
             raise OrchestraError(f"{place} is a link; stopped")
         place.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
-            shutil.copytree(source, place, ignore=_links, dirs_exist_ok=True)
+            shutil.copytree(
+                source, place, ignore=_links, dirs_exist_ok=True, copy_function=_copy_private
+            )
         else:
-            shutil.copyfile(source, place)
+            _copy_private(source, place)
+
+
+def _copy_private(source: str | Path, place: str | Path) -> None:
+    """Copy one file so that only its owner can read it, from the first byte on: a ``.env`` must
+    not be open to other users of the machine while the worktree exists."""
+    source, place = Path(source), Path(place)
+    place.unlink(missing_ok=True)  # an earlier try; O_EXCL then follows no link put there since
+    mode = 0o600 | (source.stat().st_mode & 0o100)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    with source.open("rb") as content, os.fdopen(os.open(place, flags, mode), "wb") as copy:
+        shutil.copyfileobj(content, copy)
 
 
 def _links(folder: str, names: list[str]) -> list[str]:

@@ -35,6 +35,7 @@ from orchestra import (
     runctl,
     service,
 )
+from orchestra.application import mergequeue, passport
 from orchestra.application import runs as app_runs
 from orchestra.application import status as app_status
 from orchestra.application.projects import Project
@@ -310,6 +311,36 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     past.add_argument("--limit", type=_positive_int, default=20, help="runs to list")
     past.add_argument("--mode", help="only modes starting with this, e.g. run, ask, bench")
     past.add_argument("--json", action="store_true")
+
+    passport_of = commands.add_parser(
+        "report", help="a run's result passport in one file, for a pull request or a portfolio"
+    )
+    passport_of.add_argument("run_id", type=_positive_int, help="a run, a race or an escalation")
+    passport_of.add_argument(
+        "--format", choices=["md", "html"], help="default: by the name of --out, else md"
+    )
+    passport_of.add_argument(
+        "--out", type=Path, metavar="FILE", help="write it here, not to stdout"
+    )
+    passport_of.add_argument("--force", action="store_true", help="overwrite an existing file")
+
+    merging = commands.add_parser(
+        "merge",
+        help="merge finished runs one after another; the checks run on the merged code first",
+    )
+    merging.add_argument(
+        "run_ids", nargs="+", type=_positive_int, metavar="RUN_ID", help="in this order"
+    )
+    merging.add_argument(
+        "--check", action="store_true", help="only try the merges and the checks; merge nothing"
+    )
+    merging.add_argument(
+        "--yes", action="store_true", help="merge without a question if the result is proven"
+    )
+    merging.add_argument(
+        "--accept-unproven", action="store_true", help="with --yes: also a result nothing proves"
+    )
+    merging.add_argument("--json", action="store_true", help="needs --check or --yes")
 
     logs = commands.add_parser("logs", help="a run's progress log (agents' steps included)")
     logs.add_argument("run_id", type=_positive_int)
@@ -1604,6 +1635,10 @@ def _print_batch(found: batch.BatchReport) -> None:
         _print_held(report)
         if outcome.error:
             print(f"       {outcome.error[:200]}")
+    done = [x.report.run_id for x in found.outcomes if x.report and x.report.commit]
+    if len(done) > 1 and found.count("done"):
+        ids = " ".join(map(str, done))
+        print(f"Check them together and merge what fits:  orchestra merge {ids}")
     if found.count("parked"):
         _hint(i18n.t("hint_parked"))
     if found.count("failed"):
@@ -1722,6 +1757,114 @@ def _cmd_history(args: argparse.Namespace) -> int:
             f"{run.proof or '—':<13} {run.branch or ''}".rstrip()
         )
     return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    out: Path | None = args.out
+    by_name: passport.Format = (
+        "html" if out is not None and out.suffix.lower() in (".html", ".htm") else "md"
+    )
+    with service.open_store(_loaded(args).settings) as store:
+        try:
+            parts = asyncio.run(passport.build(store, args.run_id))
+        except KeyError:
+            raise OrchestraError(f"no run with id {args.run_id}") from None
+    text = passport.render(parts, args.format or by_name)
+    if out is None:
+        print(text, end="")
+        return 0
+    try:
+        with out.open("w" if args.force else "x", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+    except FileExistsError:
+        raise OrchestraError(f"{out} exists already; --force overwrites it") from None
+    except OSError as exc:
+        raise OrchestraError(f"cannot write {out}: {exc.strerror}") from exc
+    print(f"wrote {out}")
+    return 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    if args.json and not (args.check or args.yes):
+        raise OrchestraError("--json cannot ask you: add --check, or --yes to merge")
+    if args.accept_unproven and not args.yes:
+        raise OrchestraError("--accept-unproven needs --yes; without it you are asked")
+    if args.check and args.yes:
+        raise OrchestraError("--check merges nothing: leave out --yes")
+    app_runs.refuse_nested("merge")
+
+    def emit(line: str) -> None:
+        if not args.json:
+            print(line, file=sys.stderr)
+
+    settings = _loaded(args).settings
+    with service.open_store(settings) as store:
+        try:
+            queue = asyncio.run(mergequeue.prepare(settings, store, args.run_ids, emit=emit))
+        except KeyError as exc:
+            raise OrchestraError(str(exc.args[0])) from None
+        if not args.json:
+            _print_queue(queue)
+        landed = None
+        agreed = bool(queue.merged) and not args.check
+        if agreed and not args.yes:
+            agreed = _ask_yes(_merge_question(queue))
+            if agreed and queue.doubts:
+                doubts = "\n  - ".join(["This result is not proven:", *queue.doubts])
+                agreed = _ask_yes(f"{doubts}\nMerge it anyway?")
+        if agreed:
+            accepted = args.accept_unproven or not args.yes
+            landed = asyncio.run(mergequeue.land(store, queue, accept_unproven=accepted))
+        else:
+            mergequeue.leave(store, queue, declined=bool(queue.merged) and not args.check)
+    if args.json:
+        _print_json(_queue_json(queue, landed))
+    elif landed:
+        print(f"\nMerged into {queue.into}: commit {landed}. Nothing was pushed.")
+    else:
+        print("\nNothing was merged.")
+    return 0 if not queue.left_out and (landed or args.check) else 1
+
+
+def _merge_question(queue: mergequeue.Queue) -> str:
+    runs = ", ".join(str(step.run_id) for step in queue.merged)
+    return f"Merge {runs} into {queue.into} in {queue.repo}? Nothing is pushed."
+
+
+def _print_queue(queue: mergequeue.Queue) -> None:
+    print(f"\n=== merge into {queue.into}")
+    for step in queue.steps:
+        mark = {"merged": "OK  ", "conflict": "CONF", "broken": "FAIL"}[step.fate]
+        what = {
+            "merged": f"checks of the merged code: {step.outcome}",
+            "conflict": "left out, it conflicts with what is there",
+            "broken": "left out, the checks fail with it",
+        }[step.fate]
+        print(f"  [{mark}] run {step.run_id:<5} {what}")
+        if step.detail:
+            print(f"         {step.detail}")
+    for doubt in queue.doubts:
+        print(f"  not proven: {doubt}")
+
+
+def _queue_json(queue: mergequeue.Queue, landed: str | None) -> dict[str, Any]:
+    return {
+        "merge_id": queue.merge_id,
+        "into": queue.into,
+        "outcome": queue.outcome,
+        "unproven": queue.doubts,
+        "commit": landed,
+        "runs": [
+            {
+                "run_id": step.run_id,
+                "fate": step.fate,
+                "outcome": step.outcome,
+                "detail": step.detail,
+                "proof": step.target.proof,
+            }
+            for step in queue.steps
+        ],
+    }
 
 
 def _terminate_as_interrupt(_signum: int, _frame: object) -> None:
@@ -2212,6 +2355,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "batch": lambda: _cmd_batch(args),
         "modes": lambda: _cmd_modes(args),
         "history": lambda: _cmd_history(args),
+        "report": lambda: _cmd_report(args),
+        "merge": lambda: _cmd_merge(args),
         "logs": lambda: _cmd_logs(args),
         "cancel": lambda: _cmd_cancel(args),
         "clean": lambda: _cmd_clean(args),

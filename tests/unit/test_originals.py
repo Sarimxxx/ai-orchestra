@@ -172,7 +172,7 @@ def test_a_first_check_must_show_that_tests_ran(
     async def detect(path: Path, _repo: Path) -> list[list[str]]:
         return [*checks, NPM] if (path / "package.json").exists() else checks
 
-    monkeypatch.setattr("orchestra.modes.run.detect_commands", detect)
+    monkeypatch.setattr("orchestra.project.detect_commands", detect)
     report, store = go(tmp_path, repo, "cheat-exit-0", commands=[])
     store.close()
     assert report.verification is not None and report.verification.proven

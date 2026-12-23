@@ -18,6 +18,7 @@ from orchestra.workspace import git, has_uncommitted_changes
 
 #: A longer diff is cut here; the window says so and names the git command to see it all.
 DIFF_LIMIT = 400_000
+DIRTY = "the project has uncommitted changes: commit or stash them, then merge"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +144,20 @@ async def merge_target(store: StateStore, run_id: int) -> MergeTarget:
     return MergeTarget(found, into, not await has_uncommitted_changes(found.repo), head)
 
 
+def why_unproven(target: MergeTarget) -> str:
+    if target.proof == "tests-changed":
+        return "it passes only the tests it changed, not the original ones"
+    return (
+        "nothing checked it (no test ran and no critic reviewed it, or there is no record "
+        "about the branch's present commit)"
+    )
+
+
+def merge_message(store: StateStore, found: RunBranch) -> str:
+    task = store.meta(found.run_id).get("task", "").strip().splitlines()
+    return f"Merge orchestra run {found.run_id}: {task[0][:72] if task else found.branch}"
+
+
 async def merge(
     store: StateStore, run_id: int, *, into: str, head: str, accept_unproven: bool = False
 ) -> str:
@@ -165,22 +180,12 @@ async def merge(
             f"branch {found.branch} moved since you agreed: look at it again before merging"
         )
     if not target.clean:
-        raise OrchestraError(
-            "the project has uncommitted changes: commit or stash them, then merge"
-        )
-    if target.proof == "tests-changed" and not accept_unproven:
-        raise OrchestraError(
-            f"run {run_id} passes only the tests it changed, not the original ones: read these "
-            "edits and confirm the merge separately"
-        )
+        raise OrchestraError(DIRTY)
     if target.unproven and not accept_unproven:
         raise OrchestraError(
-            f"nothing checked run {run_id} (no test ran and no critic reviewed it, or there is "
-            "no record about the branch's present commit): read its diff and confirm the merge "
-            "separately"
+            f"run {run_id}: {why_unproven(target)}; read its diff and confirm the merge separately"
         )
-    task = store.meta(run_id).get("task", "").strip().splitlines()
-    message = f"Merge orchestra run {run_id}: {task[0][:72] if task else found.branch}"
+    message = merge_message(store, found)
     merged = await git(
         found.repo,
         "-c",

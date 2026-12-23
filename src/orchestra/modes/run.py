@@ -35,7 +35,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from orchestra import autoroute, guard, originals, project, scope, service
+from orchestra import autoroute, evidence, guard, originals, project, scope, service
 from orchestra.checks import Check, Failure, describe
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Project, Settings, Strategy
@@ -82,7 +82,6 @@ from orchestra.workspace import (
     base_copy,
     commit,
     create_workspace,
-    detect_commands,
     has_uncommitted_changes,
     head_commit,
     hook_dirs,
@@ -671,7 +670,7 @@ class RunEngine:
             refuse_moved(ctx.workspace)
             ctx.project = self.settings.project(ctx.workspace.repo)
             # checks that the user has named since then replace the ones found at the start
-            ctx.checks = self._configured(ctx.workspace.repo) or (
+            ctx.checks = project.configured(self.settings, ctx.workspace.repo) or (
                 [Check.load(item) for item in json.loads(meta["checks"])]
                 if "checks" in meta
                 else await self._commands(ctx.workspace.repo, ctx.workspace.repo)
@@ -762,14 +761,8 @@ class RunEngine:
             roles["critic"] = autoroute.pick_one(router, "critic", exclude_vendors=exclude)
         return roles
 
-    def _configured(self, repo: Path) -> list[Check]:
-        """The checks that the user named: for this project, else for all of them."""
-        own = project.checks(self.settings.project(repo).commands)
-        return own or [Check.of(command) for command in self.settings.verify.commands]
-
     async def _commands(self, workspace_path: Path, repo: Path) -> list[Check]:
-        found = self._configured(repo)
-        return found or [Check.of(x) for x in await detect_commands(workspace_path, repo)]
+        return await project.find_checks(self.settings, workspace_path, repo)
 
     async def _prepare(self, ctx: _Context, workspace: Workspace) -> None:
         """Give the new worktree what the checks need and git does not record. It happens
@@ -912,10 +905,33 @@ class RunEngine:
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
         report.status = "cancelled"
         report.notes.append("cancelled by 'orchestra cancel'; the worktree is kept for --resume")
+        self._keep_evidence(ctx, report)
         self._say(ctx, "cancelled")  # before the status: `logs --follow` stops on it
         self.store.mark_cancelled(ctx.run_id)
         self._publish(RunFinished(ctx.run_id, "cancelled"))
         return report
+
+    def _keep_evidence(self, ctx: _Context, report: RunReport) -> None:
+        """Record what the checks and the critic said, for ``orchestra report``."""
+        base = None
+        if ctx.base_check is not None and ctx.base_check.done() and not ctx.base_check.cancelled():
+            base = None if ctx.base_check.exception() else ctx.base_check.result()
+        critics, findings = evidence.of_review(ctx.review)
+        found = evidence.Evidence(
+            before=evidence.Checked.of(base) if base else None,
+            after=evidence.Checked.of(ctx.verification) if ctx.verification else None,
+            original=evidence.Checked.of(ctx.original) if ctx.original else None,
+            changed_tests=ctx.changed_tests,
+            leans_on=ctx.leans_on,
+            failed_before=ctx.failed_before,
+            critics=critics,
+            review_is_current=ctx.reviewed_tree is not None and ctx.reviewed_at == ctx.edits,
+            findings=findings,
+            unseen=ctx.review.unseen if ctx.review else (),
+            notes=evidence.texts(report.notes),
+            risks=evidence.texts(report.risks) if report.held else (),
+        )
+        evidence.save(self.store, ctx.run_id, found)
 
     async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:
         if ctx.workspace:
@@ -967,6 +983,7 @@ class RunEngine:
             ok = await self._deliver(ctx, report)
         report.plan, report.review, report.verification = ctx.plan, ctx.review, ctx.verification
         report.status = "done" if ok else "failed"
+        self._keep_evidence(ctx, report)
         self.finish(ctx.run_id, report.status)
         return report
 

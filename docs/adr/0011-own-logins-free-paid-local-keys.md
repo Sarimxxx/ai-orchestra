@@ -7,7 +7,7 @@
 ADR 0001 allowed exactly one kind of login: a paid consumer subscription. The v1.0 plan
 adds agents that cost nothing: Codex on ChatGPT Free, Antigravity on a free Google
 account, GitHub Copilot CLI, OpenCode with a local Ollama model or a free-tier API key
-(OpenRouter `:free`, Groq, Gemini API free, GitHub Models). A free pool used first spares
+(OpenRouter `:free`, Groq, Gemini API free). A free pool used first spares
 the paid subscriptions, but the router could not tell the pools apart.
 
 What the CLIs report (checked live on 2026-12-16):
@@ -58,3 +58,6 @@ What the CLIs report (checked live on 2026-12-16):
   zero-cost report) and warns when a balance could pay for overflow, like Codex credits.
 - Free-plan behaviour is tested on synthetic fixtures (`*.synthetic.json`) built from the
   verified schemas; a live free-account run is left for phase H (one account per vendor).
+- **GitHub Models removed (phase 17.8, 2026-12-23).** GitHub Models is shut down and is
+  not an OpenCode 1.19.6 provider (`providers/opencode.py`), so it is no longer listed as
+  a working option.

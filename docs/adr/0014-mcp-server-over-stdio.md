@@ -58,3 +58,22 @@ common way these clients take tools, with typed arguments and structured results
   which keep clients that reset their timeout on progress from giving up.
 - The SDK pulls in more packages (starlette, uvicorn, httpx); they stay in the `[mcp]`
   extra and the core install stays at one dependency.
+
+## Addendum (phase 17.7, 2026-12-23): long tasks and read-only tools
+- Codex aborts an MCP tool call after 60 seconds by default, while `council` and `review`
+  can run for minutes. The installed MCP SDK does not implement the MCP `tasks` protocol,
+  so long calls use a start-then-poll pair over existing run state:
+  - `council_start` and `review_start` validate inputs (including empty-diff and secret
+    checks for `review_start`), create the run row and return `{run_id, mode, status, done}`
+    at once.
+  - `run_result` returns the current status (`running`, `done`, `failed`, `cancelled`),
+    steps, result payload or error for `run_id`.
+- Four read-only tools wrap the existing application layer without starting agents:
+  `history` (`monitoring.recent`), `run_log` (`monitoring.events_since`), `run_diff`
+  (`branches.diff`) and `estimate` (`runs.estimate_run`).
+- Both recursion guards (`ORCHESTRA_DEPTH > 0` and running-ancestor check) apply to
+  `council_start` and `review_start` as well as `ask`, `council` and `review`.
+- **No stuck `running` runs:** the server's lifespan cancels tracked background tasks and
+  marks open runs `cancelled` when the client session closes; `serve()` also cancels
+  leftovers on exit. `run_result`, `run_log` and `history` call `monitoring.reap_dead` to
+  mark runs whose owner process (PID plus start token) has exited as `cancelled`.

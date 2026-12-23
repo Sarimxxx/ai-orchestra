@@ -1,6 +1,6 @@
 ---
 name: status
-description: Show how much subscription quota is left in every Claude Code, Codex and Antigravity pool and when each window resets, as seen by ai-orchestra. Use when the user asks about limits or before handing out a large task.
+description: Show how much quota is left in every configured provider pool (Claude Code, Codex, Antigravity, Copilot, OpenCode) and when each window resets, as seen by ai-orchestra. Use when the user asks about limits or before handing out a large task.
 ---
 
 # orchestra status

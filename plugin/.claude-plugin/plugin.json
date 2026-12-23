@@ -1,10 +1,10 @@
 {
   "name": "orchestra",
   "version": "0.2.0",
-  "description": "Hand tasks, councils, reviews and verify-first runs to Claude Code, Codex and Antigravity on your own subscriptions, through the local `orchestra` CLI.",
+  "description": "Hand tasks, councils, reviews and verify-first runs to your configured coding-agent CLIs on your own logins (paid or free plans, local models, or keys inside the CLI), through the local `orchestra` CLI.",
   "author": {
     "name": "Sarimxxx"
   },
   "license": "MIT",
-  "keywords": ["orchestration", "codex", "antigravity", "claude-code", "review", "subscriptions"]
+  "keywords": ["orchestration", "codex", "antigravity", "claude-code", "review", "copilot", "opencode"]
 }

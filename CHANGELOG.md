@@ -43,6 +43,19 @@ All notable changes to this project are documented here. The format follows
 - `--estimate` works for `--race`, `--escalate` and `batch`.
 - Questions of `--confirm` go to stderr, so `--json` stays valid.
 
+### Added — phase 17: MCP for tasks that take minutes
+- `council_start` and `review_start` answer at once with a `run_id`; `run_result` tells whether the
+  run is going on, done, failed or cancelled, and returns its result. Codex ends a tool call after 60
+  seconds; the README shows `tool_timeout_sec` as the other way.
+- `history`, `run_log`, `run_diff` and `estimate` read what is there and start no agent.
+- A run ends as `cancelled` when the client closes the session or the server is gone.
+
+### Changed — phase 17: documents and CI
+- "Subscription-only" is gone from the documents, the package and the CLI: free plans, local models
+  and keys kept by a CLI count as well (ADR 0011). SECURITY and COMPLIANCE cover Copilot, OpenCode
+  and Ollama. GitHub Models has closed and is no longer named as an option.
+- CI: macOS, the window extra on Windows, a gitleaks job, and pushes to `phase-**` branches.
+
 ### Added — phase 17: project profiles
 - `[projects."E:/work/shop"]` in the user config: `commands` with a folder each (monorepos), `setup`
   such as `npm ci`, `copy` for files outside git such as `.env`, and `protect` for files that

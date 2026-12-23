@@ -5,15 +5,18 @@
 > **Status: pre-alpha, v0.2.0.** Expect breaking changes. Not on PyPI: install from GitHub.
 
 ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs:
-Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`). It runs
-**only on your own subscriptions**. Each task goes to the agent whose subscription window
-has room. Results are verified by your tests and a blind review from another vendor. The
-benchmark measures what that costs in quota per solved task.
+Claude Code (`claude`), OpenAI Codex (`codex`), Google Antigravity (`agy`), GitHub Copilot
+CLI (`copilot`) and OpenCode (`opencode`, including free Zen models, local Ollama models
+and free-tier keys kept inside OpenCode's own store). It runs on **your own logins** — paid
+or free plans, local models, or keys kept inside the CLI ([ADR 0011](docs/adr/0011-own-logins-free-paid-local-keys.md)).
+Each task goes to the agent whose quota pool has room. Results are verified by your tests
+and a blind review from another vendor. The benchmark measures what that costs in quota per
+solved task.
 
 ```powershell
 orchestra setup                      # first run: config, checks, what to install or sign in to
 orchestra init                       # commented config: roles, strategies, profiles
-orchestra doctor --deep              # binaries, subscription logins, quota, read-only canary
+orchestra doctor --deep              # binaries, logins, quota, read-only canary
 orchestra status                     # live quota + pool state (burn/normal/save/blocked)
 orchestra ask --tier quick "Explain this repo in one paragraph"   # routed automatically
 orchestra council "Raise or return None?"       # independent answers + synthesis
@@ -40,7 +43,8 @@ Claude Code, Codex and Antigravity through the
 
 **1. Prerequisites.** [Python 3.11+](https://www.python.org/downloads/) (tick "Add
 python.exe to PATH"), [git](https://git-scm.com/download/win), and at least one of
-`claude`, `codex`, `agy`, installed and logged in with your own subscription.
+`claude`, `codex`, `agy`, `copilot`, `opencode` (with optional local Ollama), installed and
+logged in with your own plan or local model (ADR 0011).
 
 **2. Install** with one line in PowerShell (no admin rights needed):
 
@@ -59,7 +63,7 @@ it first? Download it, then run `powershell -ExecutionPolicy Bypass -File instal
 ```powershell
 orchestra setup           # again after installing or signing in; spends no quota
 orchestra doctor          # binaries and logins; spends no quota
-orchestra status          # how much of each subscription window is left
+orchestra status          # how much of each quota window is left
 orchestra ask --tier quick "Explain this repository in one paragraph"
 ```
 
@@ -117,13 +121,20 @@ flowchart LR
 ```
 
 - **Router.** It reads each pool's quota without spending any and picks the cheapest capable
-  agent for the role. Claude keeps a reserve for your own work. A spent pool is parked until
-  its reset, never paid past.
+  agent for the role. Claude and Codex keep reserves for your own work. With default
+  settings (`allow_paid = false`), a spent pool is parked until its reset and pools that
+  can overflow into paid credits are blocked. Only setting `allow_paid = true` for a
+  vendor in your user config lets an exhausted pool stay usable (ranked low) on the CLI's
+  own overflow; `budget`, reserves and `blocked_models` still block (ADR 0002 addendum).
 - **Worker.** One agent edits files in an isolated worktree. Your checkout is never touched.
 - **Tests decide.** The agent's claims count for nothing. For a bug fix, a failing test must
-  exist before the fix, and the fix cannot change it.
+  exist before the fix, and the fix cannot change it. Tests that failed before the run for the
+  same reason are not the worker's to repair, and an unstable test gets a second try.
+- **A failing agent is replaced.** After a limit, a crash or a hang another agent takes over the
+  step. The critic still comes from another vendor than the worker.
 - **Critic.** An agent from another vendor sees only the spec, the diff and the test log.
-  Blocking findings go back to the worker, up to `max_fixes` times. `orchestra review` also
+  It is asked once the tests are green. Blocking findings go back to the worker, up to
+  `max_fixes` times. `orchestra review` also
   covers new files that git does not track yet.
 - **Honest verdict.** A finished run says what backs it: `proof: tests+review`, `tests`,
   `review`, `tests-changed` or `none`. If a change edits older tests or their settings, the
@@ -146,6 +157,23 @@ flowchart LR
   `orchestra run --resume RUN_ID` can continue. Ctrl+C does the same for your own run.
 - **Safe output.** Agents write much of what you read: every line the CLI prints is
   stripped of escape sequences and invisible characters that could hide or fake text.
+
+### Projects that need more than git
+
+A worktree has no `node_modules` and no `.env`, and checks are only looked for at the root of a
+repository. For a JavaScript project or a monorepo, let `orchestra init --project` suggest a
+table, check it and add it to your user config. A repository cannot bring one itself.
+
+```toml
+[projects."E:/work/shop"]
+commands = [
+  { run = ["npm", "test"], cwd = "web" },
+  { run = ["E:/work/shop/.venv/Scripts/python.exe", "-m", "pytest", "-q"], cwd = "api" },
+]
+setup = [{ run = ["npm", "ci"], cwd = "web" }]   # before the first agent, in every worktree
+copy = ["web/.env"]                              # agents can read it; it is never committed
+protect = ["tools/check.js"]                     # part of the checks: an edit is tried without it
+```
 
 ## Benchmark
 
@@ -229,15 +257,30 @@ agy plugin install E:\path\to\ai-orchestra\plugin
 ### As an MCP server
 
 `orchestra mcp` gives the same agents to any MCP client as tools with typed arguments and
-structured results: `ask`, `council`, `review` (they start agents, read-only) and `status`,
-`route` (they start none). The client starts the server over stdio for its session; there
-is no port and nothing keeps running afterwards (ADR 0014).
+structured results: `ask`, `council`, `review` (read-only agent calls), `council_start` /
+`review_start` + `run_result` (start immediately, poll by `run_id` with status `running`,
+`done`, `failed` or `cancelled`), and `status`, `route`, `history`, `run_log`, `run_diff`,
+`estimate` (they start no agent). The client starts the server over stdio for its session;
+there is no port and nothing keeps running afterwards (ADR 0014). Closing the client
+session cancels tracked background runs; `run_result`, `run_log` and `history` also reap
+runs left behind by an exited server process.
 
 ```powershell
 pip install "ai-orchestra[mcp]"
 claude mcp add --scope user orchestra -- orchestra mcp
 codex mcp add orchestra -- orchestra mcp
 agy mcp add orchestra orchestra mcp
+```
+
+Codex aborts MCP tool calls after 60 seconds by default, while `council` and `review` can
+take minutes. Either use `council_start` / `review_start` + `run_result`, or raise the
+timeout in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.orchestra]
+command = "orchestra"
+args = ["mcp"]
+tool_timeout_sec = 600
 ```
 
 For Claude Desktop or Cursor, add a server with `"command": "orchestra"` and
@@ -253,9 +296,15 @@ prompt into the chat and save the reply to a file.
 
 ## Principles
 
-- **Subscriptions only.** Child processes never see API keys. Paid overflow (usage
-  credits, workspace credits, AI credits) is off for every vendor by default; only
-  `allow_paid = true` for that vendor in your own config turns it on (ADR 0002).
+- **Own logins only (ADR 0011).** Paid or free plans, local Ollama models via OpenCode,
+  or API keys kept inside OpenCode's own store (`~/.local/share/opencode/auth.json`, never
+  read). Child processes never receive `*_API_KEY` or other credential variables. By
+  default (`allow_paid = false`, user file only), models in `blocked_models` are excluded,
+  pools that can overflow into paid credits are blocked, and exhausted pools wait for
+  reset; setting `allow_paid = true` for a vendor in your user config opts that vendor into
+  its CLI's own paid overflow while `budget`, reserves and `blocked_models` still block.
+  For Copilot, optional user-only `max_ai_credits` sets `--max-ai-credits` per task
+  (ADR 0002 addendum).
 - **Zero credential custody.** ai-orchestra never reads OAuth tokens or keyrings. The
   official, unmodified binaries handle all authentication.
 - **Whole tasks, not a proxy.** Each CLI runs its own agent loop on a self-contained task.

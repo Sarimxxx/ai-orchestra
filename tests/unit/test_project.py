@@ -13,6 +13,7 @@ import pytest
 
 from orchestra import originals, project
 from orchestra.checks import Check
+from orchestra.cli import main
 from orchestra.core.config import ConfigError, Settings, load_config, user_only_keys
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
@@ -312,3 +313,15 @@ def test_a_suggestion_for_a_project_without_checks(tmp_path: Path, repo: Path) -
     text = asyncio.run(project.suggest(repo))
     found = load_config(cwd=repo, config_dir=user_file(tmp_path, text)).settings.project(repo)
     assert not found.commands and not found.setup and not found.files
+
+
+def test_init_shows_a_table_and_writes_nothing(
+    tmp_path: Path, repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    commit(repo, {"pyproject.toml": ""})
+    config_file = tmp_path / "config" / "config.toml"
+    assert main(["init", "--project", str(repo)]) == 0
+    shown = capsys.readouterr()
+    assert shown.out.startswith("[projects.") and "pytest" in shown.out
+    assert str(config_file) in shown.err and not config_file.exists()
+    assert main(["init", "--project", str(tmp_path / "gone")]) == 2

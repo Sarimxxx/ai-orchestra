@@ -1,12 +1,13 @@
 ---
 name: ask
-description: Hand one self-contained task or question to another coding agent (Codex, Antigravity or Claude Code) through the local `orchestra` CLI, routed by remaining subscription quota. Use when the user wants a second agent to answer, explore or draft something, or to save this session's own quota.
+description: Hand one self-contained task or question to another coding agent (Claude Code, Codex, Antigravity, Copilot or OpenCode) through the local `orchestra` CLI, routed by remaining quota. Use when the user wants a second agent to answer, explore or draft something, or to save this session's own quota.
 ---
 
 # orchestra ask
 
-Runs one task with one agent CLI on the user's subscription. Read-only by default: the
-agent may read the working directory but not change it.
+Runs one task with one agent CLI on the user's own login (paid or free plan, local model,
+or key kept inside the CLI). Read-only by default: the agent may read the working directory
+but not change it.
 
 ## Steps
 

@@ -15,6 +15,7 @@ from orchestra.core.config import Settings
 from orchestra.core.env import DEPTH_VAR
 from orchestra.core.errors import OrchestraError
 from orchestra.core.models import QuotaSnapshot, QuotaWindow
+from orchestra.core.state import StateStore
 from orchestra.roles import RoleSpec
 from orchestra.service import QuotaView
 
@@ -132,3 +133,83 @@ def test_pool_status_judges_each_known_pool(monkeypatch: pytest.MonkeyPatch) -> 
     assert rows[0].state is not None
     assert rows[0].state.pool == "ChatGPT"
     assert rows[1].state is None
+
+
+def _init_repo(root: Path) -> None:
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "t@example.com")
+    git(root, "config", "user.name", "t")
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "init")
+
+
+def test_prepare_review_checks_nesting_diff_ref_and_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+    with pytest.raises(OrchestraError, match="nothing to review"):
+        asyncio.run(queries.prepare_review(tmp_path))
+    with pytest.raises(OrchestraError, match="invalid git ref"):
+        asyncio.run(queries.prepare_review(tmp_path, base="bad ref"))
+
+    # Made-up AWS-style key matching guard.diff_secrets.
+    (tmp_path / "secret.py").write_text("KEY = 'AKIA" + "Q7RT2MXNB4WZ5KVJ'\n", encoding="utf-8")
+    with pytest.raises(OrchestraError, match="not reviewed, nothing was sent"):
+        asyncio.run(queries.prepare_review(tmp_path))
+
+    monkeypatch.setenv(DEPTH_VAR, "1")
+    with pytest.raises(OrchestraError, match="nested runs are refused"):
+        asyncio.run(queries.prepare_review(tmp_path))
+
+
+def test_run_council_for_and_run_review_for_use_supplied_run_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = StateStore(tmp_path / "state.sqlite3")
+    monkeypatch.setenv(DEPTH_VAR, "1")
+    with pytest.raises(OrchestraError, match="nested runs are refused"):
+        asyncio.run(queries.run_council_for(Settings(), store, 1, "q", tmp_path))
+    with pytest.raises(OrchestraError, match="nested runs are refused"):
+        asyncio.run(
+            queries.run_review_for(Settings(), store, 1, diff="+x = 2", target="HEAD", cwd=tmp_path)
+        )
+    monkeypatch.delenv(DEPTH_VAR, raising=False)
+
+    run_id = store.start_run("council")
+    seen: dict[str, Any] = {}
+
+    async def router(*_args: Any) -> str:
+        return "router"
+
+    async def fake_council(_providers: Any, question: str, _cwd: Path, **kwargs: Any) -> str:
+        seen.update(question=question, record=kwargs["record"])
+        return "council-result"
+
+    async def fake_review(
+        _providers: Any, diff: str, _cwd: Path, critics: Any, **kwargs: Any
+    ) -> str:
+        seen.update(diff=diff, critics=critics, record=kwargs["record"])
+        return "review-report"
+
+    monkeypatch.setattr(service, "build_providers", lambda _settings: {})
+    monkeypatch.setattr(autoroute, "make_router", router)
+    monkeypatch.setattr(autoroute, "pick_members", lambda _r, size: [RoleSpec("codex")] * size)
+    monkeypatch.setattr(autoroute, "pick_one", lambda _r, _name, **_kw: RoleSpec("claude-code"))
+    monkeypatch.setattr(queries, "run_council", fake_council)
+    monkeypatch.setattr(queries, "run_review", fake_review)
+
+    assert asyncio.run(queries.run_council_for(Settings(), store, run_id, " q ", tmp_path)) == (
+        "council-result"
+    )
+    assert seen["question"] == "q"
+    assert [r.id for r in store.list_runs(limit=10)] == [run_id]
+
+    outcome = asyncio.run(
+        queries.run_review_for(
+            Settings(), store, run_id, diff="+x = 2", target="HEAD", cwd=tmp_path
+        )
+    )
+    assert (outcome.report, outcome.target) == ("review-report", "HEAD")
+    assert [r.id for r in store.list_runs(limit=10)] == [run_id]
+    store.close()

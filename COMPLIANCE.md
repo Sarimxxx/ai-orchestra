@@ -1,8 +1,10 @@
 # Compliance
 
 ai-orchestra runs the vendors' **own, unmodified command-line tools** on **your own
-subscription logins**, on your own machine, under your supervision. It never sees, stores or
-forwards a credential, and it never talks to a vendor's servers itself.
+logins** (paid or free plans, local Ollama models via OpenCode, or API keys kept inside
+OpenCode's own store — ADR 0011), on your own machine, under your supervision. It never
+sees, stores or forwards a credential, and it talks directly only to your local Ollama
+server (`http://127.0.0.1:11434`) — never to a vendor's servers.
 
 This page maps each rule to the vendors' published terms, as **read on 2026-12-14**. It
 summarizes public text and is **not legal advice**. Terms change, so read the current versions
@@ -12,13 +14,13 @@ before relying on this, especially before automated or high-volume use.
 
 | Rule (enforced in code) | Where | Test |
 |---|---|---|
-| Launches only the official `claude`, `codex` and `agy` binaries, unmodified, through their documented flags | `core/resolve.py`, `providers/*` | `test_resolve.py`, `test_providers_contract.py` |
-| Never reads OAuth tokens, keyrings, `auth.json` or session files; each CLI authenticates itself | ADR 0001 | `test_env.py` (no credential variable reaches a child) |
-| Strips API keys and session markers from every child environment, so no run can switch to pay-as-you-go billing | `core/env.py` | `test_env.py` |
+| Launches only the official `claude`, `codex`, `agy`, `copilot` and `opencode` binaries, unmodified, through their documented flags (plus local Ollama reached through OpenCode) | `core/resolve.py`, `providers/*` | `test_resolve.py`, `test_providers_contract.py` |
+| Never reads OAuth tokens, keyrings, `auth.json` (including OpenCode's `~/.local/share/opencode/auth.json`) or session files; each CLI authenticates itself | ADR 0001, ADR 0011 | `test_env.py` (no credential variable reaches a child) |
+| Strips API keys and session markers from every child environment (`*_API_KEY`, tokens, credentials), so a child cannot pick up ambient keys; OpenCode provider keys live only inside OpenCode's own store | `core/env.py`, ADR 0011 | `test_env.py` |
 | Never spoofs `CLAUDE_CODE_ENTRYPOINT` or other client identifiers | `core/env.py` (denied, never set) | `test_env.py` |
 | Each CLI runs its own agent loop on a whole task; ai-orchestra is not a raw-model proxy and never executes a model's tool calls | ADR 0001 invariant 4 | by design |
 | One account per vendor, the user's own; no sharing, pooling or rotation | ADR 0001 invariant 5 | by design |
-| Never uses models outside the plan (e.g. Fable on Claude Pro) and never enables overflow credits; when a quota is spent the work is parked until reset | ADR 0002, `routing/` | `test_routing.py`, `test_bench.py` (pause on quota) |
+| By default (`allow_paid = false`, user file only), excludes `blocked_models` (e.g. Fable on Claude Pro), blocks pools whose CLI reports paid-overflow credits, and parks exhausted pools until reset. Only explicit `allow_paid = true` in the user config lets an exhausted pool stay usable (state `save`, ranked low) on the CLI's own overflow; `budget`, `claude_reserve`, `codex_reserve` and `blocked_models` still block. For Copilot, optional user-only `max_ai_credits` sets `--max-ai-credits` per task | ADR 0002 addendum, `routing/pools.py`, `core/config.py` | `test_routing.py`, `test_bench.py` (pause on quota) |
 | Local, interactive tool; no daemon, no server for other people | ADR 0001 invariant 7 | by design |
 | Web chats are reached only by a person copying text (manual relay); no browser automation | ADR 0008 | `test_manual.py` |
 | Nested runs are refused, so a plugin cannot loop agents into each other | ADR 0008 | `test_cli.py` |
@@ -71,6 +73,41 @@ before relying on this, especially before automated or high-volume use.
   past it. "Programmatically extract output" is aimed at scraping. Running the tool's own
   non-interactive mode is, in our reading, ordinary CLI use. That is our interpretation,
   not OpenAI's.
+
+### GitHub Copilot CLI (`copilot`)
+- Verified on `copilot` 1.0.127 with Copilot Free (2026-12-16; see `providers/copilot.py`).
+- **How ai-orchestra fits:** runs the unmodified binary with `--no-auto-update`,
+  `--no-ask-user`, `--disable-builtin-mcps`, read-only `--available-tools` and
+  `--deny-tool` rules; never passes `--trust-folder`; never reads Copilot's credential
+  store. Write mode is refused until verified live.
+- **Quota and billing:** `copilot` exposes no login-status, model-list or quota command.
+  `orchestra doctor` reminds you to keep additional paid usage off in Copilot settings
+  (budget `$0`); optional user-only `max_ai_credits` passes `--max-ai-credits` as a hard
+  per-task ceiling (counting included credits too).
+- **Terms:** not yet reviewed separately on this page — check GitHub's current Copilot
+  terms before automated or high-volume use.
+
+### OpenCode (`opencode`)
+- Verified on `opencode` 1.19.6 (OpenCode V1, 2026-12-16; see `providers/opencode.py`).
+- **How ai-orchestra fits:** runs the unmodified binary read-only with
+  `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `--pure`, inline `OPENCODE_CONFIG_CONTENT` and
+  `--title` (preventing hidden small-model calls). `~/.local/share/opencode/auth.json` is
+  never read, and `core/env.py` strips `*_API_KEY` from every child environment. Write
+  mode is refused until wired.
+- **Models and keys:** free-by-id models (`opencode/*-free`, `openrouter/*:free`) run by
+  default; any other provider/model requires user-only `[providers.opencode] allowed_models`
+  and uses the key stored inside OpenCode itself (`opencode providers login`).
+  `orchestra doctor` warns you to keep billing disabled on those accounts.
+- **GitHub Models:** not an OpenCode 1.19.6 provider and shut down (removed from ADR 0011).
+- **Terms:** not yet reviewed separately on this page — check OpenCode's and each upstream
+  key provider's current terms before automated or high-volume use.
+
+### Ollama (local models via OpenCode)
+- Verified on Ollama 0.40.22 with `opencode` 1.19.6 (2026-12-16; see `providers/ollama.py`).
+- **How ai-orchestra fits:** runs locally on `http://127.0.0.1:11434` (fixed loopback,
+  proxies bypassed). Metadata queries use `/api/version`, `/api/tags` and `/api/show`
+  only. Cloud tags (`*-cloud` or `remote_host`/`remote_model`) are refused, so requests
+  stay on your own machine and spend no vendor account or quota.
 
 ## If a vendor objects
 

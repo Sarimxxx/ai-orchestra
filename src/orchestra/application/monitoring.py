@@ -15,7 +15,16 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from orchestra import history, runctl
-from orchestra.core.state import CANCEL_KEY, PARENT_KEY, RunEvent, RunSummary, StateStore
+from orchestra.core import owner
+from orchestra.core.state import (
+    CANCEL_KEY,
+    OWNER_PID,
+    OWNER_STARTED,
+    PARENT_KEY,
+    RunEvent,
+    RunSummary,
+    StateStore,
+)
 
 #: The most events one page returns.
 MAX_PAGE = 1000
@@ -129,3 +138,26 @@ def request_cancel(store: StateStore, run_id: int) -> str:
     if status == RUNNING:
         store.request_cancel(run_id)
     return status
+
+
+def reap_dead(store: StateStore, run_id: int) -> bool:
+    """Mark a running run (and its children) ``cancelled`` if its owner process is gone.
+
+    Returns ``True`` only when it changed state. Leaves alive owners, finished runs and
+    owners without a start token (where PID reuse cannot be ruled out) untouched. Raises
+    ``KeyError`` for an unknown run."""
+    if store.run_status(run_id) != RUNNING:
+        return False
+    meta = store.meta(run_id)
+    raw_pid = meta.get(OWNER_PID, "")
+    token = meta.get(OWNER_STARTED)
+    if not raw_pid.isdigit() or token is None:
+        return False
+    if owner.alive(int(raw_pid), token):
+        return False
+    note = f"cancelled: owner process {raw_pid} is no longer running"
+    for member in runctl.family(store, run_id):
+        if store.run_status(member) == RUNNING:
+            store.mark_cancelled(member)
+            store.add_event(member, note)
+    return True

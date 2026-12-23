@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-orchestra"
 dynamic = ["version"]
-description = "Subscription-only orchestrator for the official Claude Code, Codex and Antigravity CLIs: quota-aware routing, verify-first execution, Windows-native."
+description = "Local orchestrator for official coding-agent CLIs (Claude Code, Codex, Antigravity, Copilot, OpenCode) on your own logins: quota-aware routing, verify-first execution, Windows-native."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

@@ -53,6 +53,7 @@ from orchestra.modes.council import CouncilResult
 from orchestra.modes.pipelines import all_modes, get_mode
 from orchestra.modes.review import ReviewReport, git_diff
 from orchestra.modes.run import PlanDecision, RunReport
+from orchestra.project import suggest as suggest_project
 from orchestra.providers import ModelInfo, Provider, TaskRequest
 from orchestra.providers.base import Access, as_dict
 from orchestra.providers.claude_code import write_usage
@@ -390,6 +391,14 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
 
     init = commands.add_parser("init", help="write a commented user config to start from")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
+    init.add_argument(
+        "--project",
+        nargs="?",
+        const=".",
+        type=Path,
+        metavar="FOLDER",
+        help="show a [projects] table for a repository instead (checks, setup, files to copy)",
+    )
 
     commands.add_parser(
         "setup",
@@ -670,17 +679,20 @@ def _cmd_ask(args: argparse.Namespace) -> int:
 
 def _council_roles(
     router: Router, args: argparse.Namespace
-) -> tuple[list[roles.RoleSpec], roles.RoleSpec | None]:
+) -> tuple[list[roles.RoleSpec], roles.RoleSpec | None, list[roles.RoleSpec]]:
+    """Members, synthesizer, and who takes the place of a member that fails: nobody if the
+    user named the members."""
+    reserves: list[roles.RoleSpec] = []
     if args.members.strip().lower() == "auto":
-        members = autoroute.pick_members(router, max(2, args.size))
+        members, reserves = autoroute.pick_council(router, max(2, args.size))
     else:
         members = [member.with_defaults() for member in roles.parse_roles(args.members)]
     choice = args.synthesizer.strip().lower()
     if choice == "none":
-        return members, None
+        return members, None, reserves
     if choice == "auto":
-        return members, autoroute.pick_one(router, "synthesizer")
-    return members, roles.parse_role(args.synthesizer).with_defaults()
+        return members, autoroute.pick_one(router, "synthesizer"), reserves
+    return members, roles.parse_role(args.synthesizer).with_defaults(), reserves
 
 
 def _estimate_council(args: argparse.Namespace) -> int:
@@ -689,7 +701,7 @@ def _estimate_council(args: argparse.Namespace) -> int:
     _say_routing(args)
     with service.open_store(settings) as store:
         router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
-        members, synthesizer = _council_roles(router, args)
+        members, synthesizer, _ = _council_roles(router, args)
         calls = [
             estimate.Call(f"member {number}", member, 1, 1)
             for number, member in enumerate(members, 1)
@@ -712,9 +724,15 @@ def _cmd_council(args: argparse.Namespace) -> int:
 
     async def go(store: StateStore) -> CouncilResult:
         router = await autoroute.make_router(settings, providers, store, args.strategy)
-        members, synthesizer = _council_roles(router, args)
+        members, synthesizer, reserves = _council_roles(router, args)
         return await service.council(
-            providers, store, question, cwd, members=members, synthesizer=synthesizer
+            providers,
+            store,
+            question,
+            cwd,
+            members=members,
+            synthesizer=synthesizer,
+            reserves=reserves,
         )
 
     _say_routing(args)
@@ -1924,10 +1942,23 @@ def _write_user_config() -> Path:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = config.config_files()[0]
+    if args.project is not None:
+        # only shown: these lines decide what runs on this machine, so the user adds them
+        folder = args.project
+        if not folder.is_dir():
+            raise OrchestraError(f"not a folder: {folder}")
+        table = asyncio.run(_suggest_project(folder))
+        print(f"Check these lines and add them to {target}:\n", file=sys.stderr)
+        print(table, end="")
+        return 0
     if target.exists() and not args.force:
         raise OrchestraError(f"{target} already exists; use --force to overwrite")
     print(f"wrote {_write_user_config()}")
     return 0
+
+
+async def _suggest_project(folder: Path) -> str:
+    return await suggest_project(await repo_root(folder.resolve()))
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:

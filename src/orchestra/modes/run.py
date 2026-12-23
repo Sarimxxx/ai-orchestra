@@ -1074,6 +1074,7 @@ class RunEngine:
         failed = ctx.roles[role_name]
         if spent:
             ctx.down.add(_pool(failed))
+            service.forget_quota(failed.provider)
         if role_name == "worker" and not ctx.handoff:
             return None
         # A fresh router: the failure may have been this pool's limit.

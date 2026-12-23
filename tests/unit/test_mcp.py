@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from orchestra import autoroute, cli, service
+from orchestra.application import monitoring
 from orchestra.core import owner, terminal
 from orchestra.core.env import DEPTH_VAR
 from orchestra.core.errors import OrchestraError
@@ -20,6 +21,66 @@ from orchestra.mcp import tools
 from orchestra.mcp.tools import Workspace
 from orchestra.roles import RoleSpec
 from orchestra.routing.router import Ranked, RouteDecision
+
+FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
+_BINARIES = {"claude_code": "claude", "codex": "codex", "antigravity": "agy"}
+
+
+def _write_fake_config(
+    config_dir: Path,
+    scenarios: dict[str, str] | None = None,
+    *,
+    disabled: tuple[str, ...] = (),
+) -> None:
+    """Point configured CLIs at fake_cli.py and disable copilot/opencode."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+    chosen = {"claude_code": "ok", "codex": "ok", "antigravity": "ok", **(scenarios or {})}
+    lines = [
+        "[providers.copilot]",
+        "enabled = false",
+        "",
+        "[providers.opencode]",
+        "enabled = false",
+    ]
+    for section, binary in _BINARIES.items():
+        lines.append("")
+        lines.append(f"[providers.{section}]")
+        if section in disabled:
+            lines.append("enabled = false")
+            continue
+        exe = [sys.executable, str(FAKE), binary, chosen[section]]
+        lines.append(f"executable = [{', '.join(json.dumps(part) for part in exe)}]")
+        lines.append("timeout_s = 60")
+        lines.append("idle_timeout_s = 30")
+    (config_dir / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _init_repo(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (root / ".gitignore").write_text("prompts.log\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "init")
+
+
+async def _poll_done(space: Workspace, run_id: int, timeout_s: float = 20.0) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while loop.time() < deadline:
+        got = await tools.run_result(space, run_id)
+        if got["done"]:
+            return got
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"run {run_id} did not finish within {timeout_s}s")
 
 
 @pytest.fixture(autouse=True)
@@ -270,3 +331,277 @@ def test_a_child_of_a_running_owner_is_refused(tmp_path: Path) -> None:
         check=False,
     )
     assert child.returncode == 0, child.stderr
+
+
+# ---------------------------------------------------- async start -> result & read-only
+
+
+def test_council_start_and_poll_with_fakes(tmp_path: Path) -> None:
+    _write_fake_config(tmp_path / "config")
+    space = Workspace(tmp_path, cancel_poll_s=0.05)
+
+    async def run() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        started = await tools.council_start(space, "Which approach?", size=2)
+        final = await _poll_done(space, started["run_id"])
+        logs = await tools.run_log(space, started["run_id"])
+        hist = await tools.history(space, limit=10)
+        return started, final, logs, hist
+
+    started, final, logs, hist = asyncio.run(run())
+    assert started["mode"] == "council"
+    assert started["status"] == "running"
+    assert started["done"] is False
+    assert final["status"] == "done"
+    assert final["done"] is True
+    assert final["error"] is None
+    assert final["result"]["ok"] is True
+    assert len(final["result"]["members"]) == 2
+    assert final["result"]["synthesis"] is not None
+    assert logs["complete"] is True
+    assert logs["events"]
+    assert any(row["id"] == started["run_id"] for row in hist["runs"])
+
+
+def test_review_start_and_poll_with_fakes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_fake_config(
+        tmp_path / "config",
+        {"codex": "findings", "claude_code": "findings", "antigravity": "findings"},
+    )
+    space = Workspace(repo, cancel_poll_s=0.05)
+
+    # Empty diff fails synchronously without creating a run.
+    with pytest.raises(OrchestraError, match="nothing to review"):
+        asyncio.run(tools.review_start(space))
+
+    # A secret in the diff fails synchronously without creating a run.
+    secret_file = repo / "secret.py"
+    secret_file.write_text("KEY = 'AKIA" + "Q7RT2MXNB4WZ5KVJ'\n", encoding="utf-8")
+    with pytest.raises(OrchestraError, match="not reviewed, nothing was sent"):
+        asyncio.run(tools.review_start(space))
+    secret_file.unlink()
+
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+
+    async def run() -> tuple[dict[str, Any], dict[str, Any]]:
+        started = await tools.review_start(space)
+        final = await _poll_done(space, started["run_id"])
+        return started, final
+
+    started, final = asyncio.run(run())
+    assert started["mode"] == "review"
+    assert started["target"] == "HEAD"
+    assert started["status"] == "running"
+    assert final["status"] == "done"
+    assert final["done"] is True
+    assert final["error"] is None
+    assert final["result"]["ok"] is True
+    assert final["result"]["findings"]
+
+
+def test_council_start_reports_failed_when_all_agents_fail(tmp_path: Path) -> None:
+    _write_fake_config(
+        tmp_path / "config",
+        {"claude_code": "quota", "codex": "quota", "antigravity": "quota"},
+    )
+    space = Workspace(tmp_path, cancel_poll_s=0.05)
+
+    async def run() -> dict[str, Any]:
+        started = await tools.council_start(space, "q", size=2)
+        return await _poll_done(space, started["run_id"])
+
+    final = asyncio.run(run())
+    assert final["status"] == "failed"
+    assert final["done"] is True
+    assert final["error"]
+
+
+def test_council_start_can_be_cancelled(tmp_path: Path) -> None:
+    _write_fake_config(
+        tmp_path / "config",
+        {"claude_code": "hang", "antigravity": "hang"},
+        disabled=("codex",),
+    )
+    space = Workspace(tmp_path, cancel_poll_s=0.05)
+
+    async def run() -> dict[str, Any]:
+        started = await tools.council_start(space, "q", size=2)
+        settings = space.settings(space.project(None), None)
+        with service.open_store(settings) as store:
+            assert monitoring.request_cancel(store, started["run_id"]) == "running"
+        return await _poll_done(space, started["run_id"], timeout_s=15.0)
+
+    final = asyncio.run(run())
+    assert final["status"] == "cancelled"
+    assert final["done"] is True
+
+
+def test_workspace_close_cancels_running_background_jobs(tmp_path: Path) -> None:
+    _write_fake_config(
+        tmp_path / "config",
+        {"claude_code": "hang", "antigravity": "hang"},
+        disabled=("codex",),
+    )
+    space = Workspace(tmp_path, cancel_poll_s=0.5)
+
+    async def run() -> int:
+        started = await tools.council_start(space, "q", size=2)
+        await asyncio.sleep(0.05)
+        await space.close()
+        return int(started["run_id"])
+
+    run_id = asyncio.run(run())
+    settings = space.settings(space.project(None), None)
+    with service.open_store(settings) as store:
+        assert store.run_status(run_id) == "cancelled"
+
+
+def test_dead_owner_run_is_reaped_by_run_result_and_history(tmp_path: Path) -> None:
+    space = Workspace(tmp_path)
+    settings = space.settings(space.project(None), None)
+    db_path = settings.resolved_state_dir() / service.STATE_FILE_NAME
+    script = (
+        "import sys; from pathlib import Path;"
+        "from orchestra.core.state import StateStore;"
+        "s = StateStore(Path(sys.argv[1])); print(s.start_run('council')); s.close()"
+    )
+    first = int(
+        subprocess.run(
+            [sys.executable, "-c", script, str(db_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout.strip()
+    )
+    second = int(
+        subprocess.run(
+            [sys.executable, "-c", script, str(db_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout.strip()
+    )
+    got = asyncio.run(tools.run_result(space, first))
+    assert got["status"] == "cancelled"
+    assert got["done"] is True
+    hist = asyncio.run(tools.history(space, limit=10))
+    by_id = {row["id"]: row for row in hist["runs"]}
+    assert by_id[first]["status"] == "cancelled"
+    assert by_id[second]["status"] == "cancelled"
+
+
+def test_start_tools_enforce_both_recursion_guards_and_readers_stay_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _write_fake_config(tmp_path / "config")
+    space = Workspace(repo)
+    settings = space.settings(space.project(None), None)
+
+    # Guard 1: ORCHESTRA_DEPTH > 0
+    monkeypatch.setenv(DEPTH_VAR, "1")
+    for call in (
+        tools.council_start(space, "q"),
+        tools.review_start(space),
+    ):
+        with pytest.raises(OrchestraError, match="nested runs are refused"):
+            asyncio.run(call)
+    # Read-only tools still succeed while nested.
+    assert asyncio.run(tools.history(space)) == {"runs": []}
+    assert asyncio.run(tools.estimate(space, mode="fix"))["title"] == "run --mode fix"
+    with service.open_store(settings) as store:
+        assert store.list_runs(limit=10) == []
+
+    # Guard 2: running ancestor without ORCHESTRA_DEPTH
+    monkeypatch.delenv(DEPTH_VAR, raising=False)
+    with service.open_store(settings) as store:
+        active = store.start_run("run")
+    monkeypatch.setattr(owner, "ancestors", lambda: [owner.me()])
+    for call in (
+        tools.council_start(space, "q"),
+        tools.review_start(space),
+    ):
+        with pytest.raises(OrchestraError, match=f"run #{active} launched"):
+            asyncio.run(call)
+    with service.open_store(settings) as store:
+        assert [r.id for r in store.list_runs(limit=10)] == [active]
+        store.finish_run(active, "done")
+
+
+def test_read_only_tools_validate_bounds_and_missing_runs(tmp_path: Path) -> None:
+    space = Workspace(tmp_path)
+    with pytest.raises(OrchestraError, match="limit must be between"):
+        asyncio.run(tools.history(space, limit=0))
+    with pytest.raises(OrchestraError, match="limit must be between"):
+        asyncio.run(tools.history(space, limit=tools.MAX_HISTORY + 1))
+    with pytest.raises(OrchestraError, match="after must be"):
+        asyncio.run(tools.run_log(space, 1, after=-1))
+    with pytest.raises(OrchestraError, match="no run with id"):
+        asyncio.run(tools.run_log(space, 999))
+    with pytest.raises(OrchestraError, match="no run with id"):
+        asyncio.run(tools.run_result(space, 999))
+    with pytest.raises(OrchestraError, match="no run with id"):
+        asyncio.run(tools.run_diff(space, 999))
+
+
+def test_read_only_tools_history_log_diff_and_estimate(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write_fake_config(tmp_path / "config")
+    space = Workspace(repo)
+    settings = space.settings(space.project(None), None)
+    base = _git(repo, "rev-parse", "HEAD")
+    with service.open_store(settings) as store:
+        no_branch = store.start_run("ask")
+        store.finish_run(no_branch, "done")
+        run_id = store.start_run("run:fix")
+        branch = f"orchestra/{run_id}-fix"
+        _git(repo, "switch", "-q", "-c", branch)
+        (repo / "app.py").write_text("x = 2  # \x1b[31mred\x1b[0m\n", encoding="utf-8")
+        _git(repo, "commit", "-q", "-am", "agent work")
+        sha = _git(repo, "rev-parse", "--short", "HEAD")
+        _git(repo, "switch", "-q", "main")
+        for key, value in {
+            "repo": str(repo),
+            "branch": branch,
+            "base": base,
+            "commit": sha,
+            "proof": "tests",
+            "task": "fix x",
+        }.items():
+            store.set_meta(run_id, key, value)
+        store.add_event(run_id, "step \x1b[2Jone")
+        store.add_event(run_id, "step two")
+        store.finish_run(run_id, "done")
+
+    with pytest.raises(OrchestraError, match="has no branch"):
+        asyncio.run(tools.run_diff(space, no_branch))
+
+    diff = asyncio.run(tools.run_diff(space, run_id))
+    assert diff["branch"] == branch
+    assert "+x = 2" in diff["diff"]
+    assert "\x1b" not in diff["diff"]
+    assert diff["truncated"] is False
+
+    page1 = asyncio.run(tools.run_log(space, run_id, limit=1))
+    assert [e["line"] for e in page1["events"]] == ["step one"]
+    assert page1["more"] is True and page1["complete"] is False
+    page2 = asyncio.run(tools.run_log(space, run_id, after=page1["cursor"], limit=10))
+    assert [e["line"] for e in page2["events"]] == ["step two"]
+    assert page2["more"] is False and page2["complete"] is True
+
+    hist = asyncio.run(tools.history(space, limit=5, mode="run:fix"))
+    assert [row["id"] for row in hist["runs"]] == [run_id]
+
+    est = asyncio.run(tools.estimate(space, mode="fix"))
+    assert est["title"] == "run --mode fix"
+    assert isinstance(est["calls"], list)
+    assert isinstance(est["pools"], list)
+    assert isinstance(est["notes"], list)
+    with pytest.raises(OrchestraError, match="unknown mode"):
+        asyncio.run(tools.estimate(space, mode="no-such-mode"))

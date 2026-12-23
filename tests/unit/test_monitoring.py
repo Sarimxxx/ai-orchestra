@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from orchestra.application import monitoring
-from orchestra.core.state import CANCEL_KEY, PARENT_KEY, StateStore
+from orchestra.core.state import CANCEL_KEY, OWNER_STARTED, PARENT_KEY, StateStore
 from tests.unit.test_run import repo, run
 
 __all__ = ["repo"]  # the fixture
@@ -101,3 +103,53 @@ def test_a_finished_run_reads_complete(tmp_path: Path, repo: Path) -> None:
     assert page.complete and page.events[-1].line.startswith("[")
     assert [row[0].id for row in monitoring.recent(store, limit=5)] == [run_id]
     store.close()
+
+
+def test_reap_dead_handles_alive_finished_and_missing_token(tmp_path: Path) -> None:
+    with _store(tmp_path) as store:
+        alive_id = store.start_run("council")
+        done_id = store.start_run("council")
+        store.finish_run(done_id, "done")
+        no_token_id = store.start_run("council")
+        store._db.execute(
+            "DELETE FROM run_meta WHERE run_id = ? AND key = ?", (no_token_id, OWNER_STARTED)
+        )
+        assert not monitoring.reap_dead(store, alive_id)
+        assert not monitoring.reap_dead(store, done_id)
+        assert not monitoring.reap_dead(store, no_token_id)
+        assert store.run_status(alive_id) == "running"
+        assert store.run_status(done_id) == "done"
+        assert store.run_status(no_token_id) == "running"
+        with pytest.raises(KeyError):
+            monitoring.reap_dead(store, 999)
+
+
+def test_reap_dead_cancels_run_and_children_of_dead_process(tmp_path: Path) -> None:
+    db = tmp_path / "state.sqlite3"
+    script = (
+        "import sys; from pathlib import Path;"
+        "from orchestra.core.state import PARENT_KEY, StateStore;"
+        "s = StateStore(Path(sys.argv[1]));"
+        "p = s.start_run('council');"
+        "c = s.start_run('review');"
+        "s.set_meta(c, PARENT_KEY, str(p));"
+        "s.set_step(p, 0, 'run', 'running');"
+        "print(f'{p},{c}');"
+        "s.close()"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script, str(db)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout.strip()
+    parent_id, child_id = (int(part) for part in out.split(","))
+    with StateStore(db) as store:
+        assert monitoring.reap_dead(store, parent_id)
+        assert store.run_status(parent_id) == "cancelled"
+        assert store.run_status(child_id) == "cancelled"
+        assert [s[2] for s in store.steps(parent_id)] == ["cancelled"]
+        assert any("no longer running" in e.line for e in store.events([parent_id]))
+        assert any("no longer running" in e.line for e in store.events([child_id]))
+        assert not monitoring.reap_dead(store, parent_id)

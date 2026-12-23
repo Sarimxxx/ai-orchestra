@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from orchestra import autoroute, estimate
+from orchestra.checks import describe
 from orchestra.core.config import ModeSpec, Tier
 from orchestra.core.errors import OrchestraError
 from orchestra.modes.pipelines import get_mode
@@ -100,7 +101,9 @@ def failure_log(rung: Rung) -> str:
         lines += [f"step {s.kind}: {s.detail}" for s in report.steps if s.status == "failed"]
         lines += [f"note: {note}" for note in report.notes]
         check = report.verification
-        if check is not None and not check.passed and check.log.strip():
+        if check is not None and check.explained:
+            lines += ["Failed tests:", describe(check.failures)]
+        elif check is not None and not check.passed and check.log.strip():
             log = check.log.strip()
             if len(log) > FAILURE_LOG_LIMIT:
                 log = "[… start cut]\n" + log[-FAILURE_LOG_LIMIT:]

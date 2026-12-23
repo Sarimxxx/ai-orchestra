@@ -21,6 +21,7 @@ from orchestra.routing.costmodel import CostModel
 from orchestra.routing.pools import PoolView
 from orchestra.routing.router import Router, pool_of
 
+NOT_COUNTED = "Not counted: a second try or another agent after a failure."
 #: Steps in which the worker edits files; each is one worker call.
 WORKER_STEPS = ("repro", "implement", "tests", "docs")
 

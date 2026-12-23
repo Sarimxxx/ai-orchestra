@@ -582,25 +582,41 @@ class StateStore:
         """Finish a stopped run: its unfinished steps and the run become ``cancelled``."""
         self.close_run(run_id, "cancelled")
 
+    def cancel_orphan(self, run_id: int, pid: str, token: str) -> bool:
+        """Mark a running run ``cancelled`` if the process that is gone still owns it:
+        ``--resume`` may have taken the run over in the meantime."""
+        with self._transaction():
+            meta = self.meta(run_id)
+            if self.run_status(run_id) != "running":
+                return False
+            if (meta.get(OWNER_PID), meta.get(OWNER_STARTED)) != (pid, token):
+                return False
+            self._close(run_id, "cancelled")
+        return True
+
     def close_run(self, run_id: int, status: str) -> None:
         """Finish a run and its unfinished steps with ``status`` in one transaction."""
         with self._transaction():
-            self._db.execute(
-                "UPDATE run_steps SET status = ?, updated_at = ? "
-                "WHERE run_id = ? AND status = 'running'",
-                (status, datetime.now(UTC).timestamp(), run_id),
-            )
-            self.finish_run(run_id, status)
+            self._close(run_id, status)
+
+    def _close(self, run_id: int, status: str) -> None:
+        self._db.execute(
+            "UPDATE run_steps SET status = ?, updated_at = ? "
+            "WHERE run_id = ? AND status = 'running'",
+            (status, datetime.now(UTC).timestamp(), run_id),
+        )
+        self.finish_run(run_id, status)
 
     # ----------------------------------------------------------------- costs
     def isolated_attempts(
         self, provider: ProviderName, start: datetime, end: datetime
     ) -> tuple[str, list[AttemptRecord]] | None:
-        """One run between observations. Even a finished parallel run taints a delta."""
+        """One run between observations. Even a finished parallel run taints a delta. A run
+        without an end from days ago has crashed; it must not stop the measuring for good."""
         rows = self._db.execute(
             """SELECT id, mode FROM runs WHERE created_at <= ?
-               AND (finished_at IS NULL OR finished_at >= ?) LIMIT 2""",
-            (end.timestamp(), start.timestamp()),
+               AND (finished_at >= ? OR (finished_at IS NULL AND created_at >= ?)) LIMIT 2""",
+            (end.timestamp(), start.timestamp(), start.timestamp() - 86_400),
         ).fetchall()
         if len(rows) != 1:
             return None

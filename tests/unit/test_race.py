@@ -277,7 +277,8 @@ def test_no_winner_when_every_racer_fails(tmp_path: Path, repo: Path) -> None:
 
 
 def test_a_failed_plan_stops_the_race_before_any_racer(tmp_path: Path, repo: Path) -> None:
-    found, store = _race(tmp_path, repo, judge="garbage")
+    # nobody is left to plan: the planner's replacement would be one of the racers
+    found, store = _race(tmp_path, repo, judge="garbage", codex="garbage", claude="garbage")
     with store:
         assert found.status == "failed" and not found.entries
         assert found.notes[0].startswith("no shared plan")

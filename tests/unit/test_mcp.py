@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -464,11 +465,12 @@ def test_dead_owner_run_is_reaped_by_run_result_and_history(tmp_path: Path) -> N
     script = (
         "import sys; from pathlib import Path;"
         "from orchestra.core.state import StateStore;"
-        "s = StateStore(Path(sys.argv[1])); print(s.start_run('council')); s.close()"
+        "s = StateStore(Path(sys.argv[1])); run = s.start_run('council');"
+        "s.set_meta(run, 'cwd', sys.argv[2]); print(run); s.close()"
     )
     first = int(
         subprocess.run(
-            [sys.executable, "-c", script, str(db_path)],
+            [sys.executable, "-c", script, str(db_path), str(tmp_path)],
             capture_output=True,
             text=True,
             check=True,
@@ -477,7 +479,7 @@ def test_dead_owner_run_is_reaped_by_run_result_and_history(tmp_path: Path) -> N
     )
     second = int(
         subprocess.run(
-            [sys.executable, "-c", script, str(db_path)],
+            [sys.executable, "-c", script, str(db_path), str(tmp_path)],
             capture_output=True,
             text=True,
             check=True,
@@ -558,6 +560,7 @@ def test_read_only_tools_history_log_diff_and_estimate(tmp_path: Path) -> None:
     base = _git(repo, "rev-parse", "HEAD")
     with service.open_store(settings) as store:
         no_branch = store.start_run("ask")
+        store.set_meta(no_branch, "cwd", str(repo))
         store.finish_run(no_branch, "done")
         run_id = store.start_run("run:fix")
         branch = f"orchestra/{run_id}-fix"
@@ -605,3 +608,59 @@ def test_read_only_tools_history_log_diff_and_estimate(tmp_path: Path) -> None:
     assert isinstance(est["notes"], list)
     with pytest.raises(OrchestraError, match="unknown mode"):
         asyncio.run(tools.estimate(space, mode="no-such-mode"))
+
+
+def test_a_project_does_not_read_the_runs_of_another(tmp_path: Path) -> None:
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    for folder in (mine, other):
+        (folder / "sub").mkdir(parents=True)
+    space = Workspace(mine)
+    with service.open_store(space.settings(space.project(None), None)) as store:
+        runs = {}
+        for name, where in (("mine", mine), ("sub", mine / "sub"), ("other", other)):
+            runs[name] = store.start_run("council")
+            store.set_meta(runs[name], "cwd", str(where))
+            store.finish_run(runs[name], "done")
+        runs["unknown"] = store.start_run("ask")
+    shown = asyncio.run(tools.history(space, limit=10))["runs"]
+    assert {run["id"] for run in shown} == {runs["mine"], runs["sub"]}
+    for name in ("other", "unknown"):
+        for read in (tools.run_result, tools.run_log, tools.run_diff):
+            with pytest.raises(OrchestraError, match="no run with id"):
+                asyncio.run(read(space, runs[name]))
+
+
+def test_a_result_that_cannot_be_saved_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestra.core.state import StateStore
+
+    space = Workspace(tmp_path)
+    settings = space.settings(space.project(None), None)
+    with service.open_store(settings) as store:
+        run_id = store.start_run("council")
+    save = StateStore.set_meta
+
+    def locked(self: StateStore, run: int, key: str, value: str) -> None:
+        if key == tools.RESULT_META_KEY:
+            raise sqlite3.OperationalError("database is locked")
+        save(self, run, key, value)
+
+    monkeypatch.setattr(StateStore, "set_meta", locked)
+
+    async def work(_store: StateStore) -> int:
+        return 42
+
+    asyncio.run(
+        tools._run_background(
+            space,
+            settings,
+            run_id,
+            mode="council",
+            work=work,
+            format_result=lambda found: ({"answer": found}, None),
+        )
+    )
+    with service.open_store(settings) as store:
+        assert store.run_status(run_id) == "failed"
+        assert "locked" in store.meta(run_id)[tools.ERROR_META_KEY]

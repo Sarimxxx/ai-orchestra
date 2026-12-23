@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import filecmp
 import json
+import os
 import re
 import shutil
 from collections.abc import Iterable, Sequence
@@ -49,9 +50,9 @@ def is_manifest(path: str) -> bool:
     return _MANIFEST.fullmatch(path.rsplit("/", 1)[-1].casefold()) is not None
 
 
-async def refuse_recorded(repo: Path, names: Sequence[str]) -> None:
-    """Stop if git records one of the files to copy: the worktree has its own version, and
-    the copy would look like a change that nobody made."""
+async def check_files(repo: Path, names: Sequence[str]) -> None:
+    """Stop if a file cannot be copied. One that git records is in every worktree already, and
+    the copy would look like a change that nobody made. A link may lead anywhere."""
     if not names:
         return
     listed = await git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *names)
@@ -62,15 +63,27 @@ async def refuse_recorded(repo: Path, names: Sequence[str]) -> None:
             f"[projects] copy: git records {visible(found[0])}, so every worktree has it; "
             "take it out of the list"
         )
+    for name in names:
+        _source(repo, name)
 
 
-def bring(workspace: Workspace, target: Path) -> None:
-    """Copy the files that git does not record from the user's checkout into ``target``."""
-    for name in workspace.private:
-        source, place = workspace.repo / name, target / name
-        if not source.exists():
-            raise OrchestraError(f"[projects] copy: {source} does not exist")
+def _source(repo: Path, name: str) -> Path:
+    source = repo / name
+    refuse_links(repo, [name])
+    if _is_link(source):
+        raise OrchestraError(f"[projects] copy: {source} is a link; name the file itself")
+    if not source.exists():
+        raise OrchestraError(f"[projects] copy: {source} does not exist")
+    return source
+
+
+def bring(workspace: Workspace, names: Sequence[str], target: Path) -> None:
+    """Copy files that git does not record from the user's checkout into ``target``."""
+    for name in names:
+        source, place = _source(workspace.repo, name), target / name
         refuse_links(target, [name])
+        if _is_link(place):
+            raise OrchestraError(f"{place} is a link; stopped")
         place.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
             shutil.copytree(source, place, ignore=_links, dirs_exist_ok=True)
@@ -84,8 +97,11 @@ def _links(folder: str, names: list[str]) -> list[str]:
 
 
 def _is_link(path: Path) -> bool:
-    # is_junction: Python 3.12; before that a junction resolves to another place
-    return path.is_symlink() or path.resolve() != path.parent.resolve() / path.name
+    """A symlink, or a Windows junction, which is no symlink for Python."""
+    if path.is_symlink():
+        return True
+    real, plain = path.resolve(), path.parent.resolve() / path.name
+    return os.path.normcase(real) != os.path.normcase(plain)
 
 
 def untouched(workspace: Workspace, name: str) -> bool:

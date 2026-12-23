@@ -406,6 +406,14 @@ async def detected_plan(provider: Provider) -> PlanKind | None:
     return await asyncio.shield(command.plans[provider.name])
 
 
+class _NoReadingError(OrchestraError):
+    """The quota could not be read; what was learned about paid credits still counts."""
+
+    def __init__(self, message: str, paid: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.paid = tuple(paid)
+
+
 async def _probe_quota(
     provider: Provider, *, check_paid: bool
 ) -> tuple[list[QuotaSnapshot], list[str]]:
@@ -417,7 +425,7 @@ async def _probe_quota(
         if not snapshots or any(
             not any(w.used_fraction is not None for w in s.windows) for s in snapshots
         ):
-            raise OrchestraError("no readable quota windows")
+            raise _NoReadingError("no readable quota windows", paid)
         return snapshots, paid
 
     try:
@@ -426,16 +434,19 @@ async def _probe_quota(
         try:
             return await read()
         except Exception as exc:
-            raise OrchestraError(f"quota unavailable: {exc}") from exc
+            paid = exc.paid if isinstance(exc, _NoReadingError) else ()
+            raise _NoReadingError(f"quota unavailable: {exc}", paid) from exc
 
 
-def _cached(provider: Provider, store: StateStore, error: str | None = None) -> list[QuotaView]:
+def _cached(
+    provider: Provider, store: StateStore, error: str | None = None, paid: tuple[str, ...] = ()
+) -> list[QuotaView]:
     """What was read last. A CLI that can be asked at any time vouches for 15 minutes only.
     For Claude (known after a run, or while its status line is drawn) and the others an old
     observation still counts: use only grows until the window resets."""
     now = datetime.now(UTC)
     views = [
-        QuotaView(provider.name, s, False, error, s.paid)
+        QuotaView(provider.name, s, False, error, paid or s.paid)
         for s in store.latest_quota(provider.name)
         if (s.current(now) or not provider.direct_quota)
         and any(w.used_fraction is not None for w in s.windows)
@@ -455,15 +466,45 @@ def _observe(store: StateStore, snapshot: QuotaSnapshot) -> None:
     store.record_quota(snapshot)
 
 
+def _not_less(snapshot: QuotaSnapshot, stored: Sequence[QuotaSnapshot]) -> QuotaSnapshot:
+    """A usage file with what was already seen of the same windows. An idle Claude session may
+    write an old value again; until the window resets, use only grows."""
+    seen = [w for s in stored if s.pool == snapshot.pool for w in s.windows]
+    windows = []
+    for window in snapshot.windows:
+        same = [
+            w.used_fraction or 0.0
+            for w in seen
+            if w.kind == window.kind
+            and w.resets_at is not None
+            and window.resets_at is not None
+            and abs(w.resets_at - window.resets_at) < timedelta(minutes=5)
+        ]
+        used = max([window.used_fraction or 0.0, *same])
+        windows.append(window.model_copy(update={"used_fraction": used}))
+    return snapshot.model_copy(update={"windows": tuple(windows)})
+
+
 async def _read_quota(provider: Provider, store: StateStore) -> list[QuotaView]:
     try:
         snapshots, paid = await _probe_quota(provider, check_paid=not provider.settings.allow_paid)
-    except OrchestraError as exc:
-        return _cached(provider, store, str(exc))
+    except _NoReadingError as exc:
+        return _cached(provider, store, str(exc), exc.paid)
+    # nobody can ask Claude about credits, so there is nothing to have left unchecked
+    unchecked = provider.settings.allow_paid and provider.direct_quota
+    warnings = ("paid credits not checked",) if unchecked else tuple(paid)
+    if not provider.direct_quota:
+        snapshots = [_not_less(s, store.latest_quota(provider.name)) for s in snapshots]
     for snapshot in snapshots:
-        warnings = ("paid credits not checked",) if provider.settings.allow_paid else tuple(paid)
         _observe(store, snapshot.model_copy(update={"paid": warnings}))
     return [QuotaView(provider.name, s, True, paid=tuple(paid)) for s in snapshots]
+
+
+def _outdated(read: asyncio.Task[list[QuotaView]], now: datetime) -> bool:
+    """A stored reading was not new when this command took it, and has its own end."""
+    if not read.done() or read.cancelled() or read.exception() is not None:
+        return False
+    return any(v.snapshot and not v.fresh and not v.snapshot.current(now) for v in read.result())
 
 
 async def collect_quota(
@@ -479,7 +520,7 @@ async def collect_quota(
             return await _read_quota(provider, store)
         now = datetime.now(UTC)
         started, read = command.reads.get(provider.name, (now, None))
-        if read is None or now - started > FRESH_FOR:  # a long run asks again
+        if read is None or now - started > FRESH_FOR or _outdated(read, now):
             started, read = now, asyncio.create_task(_read_quota(provider, store))
             command.reads[provider.name] = (started, read)
         return await asyncio.shield(read)

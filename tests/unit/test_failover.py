@@ -149,10 +149,10 @@ def test_a_limit_at_the_first_edit_brings_another_worker(tmp_path: Path, repo: P
     assert workers == ["codex", "antigravity"], "not the critic's vendor while there is another"
     assert report.roles["critic"].startswith("claude-code")
     assert report.proof == "tests+review"
-    log = (Path(report.worktree or "") / "prompts.log").read_text(encoding="utf-8")
-    assert "stopped in the middle" in log, "the new worker must know about half-done edits"
+    committed = git(repo, "show", "--name-only", "--format=", report.branch or "").split()
+    assert committed == ["app.py"], "half an edit of the first worker is not the second one's"
     body = git(repo, "log", "-1", "--format=%b", report.branch or "")
-    assert "worker antigravity" in body and "codex" in body, "its edits may be in the commit"
+    assert "worker antigravity" in body and "took over from codex" in body
 
 
 def test_the_critic_never_shares_the_new_workers_vendor(tmp_path: Path, repo: Path) -> None:

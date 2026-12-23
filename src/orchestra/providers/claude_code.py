@@ -293,17 +293,28 @@ def _usage_snapshot(data: dict[str, Any], observed: datetime) -> QuotaSnapshot:
 
 
 def write_usage(path: Path, limits: dict[str, Any]) -> str:
-    """Publish only the two public windows. Concurrent writers never share a temp file."""
+    """Publish only the two public windows. Concurrent writers never share a temp file.
+
+    Every open Claude session draws a status line, an idle one with the numbers of its last
+    answer. Use only grows until a window resets, so the higher value of a window stays."""
     path = usage_path(path)
     now = datetime.now(UTC)
     _usage_snapshot(limits, now)
+    try:
+        before = as_dict(json.loads(path.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError, RecursionError):
+        before = {}
     data: dict[str, Any] = {"updated_at": now.timestamp()}
     parts = []
     for key, kind in _WINDOWS:
         window = as_dict(limits.get(key))
         if window:
-            data[key] = {field: window[field] for field in ("used_percentage", "resets_at")}
-            parts.append(f"{kind} {window['used_percentage']:.0f}%")
+            old, used = as_dict(before.get(key)), window["used_percentage"]
+            known = old.get("used_percentage")
+            if old.get("resets_at") == window["resets_at"] and isinstance(known, int | float):
+                used = min(100, max(used, known))
+            data[key] = {"used_percentage": used, "resets_at": window["resets_at"]}
+            parts.append(f"{kind} {used:.0f}%")
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)

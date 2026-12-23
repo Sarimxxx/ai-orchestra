@@ -145,16 +145,22 @@ never on the same quota pool, and from another vendor if there is one. It keeps 
   needs another critic and there is none, the worker is not replaced and the run stops.
 - A race and the escalation ladder choose their workers themselves, so there only the planner
   and the scout are replaced. `handoff = false` does the same for a single run.
-- A new worker finds the changes of the one before in the worktree and is told so. The commit
-  names both.
+- What a worker left half done in the step where it failed is undone before the next one starts;
+  the log names the git tree that keeps it. Otherwise the new worker would answer for it, and a
+  critic of the first one's vendor could review it. The commit names both workers.
+- An agent that failed in a role does not get it back, so the number of calls has a limit.
+- `--resume` asks the router again: an agent whose pool is closed by now is replaced, or the run
+  waits.
 
 ### The project profile (phase 17)
 A worktree has only what git records. `[projects."<folder>"]` in the user's file says what else
 the checks need: `commands` (each with a folder of its own), `setup` (`npm ci`), `copy`
 (`.env`) and `protect` (files that only an npm script or a Makefile names).
 - Every worktree gets it, the clean ones too, so a second run is a fair comparison.
-- The setup runs before the first agent is asked: a wrong profile costs no quota. It runs again
-  when the change touches what it installs from; if it fails then, the change is red.
+- The setup runs before the first agent is asked: a wrong profile costs no quota. (A race or the
+  ladder has asked its shared planner by then; only the list of files is checked before.) It may
+  not change what git records, and what it did change is undone. It runs again when the change
+  touches what it installs from; if it fails then, the change is red.
 - Copied files are never part of a diff or a commit, whatever becomes of `.gitignore`. The
   agents can read them.
 - A repository cannot bring such a table: it would choose commands and have files copied.
@@ -196,8 +202,8 @@ a user without a second vendor must still be able to work. What changes is what 
   that changes the checks: the critic and a person see it in the diff.
 - Outside pytest, the step that proves a reproduction sees that the checks fail, not which test
   failed. Where they were red already, the new test may reproduce nothing.
-- With ten or more failures pytest stops early, so what failed before the run cannot be told
-  apart and the worker has to repair it all.
+- With ten or more failures after the change pytest stops early, so what failed before the run
+  cannot be told apart and the worker has to repair it all.
 - A test that failed before for the same reason, although the task is about it, does not stop
   the run if the task does not name it. The level says that no test backs the result.
 - Unit tests inside a source file (Rust, doctests, in-source Vitest) are code by path, so an edit
@@ -220,5 +226,8 @@ a user without a second vendor must still be able to work. What changes is what 
   runner. If the code needs it, an honest change gets `tests-changed`.
 - Exit code 0 of any other tool (a custom command, `npm test`, `dotnet test`, Gradle)
   is trusted, even if it ran zero tests.
-- After a handoff the critic may come from the stuck worker's vendor (ADR 0007), so it may
-  see some of its own vendor's lines.
+- After a handoff, or when a worker fails in a repair round, the critic may come from the vendor of
+  an earlier worker (ADR 0007), so it may see some of its own vendor's lines. That happens only if
+  no third vendor is available.
+- Pools are checked when a run starts, is resumed or changes an agent, not before every call: a run
+  can go over your reserve by what its own agents use.

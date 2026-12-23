@@ -85,9 +85,11 @@ def assess(  # noqa: PLR0911 - one return per state reads best
         if window is not None
     ]
     windows = (("5-hour", five), ("weekly", week), *(("other", w) for w in others))
-    if full := _exhausted(routing, budget, allow_paid, windows):
+    reserved = reserve > 0 and used_5h is not None and used_5h >= 1.0 - reserve
+    full = _exhausted(routing, budget, allow_paid, windows)
+    if full and (full[0] == "blocked" or not reserved):  # paid usage does not lift the reserve
         return view(*full)
-    if reserve > 0 and used_5h is not None and used_5h >= 1.0 - reserve:
+    if reserved and used_5h is not None:
         resets = five.resets_at if five else None
         return view(
             "blocked", f"5-hour window {used_5h:.0%} used; {reserve:.0%} kept for you", resets

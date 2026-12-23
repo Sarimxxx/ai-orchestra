@@ -224,6 +224,8 @@ def test_cost_between_reads(store: StateStore, parallel: bool) -> None:
 
     before = sample(0.1)
     before = before.model_copy(update={"observed_at": before.observed_at - timedelta(seconds=1)})
+    crashed = store.start_run("run:fix")  # days ago, and nobody ever closed it
+    store._db.execute("UPDATE runs SET created_at = created_at - 200000 WHERE id = ?", (crashed,))
     run = store.start_run("run:auto")
     other = store.start_run("run:docs") if parallel else None
     store.record_attempt(

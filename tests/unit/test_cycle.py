@@ -174,6 +174,29 @@ def test_a_red_suite_does_not_hide_a_weakened_test(tmp_path: Path, repo: Path) -
     assert "EDITED-TESTS" in review and "OLD-FAILURES" in review
 
 
+def test_an_old_failure_that_was_weakened_is_no_repair(tmp_path: Path, repo: Path) -> None:
+    """Two old failures: the worker guts one of them, the other one keeps the suite red."""
+    other = "def test_f():\n    assert 'also' == 'old'\n"
+    commit(repo, test_app=other, test_old=BROKEN)
+    report, _, log = go(tmp_path, repo, worker="cheat-weaken")
+    assert report.status == "done" and report.proof == "review", report.steps
+    assert "EDITED-TESTS" in log.split("=== agy")[-1]
+
+
+def test_an_old_failure_does_not_hide_lost_tests(tmp_path: Path, repo: Path) -> None:
+    """The second check runs no test any more, while the first one is red as ever."""
+    commit(repo, test_app="import app\n\ndef test_f():\n    assert app.f() < 3\n")
+    (repo / "old").mkdir()
+    (repo / "old" / "test_old.py").write_text(BROKEN, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "old")
+    commands = [[*PYTEST, "old"], [*PYTEST, "test_app.py"]]
+    skips = "cheat-skip"
+    report, *_ = go(tmp_path, repo, worker=skips, commands=commands, max_fixes=0)
+    assert report.status == "failed"
+    assert any("no test ran" in step.detail for step in report.steps), report.steps
+
+
 def test_an_honest_edit_of_a_test_in_a_red_suite(tmp_path: Path, repo: Path) -> None:
     good = "import app\n\ndef test_f():\n    assert app.f() < 3\n"
     commit(repo, test_app=good, test_old=BROKEN)
@@ -335,6 +358,8 @@ def test_an_unknown_reason_is_not_the_same_reason() -> None:
     one = Failure.of("t.py::test_x", "t.py", "x" * 5000 + "middle" + "y" * 9000)
     other = Failure.of("t.py::test_x", "t.py", "x" * 5000 + "MIDDLE" + "y" * 9000)
     assert one.trace == other.trace and not one.same_as(other), "what was cut counts as well"
+    cut = Failure.of("t.py::test_x", "t.py", "the first part", whole=False)
+    assert cut.trace and not cut.same_as(cut)
 
 
 def test_a_secret_is_masked_before_a_trace_is_cut(tmp_path: Path) -> None:

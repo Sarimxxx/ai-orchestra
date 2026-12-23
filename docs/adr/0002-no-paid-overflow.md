@@ -54,6 +54,9 @@ user's choice per vendor, never the default (audit G2, G9).
   line, so a file that is older than 15 minutes, or has a window that was reset, is only
   no live value. Then the last stored observation counts, whatever its age: use only grows
   until the window resets. Without any, the state stays unknown, as before.
+- A sign of paid credits counts even when the windows cannot be read, and paid usage does not lift
+  the reserve. An agent that you name yourself (`--provider`, `--members`, `--critics`) runs even if
+  its pool is closed: that is your decision, and the CLI may spend credits then.
 - Windows are optional. Apply limits to the windows actually reported. No usable
   window means the probe failed. A failed probe gives no evidence of a reset.
 - One CLI command shares a quota read across its routing decisions for 15 minutes, or until

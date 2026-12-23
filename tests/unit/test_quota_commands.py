@@ -290,6 +290,17 @@ def test_a_long_command_reads_the_quota_again(
         assert probe.await_count == before + 2, "a limit was hit in between"
 
 
+def test_contracts_try_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    from orchestra.providers import contracts
+
+    codex = make(Codex)
+    status = asyncio.run(codex.auth_status())
+    probe = AsyncMock(side_effect=[OSError("busy"), status])
+    monkeypatch.setattr(codex, "auth_status", probe)
+    rows = {name: ok for name, ok, _ in asyncio.run(contracts.check(codex))}
+    assert rows["status"] and probe.await_count == 2
+
+
 def test_contracts_need_a_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from orchestra.core.errors import OrchestraError
     from orchestra.providers import contracts

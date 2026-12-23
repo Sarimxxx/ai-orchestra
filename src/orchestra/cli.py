@@ -560,6 +560,7 @@ def _show_estimate(args: argparse.Namespace, found: estimate.Estimate) -> int:
         _print_json(found.as_json())
     else:
         print("\n".join(estimate.render(found)))
+        print(estimate.NOT_COUNTED)
     return 0
 
 

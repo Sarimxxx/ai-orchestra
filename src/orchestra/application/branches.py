@@ -42,6 +42,13 @@ class RunDiff:
     stat: str
     diff: str
     truncated: bool
+    #: The commit that was compared with the run's base.
+    head: str = ""
+
+    @property
+    def proof(self) -> str | None:
+        """What backs this diff: nothing known if the branch has moved since the run."""
+        return self.branch.proof if self.head == self.branch.proof_commit else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,10 +110,11 @@ async def diff(store: StateStore, run_id: int, *, limit: int = DIFF_LIMIT) -> Ru
     found = run_branch(store, run_id)
     if not await _branch_exists(found.repo, found.branch):
         raise OrchestraError(f"branch {found.branch} no longer exists (cleaned up?)")
-    span = (found.base, f"refs/heads/{found.branch}", "--")
+    head = (await _git_text(found.repo, "rev-parse", f"refs/heads/{found.branch}")).strip()
+    span = (found.base, head, "--")
     stat = await _git_text(found.repo, "diff", "--no-color", "--no-ext-diff", "--stat", *span)
     text = await _git_text(found.repo, "diff", "--no-color", "--no-ext-diff", *span)
-    return RunDiff(found, stat.strip(), text[:limit], truncated=len(text) > limit)
+    return RunDiff(found, stat.strip(), text[:limit], truncated=len(text) > limit, head=head)
 
 
 async def _current_branch(repo: Path) -> str:

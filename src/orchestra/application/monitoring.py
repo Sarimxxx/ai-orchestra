@@ -156,8 +156,7 @@ def reap_dead(store: StateStore, run_id: int) -> bool:
     if owner.alive(int(raw_pid), token):
         return False
     note = f"cancelled: owner process {raw_pid} is no longer running"
-    for member in runctl.family(store, run_id):
-        if store.run_status(member) == RUNNING:
-            store.mark_cancelled(member)
-            store.add_event(member, note)
-    return True
+    found = [x for x in runctl.family(store, run_id) if store.cancel_orphan(x, raw_pid, token)]
+    for member in found:
+        store.add_event(member, note)
+    return bool(found)

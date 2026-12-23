@@ -77,3 +77,9 @@ common way these clients take tools, with typed arguments and structured results
   marks open runs `cancelled` when the client session closes; `serve()` also cancels
   leftovers on exit. `run_result`, `run_log` and `history` call `monitoring.reap_dead` to
   mark runs whose owner process (PID plus start token) has exited as `cancelled`.
+- `history`, `run_result`, `run_log` and `run_diff` show only runs of the project the client works
+  in (or of a folder above or below it). All projects share one database, and another vendor's
+  agent has no business in it. Runs that do not say where they worked (`ask` and `council` of the
+  CLI) are left out. `run_diff` names a `proof` only while the branch is where the run left it.
+- `ask`, `council` and `review`, which answer in the same call, do not watch `orchestra cancel`; the
+  client ends them by closing the call.

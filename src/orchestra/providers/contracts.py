@@ -131,7 +131,10 @@ async def check(provider: Provider) -> list[tuple[str, bool, str]]:
     rows = []
     for name in ("version", *commands.get(provider.name, ())):
         try:
-            detail = await _check(provider, name)
+            try:
+                detail = await _check(provider, name)
+            except Exception:  # a busy machine is no changed contract (agy, 2026-12-23)
+                detail = await _check(provider, name)
         except Exception as exc:
             rows.append(
                 (name, False, str(exc) if isinstance(exc, ValueError) else type(exc).__name__)

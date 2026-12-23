@@ -18,6 +18,7 @@ Verified on codex-cli 0.177.4 (2026-12-13):
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -45,7 +46,7 @@ from orchestra.providers.base import (
 )
 
 POOL = "codex"
-_RPC_TIMEOUT_S = 30.0
+_RPC_TIMEOUT_S = 60.0
 
 
 class Codex(Provider):
@@ -240,11 +241,17 @@ async def _rpc(
 ) -> dict[str, Any]:
     message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
     await session.send_line(json.dumps(message).encode("utf-8"))
+    try:
+        # one limit for the reply: notifications in between must not start it anew
+        async with asyncio.timeout(_RPC_TIMEOUT_S):
+            return await _reply(session, request_id, method)
+    except TimeoutError as exc:
+        raise ProviderError("timeout", f"codex app-server: no reply to {method}") from exc
+
+
+async def _reply(session: ProcessSession, request_id: int, method: str) -> dict[str, Any]:
     while True:
-        try:
-            line = await session.read_line(_RPC_TIMEOUT_S)
-        except TimeoutError as exc:
-            raise ProviderError("timeout", f"codex app-server: no reply to {method}") from exc
+        line = await session.read_line(_RPC_TIMEOUT_S)
         if not line:
             stderr = session.stderr_text.strip()
             raise ProviderError(

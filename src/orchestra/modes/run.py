@@ -36,10 +36,10 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from orchestra import autoroute, guard, originals, project, scope, service
-from orchestra.checks import Check, describe
+from orchestra.checks import Check, Failure, describe
 from orchestra.core import progress
 from orchestra.core.config import ModeSpec, Project, Settings, Strategy
-from orchestra.core.errors import DiffTooLargeError, OrchestraError
+from orchestra.core.errors import DiffTooLargeError, NoAgentError, OrchestraError
 from orchestra.core.models import Proof, ProviderName
 from orchestra.core.state import PARENT_KEY, StateStore
 from orchestra.events import (
@@ -92,6 +92,7 @@ from orchestra.workspace import (
     python_path,
     refuse_moved,
     repo_root,
+    return_to,
     set_up,
     show_command,
     slugify,
@@ -155,8 +156,8 @@ PASSING_ERRORS: frozenset[ErrorKind] = frozenset({"failed", "invalid-output"})
 SPENT_ERRORS: frozenset[ErrorKind] = frozenset({"quota", "auth"})
 
 INTERRUPTED = (
-    "An agent that worked on this step before you was stopped in the middle ({}). Its changes, "
-    "if any, are in the working tree: keep what is right, undo what is wrong, and finish the step."
+    "Your last attempt at this step was stopped in the middle ({}). Its changes, if any, are in "
+    "the working tree: keep what is right, undo what is wrong, and finish the step."
 )
 WORKER_RULES = (
     "Rules: make the minimal change that fully solves the task; work only inside the current "
@@ -288,7 +289,7 @@ class _Context:
     #: or it is documentation, which cannot repair any.
     failed_before: bool = False
     #: Tests that fail now exactly as they did before the run, unless the task names them.
-    inherited: frozenset[str] = frozenset()
+    inherited: tuple[Failure, ...] = ()
     #: The reproduction test, once it is written.
     lock: _Lock | None = None
     #: A failed critic was already replaced (once per run).
@@ -297,6 +298,8 @@ class _Context:
     shown: set[tuple[str, str]] = field(default_factory=set)
     #: Quota pools (provider, pool) that failed with :data:`SPENT_ERRORS`.
     down: set[tuple[str, str]] = field(default_factory=set)
+    #: The pools whose agent failed in a role: it does not get that role back.
+    gave_up: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     #: Where notes go; a plan made for a race or a ladder has no report of its own.
     report: RunReport | None = None
     #: Agents that joined the run count as busy until it ends.
@@ -362,18 +365,22 @@ def _how_to_check(checks: Sequence[Check], workspace: Workspace | None) -> str:
     return "\n".join(lines)
 
 
-def _what_failed(result: VerifyResult, inherited: Collection[str] = ()) -> str:
+def _what_failed(result: VerifyResult, inherited: Collection[Failure] = ()) -> str:
     """For a repair: the failed tests with their traces if pytest told them all, else the log.
     Tests that are not the worker's fault are only named."""
     if not result.explained:
         return data_block("TEST-LOG", result.log)
-    text = data_block(
-        "FAILED-TESTS", describe(f for f in result.failures if f.test not in inherited)
-    )
+    text = data_block("FAILED-TESTS", describe(f for f in result.failures if f not in inherited))
     if inherited:
         text += "\n\nThese failed before you started, too. Leave them alone:\n"
-        text += data_block("FAILED-BEFORE", "\n".join(sorted(inherited)))
+        text += data_block("FAILED-BEFORE", "\n".join(sorted(f.test for f in inherited)))
     return text
+
+
+def _as_red(again: VerifyResult, inherited: Collection[Failure]) -> bool:
+    """Whether another run fails only with the tests that failed before the run and still do:
+    neither a new failure nor an old one that an edit made pass."""
+    return again.explained and all(any(map(x.same_as, inherited)) for x in again.failures)
 
 
 async def _known(result: VerifyResult) -> VerifyResult:
@@ -400,20 +407,20 @@ def _usable(decision: RouteDecision, without: Collection[tuple[str, str]]) -> Ro
 
 
 def _other_agent(
-    router: Router, role_name: str, failed: RoleSpec, *, avoid: Collection[str] = ()
+    router: Router,
+    role_name: str,
+    failed: RoleSpec,
+    *,
+    avoid: Collection[str] = (),
+    without: Collection[tuple[str, str]] = (),
 ) -> RoleSpec | None:
-    """Who can play ``role_name`` in place of ``failed``: never from its quota pool or from the
-    vendors to ``avoid``, and another vendor before another pool of the same one."""
+    """Who can play ``role_name`` in place of ``failed``: never from its quota pool, from one of
+    ``without`` or from the vendors to ``avoid``, and another vendor before another pool of the
+    same one."""
     decision = router.decide(role_name, exclude_vendors=avoid, unpinned=True)
-    others = [item.role for item in decision.ranked if _pool(item.role) != _pool(failed)]
+    used = {_pool(failed), *without}
+    others = [item.role for item in decision.ranked if _pool(item.role) not in used]
     return min(others, key=lambda role: role.vendor == failed.vendor, default=None)
-
-
-def _after_failure(prompt: str, result: TaskResult, access: Access) -> str:
-    """The prompt for the next try: files may be half edited."""
-    if access != "workspace-write":
-        return prompt
-    return f"{prompt}\n\n{INTERRUPTED.format(result.error)}"
 
 
 def _answered(review: ReviewReport) -> bool:
@@ -508,6 +515,9 @@ class RunEngine:
         ``orchestra cancel`` on ``run_id`` stops it too: the result is then no plan."""
         ctx = _Context(run_id, mode, task, cwd, {"planner": planner})
         try:
+            if mode.writes:  # the runs that follow would all stop there, after this call
+                repo = await repo_root(cwd)
+                await project.check_files(repo, self.settings.project(repo).files)
             with ctx.held:
                 finished, outcome = await self._cancellable(run_id, self._plan(ctx))
         except OrchestraError as exc:
@@ -583,7 +593,6 @@ class RunEngine:
                     self.store.set_meta(run_id, key, value)
                 ctx.checks = await self._commands(ctx.workspace.path, repo)
                 self.store.set_meta(run_id, "checks", json.dumps([c.dump() for c in ctx.checks]))
-                await self._prepare(ctx)
             return await self._execute(ctx, report)
         except Exception:
             self._close_if_open(run_id)
@@ -672,6 +681,7 @@ class RunEngine:
             ctx.workspace = replace(ctx.workspace, private=private)
             if "prepared" in meta:  # what was installed then came from the code of that time
                 ctx.setup_tree = ctx.workspace.base
+                ctx.setup_broken = meta.get("setup.broken") == "1"
         if "repro.lock" in meta:
             stored = json.loads(meta["repro.lock"])
             ctx.lock = _Lock(stored["tree"], tuple(stored["files"]), tuple(stored["loose"]))
@@ -685,14 +695,41 @@ class RunEngine:
             roles={name: str(role) for name, role in roles.items()},
         )
         report.notes.append(f"resumed run {run_id}")
+        ctx.report = report
         with self._busy(roles):
             try:
-                if ctx.workspace is not None and "prepared" not in meta:
-                    await self._prepare(ctx)  # it failed then, or the profile is new
+                await self._refuse_closed_pools(ctx)
                 return await self._execute(ctx, report)
             except Exception:
                 self._close_if_open(run_id)
                 raise
+
+    async def _refuse_closed_pools(self, ctx: _Context) -> None:
+        """A resumed run must not go on with an agent that the router would refuse today: its
+        limit may be spent, your reserve reached, or paid credits switched on since."""
+        done = {kind for _, kind, status, _ in self.store.steps(ctx.run_id) if status == "done"}
+        router = await autoroute.make_router(
+            self.settings, self.providers, self.store, self.strategy, load=self.load
+        )
+        over = {"planner": "plan", "scout": "research"}
+        for name, role in list(ctx.roles.items()):
+            view = router.pools.get(_pool(role))
+            if view is None or view.state != "blocked" or over.get(name) in done:
+                continue
+            fresh = None
+            if name == "worker" and ctx.handoff:
+                fresh = self._next_worker(ctx, router, role, stuck=False)
+            elif name != "worker":
+                worker = ctx.roles.get("worker")
+                avoid = {worker.vendor} if worker and name == "critic" else set()
+                fresh = _other_agent(router, name, role, avoid=avoid)
+            if fresh is None:
+                raise NoAgentError(
+                    f"{name} {role}: pool {view.pool} blocked: {view.reason}; resume the run later",
+                    parked=True,
+                )
+            self._assign(ctx, name, fresh)
+            ctx.note(f"{name} {role} is not available ({view.reason}); {fresh} took over")
 
     def _busy(self, roles: Mapping[str, RoleSpec]) -> contextlib.AbstractContextManager[None]:
         """Count the run's providers as busy; entered right after routing, before any await."""
@@ -734,30 +771,48 @@ class RunEngine:
         found = self._configured(repo)
         return found or [Check.of(x) for x in await detect_commands(workspace_path, repo)]
 
-    async def _prepare(self, ctx: _Context) -> None:
+    async def _prepare(self, ctx: _Context, workspace: Workspace) -> None:
         """Give the new worktree what the checks need and git does not record. It happens
-        before the first agent is asked: a setup that fails must not cost quota."""
-        assert ctx.workspace is not None  # noqa: S101 - only called for writing modes
-        await project.refuse_recorded(ctx.workspace.repo, ctx.project.files)
-        ctx.workspace = workspace = replace(ctx.workspace, private=ctx.project.files)
-        self.store.set_meta(ctx.run_id, "private", json.dumps(ctx.project.files))
-        await asyncio.to_thread(project.bring, workspace, workspace.path)
+        before the first agent is asked: a setup that fails must not cost quota. A run whose
+        setup failed, or that got a profile later, does it on ``--resume``."""
+        meta = self.store.meta(ctx.run_id)
+        if "prepared" in meta:
+            return
+        await project.check_files(workspace.repo, ctx.project.files)
+        # what an earlier try copied stays out of every diff, whatever the profile says now
+        private = tuple(sorted({*workspace.private, *ctx.project.files}))
+        ctx.workspace = workspace = replace(workspace, private=private)
+        self.store.set_meta(ctx.run_id, "private", json.dumps(private))
+        await asyncio.to_thread(project.bring, workspace, ctx.project.files, workspace.path)
         if ctx.project.setup:
-            before = await workspace_tree(workspace)
-            self._say(ctx, "[setup] " + " && ".join(c.name for c in self._setup(ctx)))
-            failure = await self._set_up(ctx, workspace.path)
-            if failure is not None:
-                raise OrchestraError(f"the setup of this project failed:\n{failure.log[-2000:]}")
-            ctx.setup_tree = await workspace_tree(workspace)
-            old = await tree_entries(workspace, before)
-            new = await tree_entries(workspace, ctx.setup_tree)
-            if changed := sorted({path for path, _ in old.items() ^ new.items()}):
-                raise OrchestraError(
-                    f"the setup of this project changed files that git would commit: "
-                    f"{_names(changed)}. Add them to .gitignore, or use a command that leaves "
-                    "recorded files alone (npm ci)"
-                )
+            await self._first_setup(ctx, workspace, meta.get("setup.before"))
         self.store.set_meta(ctx.run_id, "prepared", "1")
+
+    async def _first_setup(self, ctx: _Context, workspace: Workspace, before: str | None) -> None:
+        """Run the setup. It may not change what git records: that would look like the work of
+        an agent. ``before`` is the content from before a try that did not come to its end."""
+        names = " && ".join(check.name for check in self._setup(ctx))
+        question = f"Run the setup of this project in {workspace.path}: {names}?"
+        if not await self._confirmed(ctx, "verify", str(workspace.path), question):
+            raise OrchestraError("stopped: setup not confirmed")
+        if before is None:
+            before = await workspace_tree(workspace)
+            self.store.set_meta(ctx.run_id, "setup.before", before)
+        await return_to(workspace, before)
+        self._say(ctx, f"[setup] {names}")
+        failure = await self._set_up(ctx, workspace.path)
+        after = await return_to(workspace, before)
+        if failure is not None:
+            raise OrchestraError(f"the setup of this project failed:\n{failure.log[-2000:]}")
+        if after is not None:
+            old, new = await tree_entries(workspace, before), await tree_entries(workspace, after)
+            changed = sorted({path for path, _ in old.items() ^ new.items()})
+            raise OrchestraError(
+                f"the setup of this project changed files that git would commit: "
+                f"{_names(changed)}. Add them to .gitignore, or use a command that leaves "
+                "recorded files alone (npm ci)"
+            )
+        ctx.setup_tree = before
 
     @staticmethod
     def _setup(ctx: _Context) -> list[Check]:
@@ -865,6 +920,7 @@ class RunEngine:
     async def _run_steps(self, ctx: _Context, report: RunReport) -> RunReport:
         if ctx.workspace:
             report.branch, report.worktree = ctx.workspace.branch, str(ctx.workspace.path)
+            await self._prepare(ctx, ctx.workspace)
         if (
             self.decider.gates_plan
             and ctx.plan is not None
@@ -1029,18 +1085,23 @@ class RunEngine:
 
         ``shape`` is the answer to insist on: a malformed one is an error too. The critic
         has rules of its own (:meth:`_spare_critic`)."""
+        workspace = ctx.workspace if access == "workspace-write" else None
+        before = await workspace_tree(workspace) if workspace else ""
         result = await self._call(role_name, ctx, prompt, access=access, shape=shape)
         if result.error in PASSING_ERRORS:
             self._say(ctx, f"    {ctx.roles[role_name]} failed ({result.error}) — once more")
-            again = _after_failure(prompt, result, access)
+            again = f"{prompt}\n\n{INTERRUPTED.format(result.error)}" if workspace else prompt
             result = await self._call(role_name, ctx, again, access=access, shape=shape)
         if result.ok or result.error == "policy":
             return result
-        why = f"{result.error}: {(result.error_message or '').strip()[:200]}"
+        why = f"{result.error}: {' '.join((result.error_message or '').split())[:200]}"
         if await self._replace(role_name, ctx, why, spent=result.error in SPENT_ERRORS) is None:
             return result
-        again = _after_failure(prompt, result, access)
-        return await self._call(role_name, ctx, again, access=access, shape=shape)
+        # Half an edit is nobody's work: the next agent would answer for it, and the critic
+        # could be of the vendor that wrote it.
+        if workspace and (undone := await return_to(workspace, before)):
+            self._say(ctx, f"    its half-done edits are undone (git tree {undone} keeps them)")
+        return await self._call(role_name, ctx, prompt, access=access, shape=shape)
 
     async def _call(
         self,
@@ -1072,6 +1133,8 @@ class RunEngine:
         vendor if there is one. ``None``: nobody is left, or the worker must not change
         (a race and the ladder do that themselves)."""
         failed = ctx.roles[role_name]
+        out = ctx.gave_up.setdefault(role_name, set())
+        out.add(_pool(failed))
         if spent:
             ctx.down.add(_pool(failed))
             service.forget_quota(failed.provider)
@@ -1084,7 +1147,7 @@ class RunEngine:
         if role_name == "worker":
             fresh = self._next_worker(ctx, router, failed, stuck=False)
         else:
-            fresh = _other_agent(router, role_name, failed)
+            fresh = _other_agent(router, role_name, failed, without=out)
         if fresh is None:
             ctx.note(f"{role_name} {failed} failed ({why}) and nobody could take over")
             return None
@@ -1122,9 +1185,10 @@ class RunEngine:
         searches = [{old.vendor} | reviewer, {old.vendor}]
         if not stuck:  # nothing is wrong with the vendor's other models
             searches.insert(1, reviewer)
+        out = ctx.down | ctx.gave_up.get("worker", set()) | {_pool(old)}
         for avoid in searches:
             decision = router.decide("worker", exclude_vendors=avoid, unpinned=True)
-            fresh = _usable(decision, ctx.down | {_pool(old)})
+            fresh = _usable(decision, out)
             if fresh is not None:
                 break
         else:
@@ -1133,8 +1197,14 @@ class RunEngine:
             )
             return None
         if critic is not None and critic.vendor == fresh.vendor:
-            again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
+            # rather nobody who wrote a part of the change; ADR 0015 names what is left
+            again = router.decide(
+                "critic", exclude_vendors={fresh.vendor, old.vendor}, unpinned=True
+            )
             other = _usable(again, ctx.down)
+            if other is None:
+                again = router.decide("critic", exclude_vendors={fresh.vendor}, unpinned=True)
+                other = _usable(again, ctx.down)
             if other is None:
                 ctx.note(
                     f"no handoff to {fresh}: no critic of another vendor could review it ("
@@ -1221,7 +1291,8 @@ class RunEngine:
         before = await workspace_diff(ctx.workspace)
         ctx.edits += 1
         first = ctx.roles["worker"]
-        while True:
+        claim = ""
+        for turn in range(2):
             for prompt in (parts, [*parts, NUDGE]):
                 if prompt is not parts:
                     # The agent *said* it worked; the tree says otherwise. Claims have zero
@@ -1238,7 +1309,7 @@ class RunEngine:
                 if await workspace_diff(ctx.workspace) != before:
                     return True, claim[:300] or "edited"
             # once; a worker that gets nowhere in a repair round is the handoff's business
-            if findings or ctx.roles["worker"] != first:
+            if turn or findings or ctx.roles["worker"] != first:
                 break
             if await self._replace("worker", ctx, "it changed no file") is None:
                 break
@@ -1308,29 +1379,41 @@ class RunEngine:
         self, ctx: _Context, workspace: Workspace, result: VerifyResult
     ) -> tuple[bool, str]:
         """Whether the new test fails with the code as it was."""
+        locked = ctx.lock.files if ctx.lock else ()
+        only_pytest = all(is_pytest(x.argv) for x in ctx.checks if x.name in result.failed)
+        why = ""
         if result.skipped:
-            return False, "no verification command; cannot prove the reproduction"
-        if result.no_tests:
-            return False, "no test ran, so nothing was reproduced"
-        if result.cut_short:
-            return False, "pytest was ended before it could finish, so nothing was reproduced"
-        if result.passed:
-            return False, "the new test passes — the bug was NOT reproduced"
-        if ctx.lock is not None and ctx.lock.files and result.explained:
-            new = [failure for failure in result.failures if failure.file in ctx.lock.files]
-            known = await tree_entries(workspace, workspace.base)
-            if any(failure.file in known for failure in new):  # an older test may fail there
-                base = await self._base(ctx)
-                old = {failure.test for failure in base.failures} if base else set()
-                new = [failure for failure in new if failure.test not in old]
-            if not new:
-                return False, (
-                    "the new test passes, only others fail, so the bug was NOT reproduced: "
-                    + _failed_names(result)
-                )
+            why = "no verification command; cannot prove the reproduction"
+        elif result.no_tests:
+            why = "no test ran, so nothing was reproduced"
+        elif result.cut_short:
+            why = "pytest was ended before it could finish, so nothing was reproduced"
+        elif result.passed:
+            why = "the new test passes — the bug was NOT reproduced"
+        elif not result.failures and result.returncode in (3, 4) and only_pytest:
+            why = "pytest could not start the tests, so nothing was reproduced"
+        elif locked and result.failures and not await self._new_failures(ctx, workspace, result):
+            # also if pytest could not go on: a new test that cannot be imported fails itself
+            names = _failed_names(result)
+            why = f"only other tests fail, so the bug was NOT reproduced: {names}"
+        if why:
+            return False, why
         for name in result.failed:
             self._remember(ctx, name, ran=True)  # from now on it has a test to run
         return True, "reproduction test fails as expected"
+
+    async def _new_failures(
+        self, ctx: _Context, workspace: Workspace, result: VerifyResult
+    ) -> list[Failure]:
+        """The failures in the locked reproduction that were not there before the run."""
+        locked = ctx.lock.files if ctx.lock else ()
+        new = [failure for failure in result.failures if failure.file in locked]
+        known = await tree_entries(workspace, workspace.base)
+        if any(failure.file in known for failure in new):  # an older test may fail there
+            base = await self._base(ctx)
+            old = {(failure.file, failure.test) for failure in base.failures} if base else set()
+            new = [failure for failure in new if (failure.file, failure.test) not in old]
+        return new
 
     @staticmethod
     def _checks_detail(  # noqa: PLR0911 - one return per outcome
@@ -1389,9 +1472,11 @@ class RunEngine:
         ctx.changed_tests, ctx.leans_on, ctx.original = (), (), None
         if kind == "verify" and result.proven and not ctx.tests_missing:
             await self._check_originals(ctx, workspace, result, commands, hidden)
-        ctx.failed_before, ctx.inherited = False, frozenset()
+        ctx.failed_before, ctx.inherited = False, ()
         if kind == "verify" and ctx.checks_failed:
             ctx.failed_before = await self._was_red_before(ctx, result)
+            if ctx.failed_before and await self._lost_tests(ctx, workspace, result, commands):
+                ctx.failed_before, ctx.tests_missing = False, True
             if ctx.failed_before and result.explained:
                 # nor may the change have hidden a new failure: an edited test would pass
                 await self._check_originals(ctx, workspace, result, commands, hidden)
@@ -1415,9 +1500,11 @@ class RunEngine:
         if not changed and not ctx.setup_broken:
             return None
         ctx.setup_tree = tree
+        self.store.set_meta(ctx.run_id, "setup.broken", "1")  # until it is through
         self._say(ctx, "[setup] once more: the change touches what it installs from")
         failure = await self._set_up(ctx, workspace.path)
         ctx.setup_broken = failure is not None
+        self.store.set_meta(ctx.run_id, "setup.broken", "1" if failure else "0")
         return failure
 
     async def _check_originals(
@@ -1454,9 +1541,7 @@ class RunEngine:
             old = await mixed_tree(workspace, tree, edits.put_back)
             again = await self._verify_copy(ctx, workspace, old, ctx.checks)
             lost = await self._lost_tests(ctx, workspace, again, ctx.checks)
-            if not lost and (
-                again.proven or (ctx.failed_before and await self._all_old(ctx, again))
-            ):
+            if not lost and (again.proven or _as_red(again, ctx.inherited)):
                 continue
             # Only a project that had no tests yet has no originals to compare with. Its first
             # tests count if the runner shows that it ran some: "exit 0" does not.
@@ -1477,16 +1562,9 @@ class RunEngine:
         if extra:
             self._say(ctx, f"    files outside git ({_names(extra)}): checking without them")
             exact = await self._verify_copy(ctx, workspace, tree, commands)
-            green = exact.proven or (ctx.failed_before and await self._all_old(ctx, exact))
+            green = exact.proven or _as_red(exact, ctx.inherited)
             if not green or await self._lost_tests(ctx, workspace, exact, commands):
                 ctx.leans_on = tuple(extra)
-
-    async def _all_old(self, ctx: _Context, result: VerifyResult) -> bool:
-        """Whether every test that fails in ``result`` failed so before the run."""
-        base = await self._base(ctx)
-        if base is None or not result.explained:
-            return False
-        return all(any(map(failure.same_as, base.failures)) for failure in result.failures)
 
     async def _lost_tests(
         self,
@@ -1496,8 +1574,9 @@ class RunEngine:
         commands: list[Check],
     ) -> bool:
         """Whether a check that ran no test in ``result`` ran some before the change. Another
-        green check must not hide that. A red result needs no such question."""
-        if not (result.proven or result.nothing_ran):
+        green check must not hide that, nor one that is red for old reasons. Any other red
+        result needs no such question."""
+        if not (result.proven or result.nothing_ran or ctx.failed_before):
             return False
         silent = [command for command in commands if command.name in result.empty]
         return await self._had_tests(ctx, workspace, silent)
@@ -1532,7 +1611,7 @@ class RunEngine:
     ) -> VerifyResult:
         """The checks in a clean worktree with ``tree``, or with the code from before the run."""
         async with base_copy(workspace, tree) as path:
-            await asyncio.to_thread(project.bring, workspace, path)
+            await asyncio.to_thread(project.bring, workspace, ctx.project.files, path)
             if ctx.project.setup and (failure := await self._set_up(ctx, path)):
                 return failure
             return await verify(
@@ -1558,13 +1637,13 @@ class RunEngine:
         if docs:
             return True
         locked = ctx.lock.files if ctx.lock else ()
-        ctx.inherited = frozenset(
-            failure.test
+        ctx.inherited = tuple(
+            failure
             for failure in result.failures
             if any(map(failure.same_as, base.failures)) and failure.file not in locked
             if not failure.asked_for(ctx.task)
         )
-        return all(failure.test in ctx.inherited for failure in result.failures)
+        return len(ctx.inherited) == len(result.failures)
 
     async def _review(  # noqa: PLR0911, PLR0912 - one return per outcome
         self, ctx: _Context, report: RunReport

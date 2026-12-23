@@ -258,6 +258,9 @@ async def has_uncommitted_changes(repo: Path) -> bool:
 async def _stage(workspace: Workspace) -> None:
     private = [spec for path in workspace.private for spec in _leave_out(path)]
     await _wt_git(workspace, "add", "-A", "--", ".", *JUNK_PATHSPECS, *private)
+    if workspace.private:  # an agent or a setup may have added one by itself
+        options = ("-r", "-f", "-q", "--cached", "--ignore-unmatch")
+        await _wt_git(workspace, "--literal-pathspecs", "rm", *options, "--", *workspace.private)
 
 
 def _leave_out(path: str) -> tuple[str, str]:
@@ -450,6 +453,20 @@ async def put_back(workspace: Workspace, tree: str, paths: Sequence[str]) -> Non
     now = await tree_entries(workspace, await workspace_tree(workspace))
     if wrong := [path for path in paths if now.get(path) != wanted.get(path)]:
         raise OrchestraError(f"cannot put back the locked test {wrong[0]}")
+
+
+async def return_to(workspace: Workspace, tree: str) -> str | None:
+    """Make the files that git records those of ``tree`` again. Returns the tree they were,
+    which stays readable in git, or ``None`` if there was nothing to undo."""
+    now = await workspace_tree(workspace)
+    if now == tree:
+        return None
+    old, new = await tree_entries(workspace, tree), await tree_entries(workspace, now)
+    _refuse_to_replace(workspace, sorted({path for path, _ in old.items() ^ new.items()}))
+    await _wt_run(workspace, "read-tree", "--reset", "-u", tree)
+    if await workspace_tree(workspace) != tree:
+        raise OrchestraError(f"cannot undo the edits in {workspace.path} (git tree {now})")
+    return now
 
 
 async def mixed_tree(workspace: Workspace, tree: str, paths: Sequence[str]) -> str:
@@ -972,6 +989,8 @@ class _Ran:
     explained: bool = False
     plugins: tuple[str, ...] = ()
     flaky: tuple[str, ...] = ()
+    #: Which of the watched tests passed.
+    good: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -983,7 +1002,7 @@ class _Runner:
     timeout_s: float
     forbidden_roots: Sequence[Path]
 
-    async def __call__(self, only: Sequence[str] = ()) -> _Ran:
+    async def __call__(self, only: Sequence[str] = (), watch: Sequence[str] = ()) -> _Ran:
         work, name = self.root / self.command.cwd, self.command.name
         if not work.resolve().is_relative_to(self.root.resolve()):
             raise OrchestraError(
@@ -1010,7 +1029,7 @@ class _Runner:
             wrapped = pytest_run.wraps(argv)
             if wrapped:
                 roots = (*self.forbidden_roots, self.root)
-                argv = pytest_run.wrap(argv, counted, roots, work, only)
+                argv = pytest_run.wrap(argv, counted, roots, work, only=only, watch=watch)
             result = await run_process(
                 ProcessSpec(argv=argv, env=env, cwd=work, timeout_s=self.timeout_s)
             )
@@ -1026,6 +1045,9 @@ class _Runner:
             log += f"\n[pytest was ended before it could finish: exit {code} is no result]"
             return _Ran(name, log, "cut-short", 1)
         plugins = found.plugins if found else ()
+        if found is not None and found.failures and code in (0, 5):
+            log += f"\n[tests failed, but pytest was told to end with exit {code}]"
+            code = 1
         if found is not None:
             ran = found.passed > 0
             nothing_ran = code == 5 or (code == 0 and not ran)
@@ -1035,21 +1057,22 @@ class _Runner:
             nothing_ran = ran_no_tests(argv, code, output)
         if not result.killed and nothing_ran:
             return _Ran(name, log, "empty", code, plugins=plugins)
-        if result.ok:
-            return _Ran(name, log, "passed", 0, ran, plugins=plugins)
+        if result.ok and code == 0:
+            good = found.good if found else frozenset[str]()
+            return _Ran(name, log, "passed", 0, ran, plugins=plugins, good=good)
         log += f"\n[{'timed out' if result.killed else f'exit {code}'}]"
         failures = tuple(self._failure(*item) for item in found.failures) if found else ()
         # exit code 1: tests failed and all were run; any other one is a broken session
         explained = bool(failures) and code == 1 and not (found and found.cut)
         return _Ran(name, log, "failed", code, False, failures, explained, plugins)
 
-    def _failure(self, test: str, file: str, trace: str) -> Failure:
+    def _failure(self, test: str, file: str, trace: str, whole: bool) -> Failure:
         with contextlib.suppress(ValueError, OSError):
             file = Path(file).resolve().relative_to(self.root.resolve()).as_posix()
         # a clean copy has another path: the same failure should read the same there
         for root in (str(self.root).replace("\\", "\\\\"), str(self.root), self.root.as_posix()):
             trace = trace.replace(root, ".")
-        return Failure.of(test, file, mask(trace))
+        return Failure.of(test, file, mask(trace), whole=whole)
 
 
 async def _without_flaky(run: _Runner) -> _Ran:
@@ -1062,11 +1085,13 @@ async def _without_flaky(run: _Runner) -> _Ran:
     names = tuple(failure.test for failure in first.failures)
     if any("::" not in name for name in names):  # a file that cannot even be imported
         return first
-    alone = await run(names)
-    if alone.state != "passed":
+    alone = await run(names, names)
+    if not alone.good.issuperset(names):  # one of them failed again, or was skipped
         return first
-    again = await run()
-    return again if again.state == "failed" else replace(again, flaky=names)
+    again = await run(watch=names)
+    if again.state in ("failed", "cut-short"):
+        return again
+    return replace(again, flaky=names) if again.good.issuperset(names) else first
 
 
 async def set_up(

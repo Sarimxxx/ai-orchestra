@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 - The critic stays of another vendor than the worker. If a new worker would leave nobody to review
   it, the run stops as before and waits for `--resume`.
 - A worker that changes nothing twice is replaced too. A race and `--escalate` keep their workers.
+- Half-done edits of a worker that failed are undone before the next one starts. An agent does not
+  get back a role in which it failed.
+- `run --resume` does not go on with an agent whose pool was closed in the meantime.
 - In a council the next agent takes the place of a member that fails.
 
 ### Changed — phase 17: a cheaper cycle
@@ -47,7 +50,8 @@ All notable changes to this project are documented here. The format follows
 - `council_start` and `review_start` answer at once with a `run_id`; `run_result` tells whether the
   run is going on, done, failed or cancelled, and returns its result. Codex ends a tool call after 60
   seconds; the README shows `tool_timeout_sec` as the other way.
-- `history`, `run_log`, `run_diff` and `estimate` read what is there and start no agent.
+- `history`, `run_log`, `run_diff` and `estimate` read what is there and start no agent. They show
+  only runs of the client's own project.
 - A run ends as `cancelled` when the client closes the session or the server is gone.
 
 ### Changed — phase 17: documents and CI

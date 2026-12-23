@@ -32,7 +32,7 @@ import importlib.util, json, os
 with open(sys.argv[2], encoding="utf-8") as text:
     settings = json.load(text)
 result, roots, work = settings["result"], settings["roots"], settings["work"]
-only = settings["only"]
+only, watch = settings["only"], set(settings["watch"])
 del sys.argv[1:3]
 
 def place(path):
@@ -78,21 +78,25 @@ class Count:
     root = "."
     def __init__(self):
         self.failures = {}
+        self.good = set()
     def pytest_configure(self, config):
         self.root = str(getattr(config, "rootpath", None) or config.rootdir)
     def failed(self, report):
         file = os.path.join(self.root, report.nodeid.split("::")[0])
         text = str(getattr(report, "longreprtext", ""))
-        # nearly in full: secrets are masked before a trace is shortened for good
-        if len(text) > 200000:
-            text = text[:100000] + text[-100000:]
-        self.failures.setdefault(report.nodeid, [file, text if len(self.failures) < 100 else ""])
+        # secrets are masked before a trace is shortened for good; what does not even fit here
+        # cannot be compared with another run
+        whole = len(text) <= 200000 and len(self.failures) < 100
+        text = text if whole else text[:100000]
+        self.failures.setdefault(report.nodeid, [file, text, whole])
     def pytest_collectreport(self, report):
         if report.failed:
             self.failed(report)
     def pytest_runtest_logreport(self, report):
         if report.when == "call" and (report.passed or hasattr(report, "wasxfail")):
             self.passed += 1
+            if report.nodeid in watch and report.passed:
+                self.good.add(report.nodeid)
         if report.failed:
             self.failed(report)
     def pytest_sessionfinish(self, session):
@@ -112,6 +116,7 @@ code = int(pytest.main(sys.argv[1:], plugins=[count]))
 with open(result, "w", encoding="utf-8") as out:
     found = [[test, *about] for test, about in count.failures.items()]
     done = {"passed": count.passed, "plugins": plugins, "failures": found, "cut": count.cut}
+    done["good"] = sorted(count.good - set(count.failures))
     json.dump(done, out)
 sys.exit(code)
 """
@@ -124,10 +129,13 @@ class Counted:
     passed: int
     #: Top-level modules of the installed plugins that pytest loads by itself.
     plugins: tuple[str, ...] = ()
-    #: Tests that failed, and files that could not be collected: name, file, trace.
-    failures: tuple[tuple[str, str, str], ...] = ()
+    #: Tests that failed, and files that could not be collected: name, file, trace, and
+    #: whether that is the whole trace.
+    failures: tuple[tuple[str, str, str, bool], ...] = ()
     #: pytest stopped before the last test (``--maxfail``).
     cut: bool = False
+    #: Which of the tests to watch ran and passed: a skipped one did not.
+    good: frozenset[str] = frozenset()
 
 
 #: ``python3.11``, ``pypy3``, and the ``py`` launcher of Windows.
@@ -181,11 +189,14 @@ def wrap(
     result: Path,
     roots: Sequence[Path],
     work: Path,
+    *,
     only: Sequence[str] = (),
+    watch: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """``argv`` (:func:`wraps`) as a start of the real pytest that counts into ``result``.
     What it needs is written next to that file: Windows limits the length of a command.
-    ``only`` are the names of the tests, or the paths of the files, to run.
+    ``only`` are the names of the tests, or the paths of the files, to run; ``watch`` are
+    tests whose own success has to be told.
 
     ``-E``: with ``PYTHONPATH`` in effect the worktree could replace a module that Python
     imports while it starts. Programs that the tests start still get the variable."""
@@ -193,7 +204,8 @@ def wrap(
     launcher.write_text(_LAUNCH, encoding="utf-8")
     # the order of ``python -m pytest`` there: the current folder, then PYTHONPATH
     folders = {"roots": [str(root) for root in roots], "work": [str(work), str(work / "src")]}
-    text = json.dumps({"result": str(result), "only": list(only), **folders})
+    tests = {"only": list(only), "watch": list(watch)}
+    text = json.dumps({"result": str(result), **tests, **folders})
     settings.write_text(text, encoding="utf-8")
     start, _, arguments = _split(argv)
     options = ("-E", "-B", "-X", "utf8", "-X", f"pycache_prefix={result.parent}")
@@ -204,8 +216,12 @@ def read(result: Path) -> Counted | None:
     """``None``: pytest never came to its end."""
     try:
         data = json.loads(result.read_text(encoding="utf-8"))
-        failures = tuple((str(test), str(file), str(text)) for test, file, text in data["failures"])
+        failures = tuple(
+            (str(test), str(file), str(text), bool(whole))
+            for test, file, text, whole in data["failures"]
+        )
         plugins = tuple(map(str, data["plugins"]))
-        return Counted(int(data["passed"]), plugins, failures, bool(data["cut"]))
+        good = frozenset(map(str, data["good"]))
+        return Counted(int(data["passed"]), plugins, failures, bool(data["cut"]), good)
     except (OSError, ValueError, KeyError, TypeError):
         return None

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -24,8 +24,9 @@ from orchestra.application.runs import refuse_inside_run, refuse_nested
 from orchestra.core import progress
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.errors import OrchestraError
-from orchestra.core.state import StateStore
+from orchestra.core.state import RunSummary, StateStore
 from orchestra.gui import views
+from orchestra.history import RunCost
 
 Json = dict[str, Any]
 RouteRole = Literal["planner", "worker", "critic", "scout", "synthesizer", "member"]
@@ -35,6 +36,8 @@ T = TypeVar("T")
 MAX_COUNCIL = 5
 #: The most runs ``history`` returns in one call.
 MAX_HISTORY = 100
+#: How many of all runs ``history`` looks through for those of the project.
+_HISTORY_DEPTH = 500
 #: ``run_meta`` keys storing the finished MCP payload or error text.
 RESULT_META_KEY = "mcp.result"
 ERROR_META_KEY = "mcp.error"
@@ -231,6 +234,16 @@ def _save_failure(store: StateStore, run_id: int, message: str) -> None:
     store.add_event(run_id, f"failed: {cleaned}")
 
 
+async def _close_failed(settings: Settings, run_id: int, message: str) -> None:
+    """End a run whose own connection failed (a locked database): try again on new ones."""
+    for pause in (0.0, 1.0, 5.0):
+        await asyncio.sleep(pause)
+        with contextlib.suppress(Exception), service.open_store(settings) as store:
+            if store.run_status(run_id) == monitoring.RUNNING:
+                _save_failure(store, run_id, message)
+            return
+
+
 def _mark_cancelled(store: StateStore, run_id: int, reason: str) -> None:
     if store.run_status(run_id) == monitoring.RUNNING:
         store.mark_cancelled(run_id)
@@ -287,6 +300,8 @@ async def _run_background(
         except asyncio.CancelledError:
             _mark_cancelled(store, run_id, "cancelled: client session closed")
             raise
+        except Exception as exc:  # the result could not be saved: say so instead of "running"
+            await _close_failed(settings, run_id, f"{type(exc).__name__}: {exc}")
         finally:
             for pending in (watcher, work_task):
                 if pending is not None and not pending.done():
@@ -340,6 +355,7 @@ async def council_start(
     settings = _agents_allowed(space.settings(project, strategy), "council")
     with service.open_store(settings) as store:
         run_id = store.start_run("council")
+        store.set_meta(run_id, "cwd", str(project.root))
         store.set_meta(run_id, "task", views.text(text)[:500])
         store.add_event(run_id, "council started")
         state_path = store.path
@@ -369,6 +385,7 @@ async def review_start(
     diff, target = await queries.prepare_review(project.root, base=base or None)
     with service.open_store(settings) as store:
         run_id = store.start_run("review")
+        store.set_meta(run_id, "cwd", str(project.root))
         store.set_meta(run_id, "task", f"review {target}")
         store.add_event(run_id, f"review started ({target})")
         state_path = store.path
@@ -398,6 +415,22 @@ async def review_start(
     }
 
 
+def _of_project(meta: Mapping[str, str], project: Project) -> bool:
+    """Whether a run worked in this project, or in a folder above or below it."""
+    where = meta.get("repo") or meta.get("cwd")
+    if not where:
+        return False  # `ask` and `council` of the CLI do not say where they were started
+    ran, here = Path(where).resolve(), project.root.resolve()
+    return ran.is_relative_to(here) or here.is_relative_to(ran)
+
+
+def _refuse_foreign(store: StateStore, run_id: int, project: Project) -> None:
+    """All projects share one database. A client that was started in one of them must not
+    read the answers and the code of another."""
+    if not _of_project(store.meta(run_id), project):
+        raise OrchestraError(f"no run with id {run_id} in {project.root}")
+
+
 def _load_result(raw: str | None) -> Json | None:
     if not raw:
         return None
@@ -413,6 +446,7 @@ async def run_result(space: Workspace, run_id: int, *, cwd: str | None = None) -
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
+            _refuse_foreign(store, run_id, project)
             monitoring.reap_dead(store, run_id)
             shot = monitoring.snapshot(store, run_id)
         except KeyError:
@@ -446,13 +480,16 @@ async def history(
     project = space.project(cwd)
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
-        rows = monitoring.recent(store, limit=limit, mode=mode or None)
-        reaped = False
-        for summary, _ in rows:
-            if summary.status == monitoring.RUNNING and monitoring.reap_dead(store, summary.id):
-                reaped = True
-        if reaped:
-            rows = monitoring.recent(store, limit=limit, mode=mode or None)
+
+        def recent() -> list[tuple[RunSummary, RunCost]]:
+            rows = monitoring.recent(store, limit=_HISTORY_DEPTH, mode=mode or None)
+            return [row for row in rows if _of_project(store.meta(row[0].id), project)][:limit]
+
+        rows = recent()
+        open_runs = [x.id for x, _ in rows if x.status == monitoring.RUNNING]
+        reaped = [monitoring.reap_dead(store, run_id) for run_id in open_runs]
+        if any(reaped):
+            rows = recent()
         return {
             "runs": [
                 views.run_row(summary, cost, store.meta(summary.id).get("task"))
@@ -477,6 +514,7 @@ async def run_log(
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
+            _refuse_foreign(store, run_id, project)
             monitoring.reap_dead(store, run_id)
             page = monitoring.events_since(store, run_id, after=after, limit=limit)
         except KeyError:
@@ -512,6 +550,7 @@ async def run_diff(
     settings = space.settings(project, None)
     with service.open_store(settings) as store:
         try:
+            _refuse_foreign(store, run_id, project)
             found = await branches.diff(store, run_id, limit=limit)
         except KeyError:
             raise OrchestraError(f"no run with id {run_id}") from None
@@ -522,7 +561,7 @@ async def run_diff(
         "status": found.branch.status,
         "commit": found.branch.commit,
         "merged": found.branch.merged,
-        "proof": found.branch.proof,
+        "proof": found.proof,
         "stat": views.text(found.stat),
         "diff": views.text(found.diff),
         "truncated": found.truncated,

@@ -205,7 +205,7 @@ def _named(checks: Iterable[Check]) -> set[str]:
     for check in checks:
         # what a check names is relative to the folder it runs in
         folder = _fold(check.cwd)
-        found |= {posixpath.normpath(f"{folder}/{x}") if folder else x for x in _files(check.argv)}
+        found |= {posixpath.normpath(posixpath.join(folder, x)) for x in _files(check.argv)}
     return found
 
 

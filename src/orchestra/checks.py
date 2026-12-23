@@ -57,9 +57,10 @@ class Failure:
     reason: str = ""
 
     @classmethod
-    def of(cls, test: str, file: str, trace: str) -> Failure:
-        """``trace`` in full, with secrets already masked: it is shortened here."""
-        plain = _NOISE.sub("#", trace).strip()
+    def of(cls, test: str, file: str, trace: str, *, whole: bool = True) -> Failure:
+        """``trace`` with secrets already masked: it is shortened here. Unless it is ``whole``,
+        the reason is not known."""
+        plain = _NOISE.sub("#", trace).strip() if whole else ""
         reason = hashlib.sha256(plain.encode("utf-8", "replace")).hexdigest() if plain else ""
         if len(trace) > _KEPT_HEAD + _KEPT_TAIL:
             trace = f"{trace[:_KEPT_HEAD]}\n…\n{trace[-_KEPT_TAIL:]}"
@@ -68,7 +69,8 @@ class Failure:
     def same_as(self, other: Failure) -> bool:
         """Whether a test fails as it did in another run. If the reason has changed, the code
         under test has, too. A reason that is not known is not the same."""
-        return self.test == other.test and self.reason == other.reason != ""
+        same = (self.test, self.file, self.reason) == (other.test, other.file, other.reason)
+        return same and bool(self.reason)
 
     def asked_for(self, task: str) -> bool:
         """Whether the task names this test, its class or its file."""

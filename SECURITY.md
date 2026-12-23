@@ -62,7 +62,8 @@ ai-orchestra drives AI agents that read and change code. These are its trust bou
   tool (`ask`, `council`, `review`, `council_start`, `review_start`) refuses to run inside
   an agent that ai-orchestra launched, by `ORCHESTRA_DEPTH` and, since a client may filter
   the environment of its servers, by its own parent processes (one owning a running run
-  means it was launched by us). Closing the client session cancels tracked background runs;
+  means it was launched by us). The tools that read runs show only those of the client's own
+  project. Closing the client session cancels tracked background runs;
   `run_result`, `run_log` and `history` reap runs whose owner process has exited.
 - The **plugin** (`plugin/`) is instructions only — no hooks, MCP servers or code — and
   acts solely by calling the local `orchestra` CLI under the host's own permissions.

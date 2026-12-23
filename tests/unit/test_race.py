@@ -306,3 +306,59 @@ def test_a_rejected_plan_stops_the_race_before_any_racer(tmp_path: Path, repo: P
         )
         assert shown and found.status == "failed" and not found.entries
         assert found.notes[0] == "no shared plan: plan rejected by the user"
+
+
+def test_race_persists_decision_metadata_and_diff_stat(tmp_path: Path, repo: Path) -> None:
+    found, store = _race(tmp_path, repo, judge="judge-b")
+    with store:
+        race_id = found.race_id or 0
+        meta = store.meta(race_id)
+        assert meta["reason"] == "agy prefers B"
+        assert meta["judge"].startswith("antigravity")
+        assert meta["decided_by"] == "judge"
+        if "notes" in meta:
+            assert isinstance(json.loads(meta["notes"]), list)
+        for entry in found.entries:
+            assert entry.report is not None and entry.report.run_id is not None
+            rmeta = store.meta(entry.report.run_id)
+            stat = json.loads(rmeta["diff.stat"])
+            assert stat["files"] >= 1
+            assert stat["added"] >= 1
+            assert stat["removed"] >= 1
+    assert race.current_racer() is None
+
+
+def test_race_persists_excluded_participants(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = RunEngine.run
+
+    async def crash(engine: RunEngine, *args: Any, **kwargs: Any) -> RunReport:
+        if kwargs["worker"] == RACERS[0]:
+            raise ValueError("racer boom")
+        return await run(engine, *args, **kwargs)
+
+    monkeypatch.setattr(RunEngine, "run", crash)
+    found, store = _race(tmp_path, repo)
+    with store:
+        meta = store.meta(found.race_id or 0)
+        excluded = json.loads(meta["excluded"])
+        assert any("codex" in item["racer"] and "racer boom" in item["reason"] for item in excluded)
+
+
+def test_current_racer_contextvar_is_set_during_racer(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str | None] = []
+    real_run = RunEngine.run
+
+    async def spy(engine: RunEngine, *args: Any, **kwargs: Any) -> RunReport:
+        seen.append(race.current_racer())
+        return await real_run(engine, *args, **kwargs)
+
+    monkeypatch.setattr(RunEngine, "run", spy)
+    found, store = _race(tmp_path, repo)
+    store.close()
+    assert found.status == "done"
+    assert sorted(s for s in seen if s) == ["claude-code", "codex"]
+    assert race.current_racer() is None

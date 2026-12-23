@@ -19,13 +19,15 @@ import itertools
 import logging
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Generator, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from orchestra import events
 from orchestra.core.errors import OrchestraError
+from orchestra.core.terminal import block
 from orchestra.modes.decisions import (
     Confirmation,
     Decider,
@@ -37,6 +39,25 @@ from orchestra.modes.decisions import (
 log = logging.getLogger(__name__)
 
 Json = dict[str, Any]
+#: Optional metadata (op id, batch task, label) attached to question cards in this task.
+_question_ctx: ContextVar[Json | None] = ContextVar("orchestra_question_ctx", default=None)
+
+
+@contextlib.contextmanager
+def question_context(**fields: Any) -> Generator[None]:
+    """Tag any decision card opened inside this context with extra plain metadata."""
+    cleaned: Json = {
+        key: block(value) if isinstance(value, str) else value for key, value in fields.items()
+    }
+    outer = _question_ctx.get()
+    merged = {**(outer or {}), **cleaned}
+    token = _question_ctx.set(merged)
+    try:
+        yield
+    finally:
+        _question_ctx.reset(token)
+
+
 #: The most events the host keeps; a page that falls further behind reloads its view.
 EVENT_LIMIT = 5000
 #: The most events one poll returns.
@@ -65,7 +86,7 @@ class EventBuffer:
 
 
 # ------------------------------------------------------------------------ questions
-QuestionKind = Literal["confirm", "plan"]
+QuestionKind = Literal["confirm", "plan", "merge"]
 
 
 @dataclass(slots=True)
@@ -102,13 +123,15 @@ class WindowDecider:
     def takes_notes(self) -> bool:
         return False
 
-    def scoped(self, *, confirms: bool, plan_gate: bool) -> Decider:
-        return _Scoped(self, confirms=confirms, plan_gate=plan_gate)
+    def scoped(self, *, confirms: bool, plan_gate: bool, op_id: str | None = None) -> Decider:
+        return _Scoped(self, confirms=confirms, plan_gate=plan_gate, op_id=op_id)
 
     async def _ask(self, kind: QuestionKind, view: Json) -> tuple[str, str]:
         loop = asyncio.get_running_loop()
+        extra = _question_ctx.get()
+        payload = {**(extra or {}), **view}
         with self._lock:
-            question = _Question(f"q{next(self._ids)}", kind, view, loop.create_future())
+            question = _Question(f"q{next(self._ids)}", kind, payload, loop.create_future())
             self._open[question.id] = question
         self._on_change()
         try:
@@ -151,6 +174,11 @@ class WindowDecider:
     async def repair_note(self, request: RepairPrompt) -> str:
         return ""
 
+    async def confirm_merge(self, view: Json) -> bool:
+        """Whether to move the person's branch to what the merge queue checked."""
+        answer, _ = await self._ask("merge", view)
+        return answer == "yes"
+
     def questions(self) -> list[Json]:
         with self._lock:
             return [{"id": q.id, "kind": q.kind, **q.view} for q in self._open.values()]
@@ -162,7 +190,12 @@ class WindowDecider:
             question = self._open.get(question_id)
         if question is None:
             return False
-        allowed = {"confirm": {"yes", "no"}, "plan": {"approve", "revise", "cancel"}}
+        yes_no = {"yes", "no"}
+        allowed = {
+            "confirm": yes_no,
+            "merge": yes_no,
+            "plan": {"approve", "revise", "cancel"},
+        }
         if answer not in allowed[question.kind]:
             return False
         if answer == "revise" and not note.strip():
@@ -189,6 +222,7 @@ class _Scoped:
     inner: WindowDecider
     confirms: bool
     plan_gate: bool
+    op_id: str | None = None
 
     @property
     def gates_plan(self) -> bool:
@@ -199,9 +233,15 @@ class _Scoped:
         return False
 
     async def confirm(self, request: Confirmation) -> bool:
+        if self.op_id is not None:
+            with question_context(op=self.op_id):
+                return await self.inner.confirm(request)
         return await self.inner.confirm(request)
 
     async def approve_plan(self, request: PlanReview) -> PlanDecision:
+        if self.op_id is not None:
+            with question_context(op=self.op_id):
+                return await self.inner.approve_plan(request)
         return await self.inner.approve_plan(request)
 
     async def repair_note(self, request: RepairPrompt) -> str:
@@ -235,7 +275,7 @@ class Operation:
             "started_at": self.started_at.isoformat(),
             "status": self.status,
             "runs": list(self.runs),
-            "result": self.result,
+            "has_result": self.result is not None,
             "error": self.error,
             "cancel_asked": self.cancel_asked,
         }
@@ -394,6 +434,25 @@ class Host:
             self.events.add({"op": op.id, "kind": "activity", "who": who, "text": text})
 
         return report
+
+    def emit_line(self, op_id: str, text: str) -> None:
+        """Append one sanitized progress line for ``op_id``."""
+        self.events.add({"op": op_id, "kind": "line", "text": block(text)})
+
+    def emit_label(self, op_id: str, run_id: int, label: str) -> None:
+        """Attach a human-readable row label (racer, tier, batch task) to ``run_id``."""
+        self.events.add({"op": op_id, "kind": "label", "run": run_id, "text": block(label)})
+
+    def result(self, op_id: str) -> Json:
+        """Return the stored result payload of one operation (fetched lazily by the page)."""
+        op = self.operation(op_id)
+        return {
+            "id": op.id,
+            "kind": op.kind,
+            "status": op.status,
+            "result": op.result,
+            "error": op.error,
+        }
 
     def operation(self, op_id: str) -> Operation:
         with self._lock:

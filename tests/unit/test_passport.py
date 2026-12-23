@@ -118,12 +118,9 @@ def test_hostile_text_stays_text() -> None:
     parts = [Heading("T", 1), Paragraph(("a ", quoted)), Points(((quoted,),)), Block(quoted)]
     page, text = passport.to_html(parts), passport.to_markdown(parts)
     for out in (page, text):
-        assert (
-            "\x1b" not in out
-            and "\u202e" not in out
-            and "<U+202E>" in out.replace("&lt;", "<").replace("&gt;", ">")
-        )
-        assert "ghp_" not in out
+        assert "\x1b" not in out and "\u202e" not in out and "ghp_" not in out
+    shown = passport.to_markdown([Block(hide("a\u202eb"))])
+    assert "a<U+202E>b" in shown, "without a secret in it an invisible character is named"
     assert "<script" not in page and "<img" not in page
     assert page.count("</pre>") == 1
     # outside of code there is nothing that GitHub would act on
@@ -138,6 +135,15 @@ def test_a_line_break_cannot_leave_a_list_or_a_fence() -> None:
     assert "\n" not in first
     assert block.startswith("`````text\n") and block.rstrip().endswith("`````")
     assert passport.to_markdown([Block(Quoted(""))]) == "```text\n—\n```\n"
+
+
+@pytest.mark.parametrize("split", ["\x1b[0m", "\u200b", "\u202e", "\x00", "\x07"])
+def test_a_split_token_is_not_put_together_again(split: str) -> None:
+    token = "ghp_" + "a1B2" * 9
+    quoted = passport._Hider.of({})(f"key {token[:9]}{split}{token[9:]} end")
+    for parts in ([Points(((quoted,),))], [Block(quoted)]):
+        for out in (passport.to_markdown(parts), passport.to_html(parts)):
+            assert "a1B2a1B2" not in out and "end" in out
 
 
 def test_folders_are_hidden_in_every_spelling() -> None:

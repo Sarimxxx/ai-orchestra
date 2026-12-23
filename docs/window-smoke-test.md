@@ -30,5 +30,10 @@ orchestra app --cwd .
 | 12 | Set `critic = "never"` under `[verify]` in the user config, delete the tests from the repo and commit, Build feature: "add h()", Merge branch | "⚠ Nothing checked this result…"; after the usual question a second one, "Merge unchecked work"; Cancel there merges nothing |
 | 13 | Uncheck "Ask before edits…", Fix: "f must return 3, and add a GitHub Actions workflow that runs the tests" | One card, "Risky change: commit it anyway?", naming `.github/workflows/…`; Refuse leaves the run failed with its worktree, nothing committed |
 | 14 | In a repo with a pytest test `f() == 1`, Build feature: "f must return 2, update the test" | "⚠ The tests pass only as this run changed them…"; Merge branch asks a second time about the edited tests |
+| 15 | Click Estimate, pick a mode (or inside Race / Escalation / Multiple tasks) and run it | Table shows planned agents, pools and estimated share; no agent runs and History gets no new entry |
+| 16 | Open Race, pick 2 ready agents of different vendors, run a task; then open the same race from History | Separate step row per racer; comparison table scrolls inside itself at 900 px; shows proof, repairs, diff size, time, quota, notes, winner, `decided_by` and `reason` |
+| 17 | In that unmerged race, click Pick winner on the other finished racer, confirm, then click Merge winner | Winner moves with `decided_by: person` and previous winner shown; `proof` is unchanged; unproven winner still asks the second merge confirmation |
+| 18 | Open Escalation (`quick`), run a task; open Multiple tasks (`parallel` 2) with two lines and run | Escalation shows a step row per tier; Multiple tasks tags each question card with `Task #N` and risky changes always ask |
+| 19 | Refuse an edit on a Fix run, then click Resume from the card or History | Stopped run shows Resume and continues to completion; finished runs and race parents have no Resume button |
 
 Record the result (date, version, pass/fail per row) in the release notes.

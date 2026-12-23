@@ -12,7 +12,14 @@ import pytest
 
 from orchestra import events
 from orchestra.core.errors import OrchestraError
-from orchestra.gui.host import Context, EventBuffer, Host, WindowDecider, envelope_view
+from orchestra.gui.host import (
+    Context,
+    EventBuffer,
+    Host,
+    WindowDecider,
+    envelope_view,
+    question_context,
+)
 from orchestra.modes.decisions import Confirmation, PlanReview
 from orchestra.schemas import Plan, PlanStep
 
@@ -154,9 +161,40 @@ def test_an_operation_reports_events_and_its_result(host: Host) -> None:
     assert kinds == ["op", "run", "line", "activity", "op"]
     assert state["events"][-1]["status"] == "done"
     assert state["operations"][0]["runs"] == [11]
-    assert state["operations"][0]["result"] == {"ok": True, "type": "run"}
+    assert "result" not in state["operations"][0]
+    assert state["operations"][0]["has_result"] is True
+    fetched = host.result(op_id)
+    assert fetched["result"] == {"ok": True, "type": "run"}
+    assert fetched["status"] == "done"
     assert host.poll(state["cursor"])["events"] == []
     assert not host.cancel(op_id)  # it ended already
+    with pytest.raises(OrchestraError, match="no operation"):
+        host.result("op99")
+
+
+def test_question_context_and_emit_helpers(host: Host) -> None:
+    decider = host.decider.scoped(confirms=True, plan_gate=False, op_id="op7")
+
+    async def ask() -> bool:
+        with question_context(task=2, task_title="fix\x1b[31m login", label="codex"):
+            return await decider.confirm(Confirmation(9, "edit", "codex", "/wt", "Edit?"))
+
+    future = host.call_soon(ask())
+    question = wait_for(host.decider.questions)[0]
+    assert question["op"] == "op7"
+    assert question["task"] == 2
+    assert question["task_title"] == "fix login"
+    assert question["label"] == "codex"
+    assert host.decider.answer(question["id"], "yes")
+    assert future.result(5) is True
+
+    op_id = host.submit("race", "r", lambda _ctx: asyncio.sleep(0, result={"ok": True}))
+    host.emit_line(op_id, "hello \x1b[31mworld")
+    host.emit_label(op_id, 42, "codex:gpt")
+    wait_for(lambda: host.operation(op_id).status != "running")
+    evts = host.poll(0)["events"]
+    assert any(e["kind"] == "line" and e["text"] == "hello world" for e in evts)
+    assert any(e["kind"] == "label" and e["run"] == 42 and e["text"] == "codex:gpt" for e in evts)
 
 
 @pytest.mark.parametrize(

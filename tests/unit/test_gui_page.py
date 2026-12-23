@@ -82,3 +82,12 @@ def test_an_asset_with_a_closing_tag_is_refused(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(page, "_asset", broken)
     with pytest.raises(ValueError, match="closing tag"):
         page.build()
+
+
+def test_lazy_result_and_new_bridge_actions_wired() -> None:
+    script = asset("app.js")
+    assert '"result"' in script
+    assert "resultLoading = false" in script
+    assert "resultLoaded" in script
+    for call_name in ("race_detail", "race_choose", "estimate", "resume"):
+        assert f'"{call_name}"' in script

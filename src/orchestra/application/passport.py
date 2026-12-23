@@ -420,9 +420,16 @@ class _Hider:
         return cls(re.compile(rf"(?:{joined})(?![\w-])", re.IGNORECASE), names)
 
     def __call__(self, text: str) -> Quoted:
+        # an escape or an invisible character inside a token would hide it from the patterns,
+        # and showing the text would put it together again
+        bare = INVISIBLE.sub("", block(text))
+        clean = self._clean(bare)
+        return Quoted(clean if clean != bare else text)
+
+    def _clean(self, text: str) -> str:
         if self.pattern is not None:
             text = self.pattern.sub(lambda found: self.names[found[0].casefold()], text)
-        return Quoted(mask(text))
+        return mask(text)
 
 
 # -------------------------------------------------------------------------- the formats

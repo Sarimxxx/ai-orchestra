@@ -340,6 +340,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     merging.add_argument(
         "--accept-unproven", action="store_true", help="with --yes: also a result nothing proves"
     )
+    merging.add_argument(
+        "--verify",
+        action="append",
+        metavar="CMD",
+        help="verification command (repeatable), as for run",
+    )
     merging.add_argument("--json", action="store_true", help="needs --check or --yes")
 
     logs = commands.add_parser("logs", help="a run's progress log (agents' steps included)")
@@ -1180,24 +1186,14 @@ def _estimate_run(args: argparse.Namespace, settings: config.Settings) -> int:
 def _estimate_multi(
     args: argparse.Namespace, settings: config.Settings, racers: Sequence[roles.RoleSpec] = ()
 ) -> int:
-    mode = get_mode(settings, args.mode)
-    title = "race" if racers else "escalate"
-    if not mode.writes or not set(mode.steps).intersection(estimate.WORKER_STEPS):
-        raise OrchestraError(f"mode {args.mode!r} writes nothing; there is nothing to {title}")
     _say_routing(args)
-    with service.open_store(settings) as store:
-        providers = service.build_providers(settings)
-        router = asyncio.run(autoroute.make_router(settings, providers, store, args.strategy))
-        notes: list[str] = []
-        calls = []
-        if "plan" in mode.steps:
-            calls.append(estimate.Call("planner", autoroute.pick_one(router, "planner"), 1, 1))
-        if racers:
-            calls.extend(race.estimate_calls(router, mode, racers, notes))
-        else:
-            calls.extend(escalate.estimate_calls(router, mode, args.escalate_from, notes))
-        found = estimate.build(f"{title} {args.mode}", calls, store, router.pools, notes=notes)
-    return _show_estimate(args, found)
+    if racers:
+        work = app_runs.estimate_race(settings, args.mode, racers, strategy=args.strategy)
+    else:
+        work = app_runs.estimate_escalation(
+            settings, args.mode, start=args.escalate_from, strategy=args.strategy
+        )
+    return _show_estimate(args, asyncio.run(work))
 
 
 def _project(args: argparse.Namespace) -> Project:
@@ -1558,21 +1554,12 @@ def _run_many(
     project: Project,
 ) -> int:
     if args.estimate:
-        if args.parallel and args.parallel > batch.MAX_PARALLEL:
-            raise OrchestraError(f"--parallel must be between 1 and {batch.MAX_PARALLEL}")
-        modes = [task.mode or args.mode for task in tasks]
-        for name in set(modes):
-            get_mode(settings, name)
-
-        async def estimates() -> estimate.Estimate:
-            by_mode = {
-                name: await app_runs.estimate_run(settings, name, strategy=args.strategy)
-                for name in dict.fromkeys(modes)
-            }
-            return estimate.combine([by_mode[name] for name in modes], parallel=args.parallel or 1)
-
+        parallel = args.parallel or 1
+        work = app_runs.estimate_batch(
+            settings, tasks, args.mode, parallel=parallel, strategy=args.strategy
+        )
         _say_routing(args)
-        return _show_estimate(args, asyncio.run(estimates()))
+        return _show_estimate(args, asyncio.run(work))
 
     def emit(line: str) -> None:
         if not args.json:
@@ -1797,7 +1784,9 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         if not args.json:
             print(line, file=sys.stderr)
 
-    settings = _loaded(args).settings
+    commands = [split_command(command) for command in args.verify or ()]
+    overrides = {"verify": {"commands": commands}} if commands else None
+    settings = config.load_config(profile=args.profile, overrides=overrides).settings
     with service.open_store(settings) as store:
         try:
             queue = asyncio.run(mergequeue.prepare(settings, store, args.run_ids, emit=emit))

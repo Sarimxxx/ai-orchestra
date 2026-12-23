@@ -8,6 +8,7 @@ MCP server) awaits it on its own event loop as a background operation.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -19,12 +20,18 @@ from orchestra.core import owner
 from orchestra.core.config import Settings, Strategy, Tier
 from orchestra.core.env import DEPTH_VAR, current_depth
 from orchestra.core.errors import OrchestraError
-from orchestra.core.state import StateStore
+from orchestra.core.models import ProviderName
+from orchestra.core.state import PARENT_KEY, StateStore
 from orchestra.modes.decisions import ApprovePlan, CallbackDecider, Confirm, Decider, RepairNote
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.run import Emit, RunEngine, RunReport
+from orchestra.providers import Provider
 from orchestra.roles import RoleSpec
 from orchestra.routing.load import ProviderLoad
+from orchestra.routing.router import Router
+
+_BLANK_LINE = re.compile(r"\r?\n[ \t]*\r?\n")
+_RESUMABLE_STATUSES = frozenset({"failed", "cancelled", "parked"})
 
 
 def _silent(_line: str) -> None:
@@ -176,19 +183,158 @@ async def resume(
         return await engine.resume(run_id)
 
 
+def _estimate_for_mode(
+    settings: Settings,
+    mode_name: str,
+    store: StateStore,
+    providers: dict[ProviderName, Provider],
+    router: Router,
+    *,
+    strategy: Strategy | None = None,
+) -> estimate.Estimate:
+    mode = get_mode(settings, mode_name)
+    engine = RunEngine(settings, providers, store, strategy=strategy)
+    roles = engine.pick_roles(router, mode)
+    calls = estimate.mode_calls(mode, roles, settings.verify)
+    notes = estimate.handoff_note(roles, settings.verify) if calls else []
+    return estimate.build(f"run --mode {mode_name}", calls, store, router.pools, notes=notes)
+
+
 async def estimate_run(
     settings: Settings, mode_name: str, *, strategy: Strategy | None = None
 ) -> estimate.Estimate:
     """What ``run`` would call and roughly cost, without calling any agent."""
-    mode = get_mode(settings, mode_name)
+    get_mode(settings, mode_name)
     providers = service.build_providers(settings)
     with service.open_store(settings) as store:
         router = await autoroute.make_router(settings, providers, store, strategy)
-        engine = RunEngine(settings, providers, store, strategy=strategy)
-        roles = engine.pick_roles(router, mode)
-        calls = estimate.mode_calls(mode, roles, settings.verify)
-        notes = estimate.handoff_note(roles, settings.verify) if calls else []
-        return estimate.build(f"run --mode {mode_name}", calls, store, router.pools, notes=notes)
+        return _estimate_for_mode(settings, mode_name, store, providers, router, strategy=strategy)
+
+
+async def estimate_race(
+    settings: Settings,
+    mode_name: str,
+    racers: Sequence[RoleSpec],
+    *,
+    strategy: Strategy | None = None,
+) -> estimate.Estimate:
+    """What a race would call and roughly cost, without calling any agent."""
+    race.check_racers(racers)
+    mode = get_mode(settings, mode_name)
+    if not mode.writes or not set(mode.steps).intersection(estimate.WORKER_STEPS):
+        raise OrchestraError(f"mode {mode_name!r} writes nothing; there is nothing to race")
+    providers = service.build_providers(settings)
+    with service.open_store(settings) as store:
+        router = await autoroute.make_router(settings, providers, store, strategy)
+        notes: list[str] = []
+        calls: list[estimate.Call] = []
+        if "plan" in mode.steps:
+            calls.append(estimate.Call("planner", autoroute.pick_one(router, "planner"), 1, 1))
+        calls.extend(race.estimate_calls(router, mode, racers, notes))
+        return estimate.build(f"race {mode_name}", calls, store, router.pools, notes=notes)
+
+
+async def estimate_escalation(
+    settings: Settings,
+    mode_name: str,
+    *,
+    start: Tier = "quick",
+    strategy: Strategy | None = None,
+) -> estimate.Estimate:
+    """What an escalation ladder would call and roughly cost, without calling any agent."""
+    escalate.ladder(start)
+    mode = get_mode(settings, mode_name)
+    if not mode.writes or not set(mode.steps).intersection(estimate.WORKER_STEPS):
+        raise OrchestraError(f"mode {mode_name!r} writes nothing; there is nothing to escalate")
+    providers = service.build_providers(settings)
+    with service.open_store(settings) as store:
+        router = await autoroute.make_router(settings, providers, store, strategy)
+        notes: list[str] = []
+        calls: list[estimate.Call] = []
+        if "plan" in mode.steps:
+            calls.append(estimate.Call("planner", autoroute.pick_one(router, "planner"), 1, 1))
+        calls.extend(escalate.estimate_calls(router, mode, start, notes))
+        return estimate.build(f"escalate {mode_name}", calls, store, router.pools, notes=notes)
+
+
+async def estimate_batch(
+    settings: Settings,
+    tasks: Sequence[batch.BatchTask],
+    mode_name: str,
+    *,
+    parallel: int = 1,
+    strategy: Strategy | None = None,
+) -> estimate.Estimate:
+    """What a batch of tasks would call and roughly cost, without calling any agent."""
+    if not tasks:
+        raise OrchestraError("task list is empty")
+    if not 1 <= parallel <= batch.MAX_PARALLEL:
+        raise OrchestraError(f"--parallel must be between 1 and {batch.MAX_PARALLEL}")
+    modes = [task.mode or mode_name for task in tasks]
+    for name in set(modes):
+        get_mode(settings, name)
+    providers = service.build_providers(settings)
+    with service.open_store(settings) as store:
+        router = await autoroute.make_router(settings, providers, store, strategy)
+        by_mode = {
+            name: _estimate_for_mode(settings, name, store, providers, router, strategy=strategy)
+            for name in dict.fromkeys(modes)
+        }
+        return estimate.combine([by_mode[name] for name in modes], parallel=parallel)
+
+
+def parse_batch_text(text: str, *, modes: Sequence[str] = ()) -> list[batch.BatchTask]:
+    """Parse batch tasks from text: one per line, or blank-line-separated blocks.
+
+    Reuses :func:`batch.parse_tasks` for comments and ``mode: text`` prefixes.
+    """
+    blocks: list[list[str]] = []
+    for raw_block in _BLANK_LINE.split(text.strip()):
+        lines = [
+            line.strip()
+            for line in raw_block.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        if lines:
+            blocks.append(lines)
+    if len(blocks) <= 1:
+        return batch.parse_tasks(text, modes=modes)
+    tasks: list[batch.BatchTask] = []
+    for lines in blocks:
+        first = batch.parse_tasks(lines[0], modes=modes)
+        if not first:
+            continue
+        body = "\n".join([first[0].task, *lines[1:]])
+        tasks.append(batch.BatchTask(body, first[0].mode))
+    return tasks
+
+
+def can_resume(store: StateStore, run_id: int) -> bool:
+    """Whether ``RunEngine.resume`` can safely continue ``run_id``.
+
+    Raises ``KeyError`` for an unknown run. Refuses finished, active and parent
+    (race/escalate) runs, missing checkpoints or worktrees, children of a still-running
+    parent, and participants of a race/ladder where any participant was already merged.
+    """
+    summary = store.get_run(run_id)
+    if not summary.mode.startswith("run:") or summary.status not in _RESUMABLE_STATUSES:
+        return False
+    meta = store.meta(run_id)
+    if not meta.get("mode") or ("worktree" in meta and not Path(meta["worktree"]).is_dir()):
+        return False
+    parent_raw = meta.get("race") or meta.get(PARENT_KEY)
+    if parent_raw and parent_raw.isdigit():
+        parent_id = int(parent_raw)
+        try:
+            parent_summary = store.get_run(parent_id)
+        except KeyError:
+            return True
+        if parent_summary.status == "running" or (
+            parent_summary.mode.startswith(("race:", "escalate:"))
+            and any(store.meta(cid).get("merged") for cid in store.children(parent_id))
+        ):
+            return False
+    return True
 
 
 async def run_race(

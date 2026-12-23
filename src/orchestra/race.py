@@ -19,11 +19,14 @@ race is parked (no paid overflow).
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import string
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from orchestra import autoroute, estimate, service
 from orchestra.batch import unexpected_error
@@ -31,7 +34,7 @@ from orchestra.core.config import ModeSpec
 from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.diffs import condense
 from orchestra.guard import visible
-from orchestra.modes.common import checked
+from orchestra.modes.common import checked, run_role
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.run import WORK_STEPS, RunEngine, RunReport
 from orchestra.prompts import compose, data_block
@@ -53,6 +56,14 @@ JUDGE_RULES = (
 )
 
 Emit = Callable[[str], None]
+
+#: The racer RoleSpec string running in the current asyncio task, if inside ``_race_one``.
+_current_racer: ContextVar[str | None] = ContextVar("orchestra_racer", default=None)
+
+
+def current_racer() -> str | None:
+    """The racer label active in the current asyncio task, or ``None``."""
+    return _current_racer.get()
 
 
 @dataclass
@@ -77,7 +88,7 @@ class RaceReport:
     task: str
     entries: list[RaceEntry] = field(default_factory=list)
     winner: int | None = None  # index into entries
-    decided_by: str | None = None  # tests | walkover | judge | fallback
+    decided_by: str | None = None  # tests | walkover | judge | fallback | person
     reason: str = ""
     judge: str | None = None
     plan: Plan | None = None
@@ -105,7 +116,12 @@ def check_racers(racers: Sequence[RoleSpec]) -> None:
         )
 
 
-def _ready(router: Router, racers: Sequence[RoleSpec], notes: list[str]) -> list[RoleSpec]:
+def _ready(
+    router: Router,
+    racers: Sequence[RoleSpec],
+    notes: list[str],
+    excluded: list[dict[str, Any]] | None = None,
+) -> list[RoleSpec]:
     """Racers whose provider is enabled and whose pool is not blocked."""
     ready: list[RoleSpec] = []
     blocked = False
@@ -113,10 +129,16 @@ def _ready(router: Router, racers: Sequence[RoleSpec], notes: list[str]) -> list
         role = racer.with_defaults()
         view = router.pools.get((role.provider, pool_of(role)))
         if role.provider not in router.available:
-            notes.append(f"{racer} left out: provider not enabled")
+            why = "provider not enabled"
+            notes.append(f"{racer} left out: {why}")
+            if excluded is not None:
+                excluded.append({"racer": str(racer), "reason": why, "run_id": None})
         elif view is not None and view.state == "blocked":
             blocked = True
-            notes.append(f"{racer} left out: pool blocked ({view.reason})")
+            why = f"pool blocked ({view.reason})"
+            notes.append(f"{racer} left out: {why}")
+            if excluded is not None:
+                excluded.append({"racer": str(racer), "reason": why, "run_id": None})
         else:
             ready.append(racer)
     if len(ready) < MIN_RACERS:
@@ -148,6 +170,39 @@ def _diff_lines(diff: str) -> int:
     )
 
 
+def _diff_stat(diff: str) -> dict[str, int]:
+    files = 0
+    added = 0
+    removed = 0
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            files += 1
+        elif line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            removed += 1
+    if files == 0 and (added or removed):
+        files = 1
+    return {"files": files, "added": added, "removed": removed}
+
+
+def _save_race_meta(
+    engine: RunEngine,
+    race_id: int,
+    report: RaceReport,
+    excluded: list[dict[str, Any]],
+) -> None:
+    store = engine.store
+    if report.reason:
+        store.set_meta(race_id, "reason", report.reason)
+    if report.judge:
+        store.set_meta(race_id, "judge", report.judge)
+    if excluded:
+        store.set_meta(race_id, "excluded", json.dumps(excluded, ensure_ascii=False))
+    if report.notes:
+        store.set_meta(race_id, "notes", json.dumps(report.notes, ensure_ascii=False))
+
+
 def _fallback_key(entry: RaceEntry) -> tuple[int, int]:
     return entry.repairs, entry.diff_lines
 
@@ -158,6 +213,7 @@ async def _race_one(
     entry = RaceEntry(racer)
     if report.race_id is not None:
         emit(f"race: {racer} starts")
+    token = _current_racer.set(str(racer))
     try:
         # A racer stays its own vendor: no handoff, or racers would collide.
         result = await engine.run(
@@ -171,16 +227,50 @@ async def _race_one(
             handoff=False,
             parent=report.race_id,
         )
-        if report.race_id is not None:
-            engine.store.set_meta(result.run_id or 0, "race", str(report.race_id))
+        if report.race_id is not None and result.run_id is not None:
+            engine.store.set_meta(result.run_id, "race", str(report.race_id))
+            if result.notes:
+                engine.store.set_meta(
+                    result.run_id, "race.notes", json.dumps(result.notes, ensure_ascii=False)
+                )
+            if result.risks:
+                engine.store.set_meta(
+                    result.run_id, "race.risks", json.dumps(result.risks, ensure_ascii=False)
+                )
         entry.report = result
     except OrchestraError as exc:
         entry.error = str(exc)
     except Exception as exc:
         entry.error = unexpected_error(exc)
+    finally:
+        _current_racer.reset(token)
     if report.race_id is not None:
         emit(f"race: {racer} {entry.report.status if entry.report else 'error'}")
     return entry
+
+
+async def _measure_all(
+    store: Any,
+    report: RaceReport,
+    repo: Path,
+    excluded: list[dict[str, Any]],
+) -> None:
+    for entry in report.entries:
+        if entry.report is None and entry.error:
+            excluded.append({"racer": str(entry.racer), "reason": entry.error, "run_id": None})
+        meta = store.meta(entry.report.run_id or 0) if entry.report else {}
+        note = await _measure(entry, repo, meta)
+        if note:
+            report.notes.append(note)
+            excluded.append(
+                {
+                    "racer": str(entry.racer),
+                    "reason": note,
+                    "run_id": entry.report.run_id if entry.report else None,
+                }
+            )
+        elif entry.report is not None and entry.report.run_id is not None and entry.diff:
+            store.set_meta(entry.report.run_id, "diff.stat", json.dumps(_diff_stat(entry.diff)))
 
 
 async def run_race(
@@ -202,7 +292,8 @@ async def run_race(
     router = await autoroute.make_router(
         engine.settings, engine.providers, engine.store, engine.strategy
     )
-    ready = _ready(router, racers, report.notes)
+    excluded: list[dict[str, Any]] = []
+    ready = _ready(router, racers, report.notes, excluded)
     repo = await repo_root(cwd)
     store = engine.store
 
@@ -230,6 +321,7 @@ async def run_race(
             if report.plan is None:
                 report.cancelled = store.cancel_requested(race_id)
                 report.notes.append(f"no shared plan: {detail}")
+                _save_race_meta(engine, race_id, report, excluded)
                 engine.finish(race_id, report.status)
                 return report
 
@@ -237,13 +329,10 @@ async def run_race(
         if store.cancel_requested(race_id):
             report.cancelled = True
             report.notes.append("cancelled by 'orchestra cancel'; no winner was picked")
+            _save_race_meta(engine, race_id, report, excluded)
             engine.finish(race_id, report.status)
             return report
-        for entry in report.entries:
-            meta = store.meta(entry.report.run_id or 0) if entry.report else {}
-            note = await _measure(entry, repo, meta)
-            if note:
-                report.notes.append(note)
+        await _measure_all(store, report, repo, excluded)
 
         await _decide(engine, report, repo, emit, shuffle or random.SystemRandom())
         if store.cancel_requested(race_id):  # audit R10: a cancel while the judge worked
@@ -258,6 +347,7 @@ async def run_race(
                 ("decided_by", report.decided_by or ""),
             ):
                 store.set_meta(race_id, key, value)
+        _save_race_meta(engine, race_id, report, excluded)
         engine.finish(race_id, report.status)
     except Exception:
         engine._close_if_open(race_id)
@@ -359,7 +449,6 @@ async def _judge(
         names = ", ".join(map(visible, sorted(unseen)[:5]))
         report.notes.append(f"the judge saw only the numbers of long lock files: {names}")
     emit(f"race: blind judge {judge} compares {', '.join(labels)} …")
-    provider = engine.providers[judge.provider]
     request = TaskRequest(
         prompt=compose(*parts),
         cwd=repo,
@@ -368,9 +457,9 @@ async def _judge(
         access="read-only",
         json_schema=strict_json_schema(RaceVerdict),
     )
-    result = await provider.run(request)
     assert report.race_id is not None  # noqa: S101 - judging happens only in real races
-    service.make_recorder(engine.store, report.race_id)("judge", provider, request, result)
+    record = service.make_recorder(engine.store, report.race_id)
+    result = await run_role(engine.providers, "judge", judge, request, record)
     verdict, result = checked(RaceVerdict, result)
     label = verdict.winner.strip().upper() if verdict else ""
     if verdict is None or label not in labels:

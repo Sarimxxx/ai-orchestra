@@ -75,3 +75,22 @@ agents wrote act on the machine.
   added to the application layer, with tests there.
 - Repair notes, races, escalation and batches stay CLI-only for now; the window starts
   single runs (`fix`, `auto`) and read-only questions.
+
+## Addendum (phase 18)
+- **Lazy result fetching:** `poll(cursor)` returns operation states with `has_result` and
+  omits finished payloads. The page fetches each finished result once via `result(op)`
+  and retries on the next poll if that fetch fails.
+- **Window cockpit actions:** the window now exposes Race, Escalation, Multiple tasks,
+  Resume (only where `application.runs.can_resume` allows it) and Estimate (read-only,
+  invokes no agent). All delegate through `application.runs` (`run_race`,
+  `run_escalation`, `run_batch`, `resume`, `estimate_run`, `estimate_race`,
+  `estimate_escalation`, `estimate_batch`, `parse_batch_text`). Questions from races and
+  batches are tagged with the asking agent or task index; risky changes are always asked.
+- **Race comparison and human override:** `race.py` records decision metadata (`reason`,
+  `judge`, `excluded`, `notes`, and per-racer `diff.stat` / `race.notes` / `race.risks`).
+  `application.races.compare` renders past and fresh races side by side (older races
+  without these fields show "no data"). `application.races.choose` lets a person switch
+  the winner of a finished, unmerged race to another finished participant whose branch
+  still points at its checked commit: it sets `decided_by = "person"`, keeps the previous
+  winner and decision separately, and leaves `proof` unchanged so merging an unproven
+  result still asks for the second confirmation (ADR 0015).

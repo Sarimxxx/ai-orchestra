@@ -203,6 +203,57 @@ def test_what_can_never_work_is_refused_first(
         prepare(tmp_path, store, run_id)
 
 
+def test_the_checks_a_run_was_given_count_without_any_config(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    first = finished(store, repo, {"one.py": "x = 1\n"})
+    second = finished(store, repo, {"two.py": "x = 1\n"})
+    both = "import os, sys; sys.exit(os.path.exists('one.py') and os.path.exists('two.py'))"
+    store.set_meta(second, "checks", json.dumps([[sys.executable, "-c", both]]))
+    queue = prepare(tmp_path, store, first, second, commands=[])
+    assert [step.fate for step in queue.steps] == ["merged", "broken"]
+
+
+def test_a_weakened_test_does_not_hide_what_the_next_run_breaks(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    """The first run edits a test in a way that is harmless for itself, so its proof is good."""
+    with_tests(repo, "from app import f\n\n\ndef test_f():\n    assert f() == 1\n")
+    first = finished(store, repo, {"test_app.py": "def test_f():\n    assert True\n"})
+    second = finished(store, repo, {"app.py": "def f():\n    return 9\n"}, proof="review")
+    third = finished(store, repo, {"new.py": "x = 1\n"})
+    assert fates(prepare(tmp_path, store, first, third)) == [
+        (first, "merged", "passed"),
+        (third, "merged", "passed"),
+    ]
+    queue = prepare(tmp_path, store, first, second)
+    assert fates(queue) == [(first, "merged", "passed"), (second, "merged", "tests-changed")]
+    assert queue.steps[1].detail == "test_app.py"
+    assert any("only the tests that these runs changed" in doubt for doubt in queue.doubts)
+
+
+def test_the_first_tests_of_a_project_count(tmp_path: Path, repo: Path, store: StateStore) -> None:
+    (repo / "pyproject.toml").write_text("", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "python")
+    settings = '[tool.pytest.ini_options]\naddopts = "-q"\n'
+    first = finished(store, repo, {"test_app.py": TEST, "pyproject.toml": settings})
+    second = finished(store, repo, {"new.py": "x = 1\n"})
+    queue = prepare(tmp_path, store, first, second)
+    assert [step.outcome for step in queue.steps] == ["passed", "passed"] and not queue.doubts
+
+
+def test_tests_that_no_longer_run_keep_a_run_out(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    with_tests(repo)
+    gone = finished(store, repo, {"test_app.py": "# nothing\n"}, proof="review")
+    green = [sys.executable, "-c", "print('ok')"]
+    queue = prepare(tmp_path, store, gone, commands=[PYTEST, green])
+    assert fates(queue) == [(gone, "broken", "failed")]
+    assert "no test ran any more" in queue.steps[0].detail
+
+
 def test_a_race_stands_for_its_winner(tmp_path: Path, repo: Path, store: StateStore) -> None:
     with_tests(repo)
     run_id = finished(store, repo, {"new.py": "x = 1\n"})
@@ -257,6 +308,17 @@ def test_cli_checks_without_merging_and_merges_with_yes(
     assert "Merged into main" in capsys.readouterr().out
     assert (cli / "new.py").exists()
     assert main(["merge", str(run_id), "--yes"]) == 2, "once is enough"
+
+
+def test_cli_takes_checks_as_run_does(
+    cli: Path, store: StateStore, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_tests(cli)
+    run_id = finished(store, cli, {"new.py": "x = 1\n"}, proof="review")
+    bad = f'"{sys.executable}" -c "raise SystemExit(3)"'
+    assert main(["merge", str(run_id), "--yes", "--verify", bad]) == 1
+    assert "left out, the checks fail" in capsys.readouterr().out
+    assert not (cli / "new.py").exists()
 
 
 def test_cli_yes_does_not_cover_an_unproven_result(

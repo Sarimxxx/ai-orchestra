@@ -28,13 +28,19 @@
         <button type="button" class="action" data-kind="review" data-i18n="review"></button>
         <button type="button" class="action primary" data-kind="fix" data-i18n="fix"></button>
         <button type="button" class="action primary" data-kind="feature" data-i18n="feature"></button>
+        <button type="button" class="workflow-toggle" data-panel="race" data-i18n="race"></button>
+        <button type="button" class="workflow-toggle" data-panel="escalate" data-i18n="escalate"></button>
+        <button type="button" class="workflow-toggle" data-panel="batch" data-i18n="batch"></button>
+        <button type="button" class="workflow-toggle ghost" data-panel="estimate" data-i18n="estimate"></button>
       </div>
+      <div id="workflow-panel" class="subpanel hidden"></div>
       <div class="options">
         <label><input id="opt-confirm" type="checkbox" checked> <span data-i18n="opt_confirm"></span></label>
         <label><input id="opt-plan" type="checkbox" checked> <span data-i18n="opt_plan"></span></label>
       </div>
       <p class="hint muted" data-i18n="hint_kinds"></p>
     </div>
+    <div id="estimate-box" class="panel hidden"></div>
     <div id="ops"></div>
   </section>
 

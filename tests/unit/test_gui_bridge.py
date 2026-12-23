@@ -62,7 +62,12 @@ def finish(bridge: Bridge, op_id: str) -> dict[str, Any]:
     def done() -> dict[str, Any] | None:
         state = bridge.poll(0)
         found = [op for op in state["operations"] if op["id"] == op_id]
-        return found[0] if found and found[0]["status"] != "running" else None
+        if found and found[0]["status"] != "running":
+            assert "result" not in found[0], "poll must not send full results"
+            res = bridge.result(op_id)
+            assert res["ok"], res
+            return {**found[0], "result": res["result"], "error": res["error"]}
+        return None
 
     return wait_for(done)
 
@@ -72,7 +77,19 @@ def test_init_and_folders(host: Host, project: Path) -> None:
     first = bridge.init()
     assert first["ok"]
     assert (first["lang"], first["project"]) == ("ru", None)
-    assert first["kinds"] == ["ask", "council", "review", "fix", "feature"]
+    assert first["kinds"] == [
+        "ask",
+        "council",
+        "review",
+        "fix",
+        "feature",
+        "race",
+        "escalate",
+        "batch",
+    ]
+    assert first["tiers"] == ["quick", "standard"]
+    assert first["max_parallel"] == 8
+    assert any(m["name"] == "fix" and m["writes"] for m in first["modes"])
     assert bridge.choose_folder() == {"ok": False, "error": "no folder dialog in this window"}
     bridge._set_folder_picker(lambda: str(project))
     chosen = bridge.choose_folder()
@@ -290,6 +307,21 @@ def test_ready_is_reported_on_the_first_poll(host: Host) -> None:
     assert calls == [1]
 
 
+def merging(bridge: Bridge, host: Host, runs: list[int], *answers: str) -> dict[str, Any]:
+    """Start a merge, answer its cards in turn and return its result."""
+    started = bridge.merge(runs)
+    assert started["ok"], started
+    seen: set[str] = set()
+    for answer in answers:
+        wait_for(lambda: {q["id"] for q in host.decider.questions()} - seen, 60)
+        [card] = [q for q in host.decider.questions() if q["id"] not in seen]
+        assert card["kind"] == "merge" and card["op"] == started["op"]
+        seen.add(card["id"])
+        assert bridge.answer(card["id"], answer)["ok"]
+    wait_for(lambda: host.operation(started["op"]).status != "running", 60)
+    return bridge.result(started["op"])
+
+
 def test_diff_and_merge_through_the_bridge(host: Host, tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -299,28 +331,51 @@ def test_diff_and_merge_through_the_bridge(host: Host, tmp_path: Path) -> None:
     (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "init")
+    start = git(repo, "rev-parse", "HEAD")
     with service.open_store(Settings()) as store:
         run_id = finished_run(store, repo)
+        store.set_meta(run_id, "proof", "none")
     bridge = Bridge(host, project=repo)
     shown = bridge.diff(run_id)
     assert "+x = 2" in shown["diff"]
     assert shown["full"].startswith("git diff ")
-    check = bridge.merge_check(run_id)
-    assert (check["into"], check["clean"]) == ("main", True)
-    assert check["unproven"] is False
-    assert not bridge.merge(run_id, "elsewhere", check["head"])["ok"]
-    assert not bridge.merge(run_id, "main", "0" * 40)["ok"], "agreed to another commit"
-    with service.open_store(Settings()) as store:
-        store.set_meta(run_id, "proof", "none")
-    assert bridge.merge_check(run_id)["unproven"] is True
     assert bridge.run_detail(run_id)["run"]["proof"] == "none"
-    refused = bridge.merge(run_id, "main", check["head"])
-    assert not refused["ok"], "nothing checked it: that needs its own yes"
+    for wrong in ([], "7", [True], [0], ["1"], [run_id] * 51, None):
+        assert not bridge.merge(wrong)["ok"]  # type: ignore[arg-type]
+    assert merging(bridge, host, [run_id], "no")["status"] == "cancelled"
+    refused = merging(bridge, host, [run_id], "yes", "no")
+    assert refused["result"]["commit"] is None, "nothing checked it: that needs its own yes"
+    assert git(repo, "rev-parse", "HEAD") == start
     with service.open_store(Settings()) as store:
-        store.set_meta(run_id, "proof", "review")
-    merged = bridge.merge(run_id, "main", check["head"])
-    assert merged["ok"]
-    assert git(repo, "rev-parse", "--short", "HEAD") == merged["commit"]
+        store.set_meta(run_id, "proof", "tests")
+    merged = merging(bridge, host, [run_id], "yes")
+    assert merged["status"] == "done" and merged["result"]["into"] == "main"
+    assert git(repo, "rev-parse", "--short", "HEAD") == merged["result"]["commit"]
+    again = bridge.merge([run_id])
+    wait_for(lambda: host.operation(again["op"]).status != "running", 60)
+    assert "merged already" in (host.operation(again["op"]).error or "")
+
+
+def test_stopping_a_merge_at_its_question_changes_nothing(host: Host, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "t")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    start = git(repo, "rev-parse", "HEAD")
+    with service.open_store(Settings()) as store:
+        run_id = finished_run(store, repo)
+    bridge = Bridge(host, project=repo)
+    op = bridge.merge([run_id])["op"]
+    wait_for(host.decider.questions, 60)
+    assert bridge.cancel(op)["stopping"]
+    wait_for(lambda: host.operation(op).status == "cancelled", 60)
+    assert git(repo, "rev-parse", "HEAD") == start and not host.decider.questions()
+    with service.open_store(Settings()) as store:
+        assert store.list_runs(limit=1)[0].status == "cancelled"
 
 
 def test_errors_never_escape(host: Host) -> None:
@@ -329,3 +384,204 @@ def test_errors_never_escape(host: Host) -> None:
 
     safe = bridge_module._safe(explode)
     assert safe() == {"ok": False, "error": "nope "}
+
+
+def test_pools_also_lists_race_agents(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = QuotaSnapshot(
+        provider="codex",
+        pool="ChatGPT",
+        windows=(QuotaWindow(kind="5h", used_fraction=0.1, resets_at=NOW),),
+        observed_at=NOW,
+        source="test",
+    )
+    rows = [
+        PoolStatus(
+            QuotaView("codex", snapshot, fresh=True),
+            PoolView("codex", "ChatGPT", "blocked", "limit reached"),
+        ),
+    ]
+
+    async def pools(_settings: Settings) -> list[PoolStatus]:
+        return rows
+
+    monkeypatch.setattr(bridge_module.status, "pools", pools)
+    result = Bridge(host).pools()
+    assert result["ok"]
+    assert "agents" in result
+    assert result["pools"][0]["vendor"] == "openai"
+    codex_agent = [a for a in result["agents"] if a["provider"] == "codex"]
+    assert codex_agent and codex_agent[0]["vendor"] == "openai"
+    assert codex_agent[0]["ready"] is False
+    assert "limit reached" in codex_agent[0]["reason"]
+
+
+def test_estimate_via_bridge(host: Host, project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orchestra import estimate as est_mod
+
+    sample = est_mod.Estimate(
+        "test",
+        [est_mod.Line(est_mod.Call("worker", role("codex"), 1, 2), "codex", 0.05, 3, False)],
+        [est_mod.PoolLine("codex", "codex", 0.05, 0.1, False, False, 0.2)],
+        ("note 1",),
+    )
+
+    async def est_run(*_a: Any, **_kw: Any) -> est_mod.Estimate:
+        return sample
+
+    async def est_race(*_a: Any, **_kw: Any) -> est_mod.Estimate:
+        return sample
+
+    async def est_esc(*_a: Any, **_kw: Any) -> est_mod.Estimate:
+        return sample
+
+    async def est_batch(*_a: Any, **_kw: Any) -> est_mod.Estimate:
+        return sample
+
+    monkeypatch.setattr(bridge_module.app_runs, "estimate_run", est_run)
+    monkeypatch.setattr(bridge_module.app_runs, "estimate_race", est_race)
+    monkeypatch.setattr(bridge_module.app_runs, "estimate_escalation", est_esc)
+    monkeypatch.setattr(bridge_module.app_runs, "estimate_batch", est_batch)
+
+    bridge = Bridge(host, project=project)
+    assert bridge.estimate("fix")["ok"]
+    assert bridge.estimate("feature")["ok"]
+    assert bridge.estimate("run", "", {"mode": "fix"})["ok"]
+    assert bridge.estimate("race", "", {"mode": "auto", "racers": ["codex", "claude"]})["ok"]
+    assert bridge.estimate("escalate", "", {"mode": "auto", "start": "standard"})["ok"]
+    assert bridge.estimate("batch", "task one\ntask two", {"mode": "fix", "parallel": 2})["ok"]
+    assert not bridge.estimate("race", "", {"mode": "auto", "racers": ["codex", "codex"]})["ok"]
+    assert not bridge.estimate("batch", "  ", {"mode": "fix"})["ok"]
+    assert not bridge.estimate("batch", "a", {"mode": "fix", "parallel": 9})["ok"]
+    assert not bridge.estimate("unknown")["ok"]
+
+
+def test_start_race_escalate_batch_and_validation(
+    host: Host, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestra import batch as batch_mod
+    from orchestra import escalate as esc_mod
+    from orchestra import race as race_mod
+    from orchestra.application import races as races_mod
+
+    async def fake_race(_s: Any, mode: str, task: str, _cwd: Path, racers: Any, **_kw: Any) -> Any:
+        assert mode == "auto" and len(racers) == 2
+        return race_mod.RaceReport(10, mode, task)
+
+    async def fake_compare(_store: Any, race_id: int) -> Any:
+        from orchestra.history import RunCost
+
+        return races_mod.RaceView(
+            race_id=race_id,
+            mode="race:auto",
+            status="done",
+            task="t",
+            winner_run_id=11,
+            winner_branch="orchestra/11-x",
+            decided_by="tests",
+            reason="only passer",
+            judge=None,
+            previous_winner=None,
+            previous_decided_by=None,
+            racers=(
+                races_mod.RacerView(
+                    11,
+                    "codex",
+                    "done",
+                    "tests",
+                    0,
+                    None,
+                    1.0,
+                    RunCost(),
+                    (),
+                    "orchestra/11-x",
+                    "abc",
+                    None,
+                    True,
+                    False,
+                    False,
+                ),
+            ),
+            excluded=(),
+            notes=(),
+            merged_run_id=None,
+        )
+
+    async def fake_esc(
+        _s: Any, mode: str, task: str, _cwd: Path, *, start: str = "quick", **_kw: Any
+    ) -> Any:
+        assert start == "standard"
+        return esc_mod.EscalationReport(20, mode, task, start="standard")
+
+    async def fake_batch(
+        _s: Any, tasks: Any, mode: str, _cwd: Path, *, parallel: int = 1, **_kw: Any
+    ) -> Any:
+        assert parallel == 2 and len(tasks) == 2
+        return batch_mod.BatchReport(
+            [batch_mod.TaskOutcome(1, tasks[0], "done"), batch_mod.TaskOutcome(2, tasks[1], "done")]
+        )
+
+    monkeypatch.setattr(bridge_module.app_runs, "run_race", fake_race)
+    monkeypatch.setattr(bridge_module.races, "compare", fake_compare)
+    monkeypatch.setattr(bridge_module.app_runs, "run_escalation", fake_esc)
+    monkeypatch.setattr(bridge_module.app_runs, "run_batch", fake_batch)
+
+    bridge = Bridge(host, project=project)
+    # Invalid inputs
+    assert not bridge.start("race", "task", {"racers": ["codex"]})["ok"]
+    assert not bridge.start("race", "task", {"racers": ["codex", "codex"]})["ok"]
+    assert not bridge.start("escalate", "task", {"start": "deep"})["ok"]
+    assert not bridge.start("batch", "task one", {"parallel": 0})["ok"]
+    assert not bridge.start("batch", "task one", {"parallel": True})["ok"]
+    assert not bridge.start("batch", "   ", {"parallel": 1})["ok"]
+    assert not bridge.start("fix", "task", "not-a-dict")["ok"]  # type: ignore[arg-type]
+
+    r_op = finish(
+        bridge, bridge.start("race", "do it", {"mode": "auto", "racers": ["codex", "claude"]})["op"]
+    )
+    assert r_op["result"]["type"] == "race"
+    assert r_op["result"]["winner"] == 11
+
+    e_op = finish(
+        bridge, bridge.start("escalate", "do it", {"mode": "auto", "start": "standard"})["op"]
+    )
+    assert e_op["result"]["type"] == "escalate"
+
+    b_op = finish(bridge, bridge.start("batch", "one\ntwo", {"mode": "fix", "parallel": 2})["op"])
+    assert b_op["result"]["type"] == "batch"
+    assert b_op["result"]["counts"]["done"] == 2
+
+
+def test_resume_and_input_validation(
+    host: Host, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with service.open_store(Settings()) as store:
+        done_id = store.start_run("run:fix")
+        store.set_meta(done_id, "mode", "fix")
+        store.finish_run(done_id, "done")
+        stopped_id = store.start_run("run:fix")
+        store.set_meta(stopped_id, "mode", "fix")
+        store.set_meta(stopped_id, "task", "fix it")
+        store.finish_run(stopped_id, "failed")
+
+    async def fake_resume(_s: Any, rid: int, **_kw: Any) -> RunReport:
+        assert rid == stopped_id
+        return RunReport(rid, "fix", "fix it", "done")
+
+    monkeypatch.setattr(bridge_module.app_runs, "resume", fake_resume)
+    bridge = Bridge(host, project=project)
+
+    assert not bridge.resume(done_id)["ok"]
+    assert not bridge.resume(True)["ok"]  # type: ignore[arg-type]
+    assert not bridge.resume(-1)["ok"]
+    assert not bridge.run_detail(True)["ok"]  # type: ignore[arg-type]
+    assert not bridge.result(123)["ok"]  # type: ignore[arg-type]
+    assert not bridge.result("op999")["ok"]
+    assert not bridge.race_detail(True)["ok"]  # type: ignore[arg-type]
+    assert not bridge.race_choose(1, -2)["ok"]
+    assert not bridge.poll(True)["ok"]  # type: ignore[arg-type]
+    assert not bridge.poll(-5)["ok"]
+
+    assert bridge.history(10)["runs"][0]["resumable"] is True
+    assert bridge.run_detail(stopped_id)["run"]["resumable"] is True
+    resumed = finish(bridge, bridge.resume(stopped_id)["op"])
+    assert resumed["status"] == "done"

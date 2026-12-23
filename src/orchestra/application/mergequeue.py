@@ -18,11 +18,11 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from orchestra import project
+from orchestra import originals, project, scope
 from orchestra.application import branches
 from orchestra.checks import Check
 from orchestra.core.config import Settings
@@ -35,15 +35,19 @@ from orchestra.workspace import (
     base_copy,
     git,
     has_uncommitted_changes,
+    mixed_tree,
     no_hooks,
     set_up,
+    tree_changes,
+    tree_entries,
     verify,
 )
 
 #: ``merged``: goes in. The others stay out: ``conflict``, ``broken`` (the checks fail).
 Fate = Literal["merged", "conflict", "broken"]
-#: What the checks said about the merged code. ``failed-before``: red, but only as without it.
-Outcome = Literal["passed", "no-tests", "failed-before", "failed"]
+#: What the checks said about the merged code. ``tests-changed``: they pass only with tests or
+#: runner settings that these runs changed. ``failed-before``: red, but only as without the run.
+Outcome = Literal["passed", "tests-changed", "no-tests", "failed-before", "failed"]
 Emit = Callable[[str], None]
 
 
@@ -97,6 +101,8 @@ class Queue:
             for step in self.merged
             if step.target.unproven
         ]
+        if any(step.outcome == "tests-changed" for step in self.merged):
+            found.append("the merged code passes only the tests that these runs changed")
         if self.outcome == "no-tests":
             found.append("no test ran on the merged code")
         if self.outcome == "failed-before":
@@ -127,8 +133,8 @@ async def prepare(
         await _Checker(settings, store, queue, say).go(targets)
         store.set_meta(merge_id, "candidate", queue.head if queue.merged else "")
         store.set_meta(merge_id, "outcome", queue.outcome or "")
-    except Exception:
-        store.close_run(merge_id, "failed")
+    except BaseException as exc:
+        store.close_run(merge_id, "failed" if isinstance(exc, Exception) else "cancelled")
         raise
     return queue
 
@@ -178,12 +184,19 @@ class _Checker:
         self.checks: list[Check] = []
         #: What the checks say about the code without the next run.
         self.last: VerifyResult | None = None
+        #: The same for the person's branch as it is, once somebody asked.
+        self.begin: VerifyResult | None = None
 
     async def go(self, targets: Sequence[branches.MergeTarget]) -> None:
         await project.check_files(self.queue.repo, self.project.files)
         self.space.path.parent.mkdir(parents=True, exist_ok=True)
         async with base_copy(self.space) as path:  # before any agent's work is in it
             self.checks = await project.find_checks(self.settings, path, self.queue.repo)
+        if not project.configured(self.settings, self.queue.repo):
+            # what a run was checked with: `run --verify`, or found before its first edit
+            for target in targets:
+                own = json.loads(self.store.meta(target.branch.run_id).get("checks", "[]"))
+                self.checks += [x for x in map(Check.load, own) if x not in self.checks]
         for target in targets:
             step = await self._one(target)
             self.queue.steps.append(step)
@@ -215,7 +228,10 @@ class _Checker:
             return "passed", "", None
         result = await self._verify(tree)
         if result.proven:
-            return "passed", "", result
+            if lost := await self._lost(result):
+                return "failed", f"no test ran any more: {_names(lost)}", result
+            changed = await self._needs_changed_tests(tree, result)
+            return ("tests-changed" if changed else "passed"), _names(changed), result
         if result.skipped or result.nothing_ran:
             return "no-tests", "", result
         if broken := result.broken:
@@ -226,6 +242,48 @@ class _Checker:
         if self._as_before(result, before):
             return "failed-before", failed, result
         return "failed", failed, result
+
+    async def _at_start(self) -> VerifyResult:
+        if self.begin is None:
+            self.begin = await self._verify(await self._tree_of(self.queue.start))
+        return self.begin
+
+    async def _lost(self, result: VerifyResult) -> list[str]:
+        """Checks that ran tests on the person's branch and run none any more. Another green
+        check must not hide that."""
+        if not result.empty:
+            return []
+        start = await self._at_start()
+        return [x for x in result.empty if x in start.commands and x not in start.empty]
+
+    async def _needs_changed_tests(self, tree: str, result: VerifyResult) -> tuple[str, ...]:
+        """The edited tests or runner settings without which the merged code does not pass.
+
+        Each run was tried with the original tests, but alone: a test that one run weakened,
+        harmlessly for itself, may be the one that would catch the next."""
+        async with base_copy(self.space) as path:
+            place = replace(self.space, path=path, private=())
+            changes = await tree_changes(place, tree)
+            known = await tree_entries(place, self.queue.start)
+            protect = self.project.protect
+            edits = originals.find(changes, known, self.checks, (), result.plugins, protect=protect)
+            if not edits.paths:
+                return ()
+            old = await mixed_tree(place, tree, edits.put_back)
+        self.say("tests or their settings changed: running the ones of the branch as well …")
+        again = await self._verify(old)
+        if again.proven and not await self._lost(again):
+            return ()
+        # a project without any test before has no originals: its first tests count (ADR 0015)
+        first = (
+            (again.skipped or again.nothing_ran)
+            and result.tested
+            and not edits.shadows
+            and not any(path in known and scope.is_test(path) for path in edits.paths)
+        )
+        if first and (start := await self._at_start()) and (start.skipped or start.nothing_ran):
+            return ()
+        return edits.paths
 
     @staticmethod
     def _as_before(result: VerifyResult, before: VerifyResult) -> bool:

@@ -93,20 +93,29 @@ class Counted:
 
 #: ``python3.11``, ``pypy3``, and the ``py`` launcher of Windows.
 _PYTHON = re.compile(r"(python|pypy)[\w.]*|py", re.IGNORECASE)
+#: ``uv run python …``: they choose the environment and start Python on this machine.
+_ENVIRONMENTS = frozenset({"hatch", "pdm", "pipenv", "poetry", "rye", "uv"})
+
+
+def _is_python(part: str) -> bool:
+    return _PYTHON.fullmatch(PurePath(part).stem) is not None
 
 
 def _split(command: Sequence[str]) -> tuple[Sequence[str], str, Sequence[str]]:
     """The three parts of ``<python> [options] -m MODULE …``: the start, the module and its
     arguments. Any other command has no module.
 
-    Only Python itself may come first: ``coverage run -m pytest`` takes other options, and
-    ``docker`` or ``uv run`` may run the tests where the files of this module are not."""
+    Only a program that chooses the environment may come before Python. ``coverage run -m
+    pytest`` takes other options, and ``docker`` runs the tests where the files of this
+    module are not."""
+    first = 0
+    if PurePath(command[0]).stem.casefold() in _ENVIRONMENTS and "run" in command[:2]:
+        first = next((at for at, part in enumerate(command) if _is_python(part)), 0)
+    if not _is_python(command[first]):
+        return command, "", ()
     value = False  # of the option before
-    for at, part in enumerate(command):
-        if at == 0:
-            if not _PYTHON.fullmatch(PurePath(part).stem):
-                break
-        elif value:
+    for at, part in enumerate(command[first + 1 :], first + 1):
+        if value:
             value = False
         elif part.startswith("-m"):
             rest = [part[2:], *command[at + 1 :]] if part != "-m" else command[at + 1 :]

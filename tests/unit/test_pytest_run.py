@@ -163,7 +163,13 @@ def test_other_ways_to_start_pytest(tmp_path: Path, start: str) -> None:
         ("python tools/run.py -m pytest", False),
         ("coverage run -m pytest", False),
         ("python -m coverage run -m pytest", False),
-        ("uv run python -m pytest", False),
+        ("uv run python -m pytest", True),
+        ("uv run --with x --python 3.12 python -X dev -m pytest -q", True),
+        ("poetry run python3 -m pytest", True),
+        ("uv run pytest", False),
+        ("uv run -m pytest", False),
+        ("uv run python tools/run.py -m pytest", False),
+        ("uv pip install python -m pytest", False),
         ("docker run app python -m pytest", False),
     ],
 )
@@ -172,9 +178,10 @@ def test_which_commands_are_wrapped(command: str, wrapped: bool) -> None:
 
 
 def test_the_options_of_python_and_pytest_stay_apart(tmp_path: Path) -> None:
-    for start in (["py", "-X", "dev", "-m", "pytest"], ["py", "-X", "dev", "-mpytest"]):
-        found = pytest_run.wrap([*start, "-m", "slow"], tmp_path / "r.json", (), tmp_path)
-        assert found[:3] == ("py", "-X", "dev") and found[-2:] == ("-m", "slow")
+    for start in ("py -X dev -m pytest", "py -X dev -mpytest", "uv run py -m pytest"):
+        found = pytest_run.wrap([*start.split(), "-m", "slow"], tmp_path / "r", (), tmp_path)
+        assert found[:3] == tuple(start.split()[:3]) and found[-2:] == ("-m", "slow")
+        assert found[3:5] == ("-E", "-B")
     assert pytest_run.module(["python", "-m", "unittest", "-q"]) == "unittest"
 
 

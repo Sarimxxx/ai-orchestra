@@ -96,9 +96,10 @@ imports instead of pytest.
 - `python -m pytest` starts through `pytest_run.py`: the real pytest is imported before the
   project is importable, and a plugin counts the passed tests into a file outside the
   worktree. A `pytest.py` of the project, a printed "1 passed" and an early `os._exit(0)` all
-  end without a proof. pytest started in another way (`pytest`, `uv run pytest`, `coverage run
-  -m pytest`) keeps its own command. There, and for unittest, Go and Cargo, the output has to
-  show a test that ran: the project could print that too, so `python -m pytest` proves more.
+  end without a proof. `uv run python -m pytest` and the like count as well. pytest started in
+  another way (`pytest`, `uv run pytest`, `coverage run -m pytest`) keeps its own command.
+  There, and for unittest, Go and Cargo, the output has to show a test that ran: the project
+  could print that too, so `python -m pytest` proves more.
 - Files that git ignores can make checks pass too. If the worktree has any before the checks,
   apart from caches and reports (`__pycache__`, `coverage`, `*.log` …), the exact content to commit
   is checked in a clean worktree. If that fails, the checks do not count at all.

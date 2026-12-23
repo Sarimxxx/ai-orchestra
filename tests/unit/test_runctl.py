@@ -594,3 +594,14 @@ def test_a_cancel_works_while_a_person_is_asked(tmp_path: Path, repo: Path) -> N
     assert report.status == "cancelled"  # type: ignore[attr-defined]
     assert time.monotonic() - started < 15, "the cancel waited for the prompt"
     store.close()
+
+
+def test_an_old_cancel_of_the_parent_does_not_stop_a_resumed_run(tmp_path: Path) -> None:
+    with StateStore(tmp_path / "s.db") as store:
+        race_id, run_id = store.start_run("race:auto"), store.start_run("run:auto")
+        store.set_meta(run_id, "parent", str(race_id))
+        store.request_cancel(race_id)
+        assert store.cancel_requested(run_id)
+        store.finish_run(race_id, "cancelled")
+        store.claim(run_id)
+        assert not store.cancel_requested(run_id)

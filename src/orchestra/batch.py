@@ -127,12 +127,14 @@ async def run_batch(
     *,
     parallel: int = 1,
     emit: Emit = lambda _line: None,
+    stopped: Callable[[], bool] = lambda: False,
 ) -> BatchReport:
     """Run ``tasks`` with at most ``parallel`` at a time; results keep the file's order.
 
     ``run_one(index, task)`` runs one task (``RunEngine.run``). A task that ends in
     :class:`NoAgentError` with ``parked`` set stops new starts: it and every task not
-    yet started are parked; tasks already running finish.
+    yet started are parked; tasks already running finish. No task starts once ``stopped``
+    says so.
     """
     if not 1 <= parallel <= MAX_PARALLEL:
         raise OrchestraError(f"--parallel must be between 1 and {MAX_PARALLEL}")
@@ -144,6 +146,9 @@ async def run_batch(
         async with gate:
             if parked.is_set():
                 return  # stays "parked"
+            if stopped():
+                outcome.status = "cancelled"
+                return
             emit(f"#{outcome.index} start: {outcome.task.task.splitlines()[0][:80]}")
             try:
                 report = await run_one(outcome.index, outcome.task)

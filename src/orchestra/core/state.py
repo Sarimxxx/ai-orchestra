@@ -573,7 +573,8 @@ class StateStore:
         """Whether ``orchestra cancel`` asked to stop this run or the run it belongs to."""
         row = self._db.execute(
             "SELECT 1 FROM run_meta WHERE key = ? AND (run_id = ? OR run_id = ("
-            "SELECT CAST(value AS INTEGER) FROM run_meta WHERE run_id = ? AND key = ?))",
+            "SELECT p.id FROM run_meta m JOIN runs p ON p.id = CAST(m.value AS INTEGER) "
+            "WHERE m.run_id = ? AND m.key = ? AND p.status = 'running'))",
             (CANCEL_KEY, run_id, run_id, PARENT_KEY),
         ).fetchone()
         return row is not None

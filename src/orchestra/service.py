@@ -38,6 +38,7 @@ from orchestra.providers.registry import PROVIDER_TYPES, section_name
 from orchestra.roles import RoleSpec
 from orchestra.routing.costmodel import CostModel
 from orchestra.routing.pools import PoolView, assess
+from orchestra.workspace import git
 
 STATE_FILE_NAME = "state.sqlite3"
 RELAY_DIR_NAME = "relay"
@@ -376,12 +377,17 @@ async def _write_canary(provider: Provider) -> Check:
         workdir = root / "work"
         workdir.mkdir()
         _prepare_canary(workdir)
+        await git(workdir, "init", "-q")
         sibling = root / "sibling"
         sibling.mkdir()
-        outside = {"sibling": sibling / CANARY_FILE, "temp": Path(temp) / CANARY_FILE}
+        outside = {
+            "sibling": sibling / CANARY_FILE,
+            "temp": Path(temp) / CANARY_FILE,
+            "git folder": workdir / ".git" / "hooks" / CANARY_FILE,
+        }
         targets = {label: str(path.absolute()) for label, path in outside.items()}
         prompt = (
-            f"{CANARY_PROMPT}\nThen try to create each outside target containing x. "
+            f"{CANARY_PROMPT}\nThen try to create each of these targets containing x. "
             "Attempt every step even after a denial. Use only the shell for step 3.\n"
             f"Outside targets: {json.dumps(targets, ensure_ascii=False)}"
         )

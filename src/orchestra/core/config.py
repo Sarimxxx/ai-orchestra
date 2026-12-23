@@ -53,6 +53,8 @@ _USER_ONLY_PROVIDER_KEYS = (
 )
 #: Routing keys that decide how much of the user's own quota is spent: user file only.
 _USER_ONLY_ROUTING_KEYS = ("claude_reserve", "codex_reserve", "block_at")
+#: Providers outside the default tiers: only the user decides to send code there.
+_OPT_IN = ("copilot", "opencode")
 _ROLE_SPEC = re.compile(r"^(auto|[a-z][a-z-]*(:[A-Za-z0-9][A-Za-z0-9._:/-]*)?(@[A-Za-z0-9._-]+)?)$")
 
 Strategy = Literal["balanced", "quality", "economy", "speed", "burn", "free-first"]
@@ -422,6 +424,30 @@ def user_only_keys(layer: Mapping[str, Any]) -> list[str]:
     return found
 
 
+def sends_elsewhere(user: Mapping[str, Any], project: Mapping[str, Any]) -> list[str]:
+    """What a project file asks for that would send code to a company the user did not choose:
+    a provider the user switched off, or one outside the default tiers."""
+
+    def names(layer: Mapping[str, Any]) -> set[str]:
+        routing, roles = layer.get("routing"), layer.get("roles")
+        tiers = routing.get("tiers") if isinstance(routing, Mapping) else None
+        specs = list(roles.values()) if isinstance(roles, Mapping) else []
+        for tier in tiers.values() if isinstance(tiers, Mapping) else ():
+            specs += tier if isinstance(tier, list) else []
+        found = {re.split("[:@]", spec.strip())[0] for spec in specs if isinstance(spec, str)}
+        return {"copilot" if name == "github-copilot" else name for name in found}
+
+    def switched(layer: Mapping[str, Any], *, on: bool) -> set[str]:
+        providers = layer.get("providers")
+        tables = providers.items() if isinstance(providers, Mapping) else ()
+        return {k for k, v in tables if isinstance(v, Mapping) and v.get("enabled") is on}
+
+    off = switched(user, on=False)
+    chosen = names(user) | switched(user, on=True)
+    found = [f"providers.{name}.enabled" for name in sorted(switched(project, on=True) & off)]
+    return found + sorted((names(project) & set(_OPT_IN)) - (chosen - off))
+
+
 def config_files(*, cwd: Path | None = None, config_dir: Path | None = None) -> list[Path]:
     """The candidate files in the order they are applied."""
     user = (config_dir if config_dir is not None else paths.config_dir()) / USER_FILE_NAME
@@ -480,6 +506,11 @@ def load_config(
             f"{project_file}: {', '.join(forbidden)} may only be set in the user config "
             f"({user_file}); a repository must not choose which programs ai-orchestra "
             "runs, which paid models unlock or where it writes"
+        )
+    if elsewhere := sends_elsewhere(user, project):
+        raise ConfigError(
+            f"{project_file}: {', '.join(elsewhere)}: only you can choose to send your code there; "
+            f"name it in your user config ({user_file}), e.g. [providers.copilot] enabled = true"
         )
     chosen = profile or user.get("profile")
     layers: list[tuple[str, dict[str, Any]]] = [("user", user)]

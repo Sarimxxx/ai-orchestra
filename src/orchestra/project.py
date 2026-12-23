@@ -94,31 +94,32 @@ def bring(workspace: Workspace, names: Sequence[str], target: Path) -> None:
     for name in names:
         source, place = _source(workspace.repo, name), target / name
         refuse_links(target, [name])
-        if _is_link(place):
-            raise OrchestraError(f"{place} is a link; stopped")
         place.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_dir():
-            shutil.copytree(
-                source, place, ignore=_links, dirs_exist_ok=True, copy_function=_copy_private
-            )
-        else:
-            _copy_private(source, place)
+        _copy(source, place)
 
 
-def _copy_private(source: str | Path, place: str | Path) -> None:
+def _copy(source: Path, place: Path) -> None:
+    """Copy a file, or a folder with everything in it but links: these would lead the agents
+    out of the worktree. A link in ``place`` could lead back to ``source``, even to its loss."""
+    if _is_link(place):
+        raise OrchestraError(f"{place} is a link; stopped")
+    if not source.is_dir():
+        _copy_private(source, place)
+        return
+    place.mkdir(exist_ok=True)
+    for entry in sorted(source.iterdir()):
+        if not _is_link(entry):
+            _copy(entry, place / entry.name)
+
+
+def _copy_private(source: Path, place: Path) -> None:
     """Copy one file so that only its owner can read it, from the first byte on: a ``.env`` must
     not be open to other users of the machine while the worktree exists."""
-    source, place = Path(source), Path(place)
     place.unlink(missing_ok=True)  # an earlier try; O_EXCL then follows no link put there since
     mode = 0o600 | (source.stat().st_mode & 0o100)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with source.open("rb") as content, os.fdopen(os.open(place, flags, mode), "wb") as copy:
         shutil.copyfileobj(content, copy)
-
-
-def _links(folder: str, names: list[str]) -> list[str]:
-    """A link would lead the agents out of the worktree."""
-    return [name for name in names if _is_link(Path(folder, name))]
 
 
 def _is_link(path: Path) -> bool:

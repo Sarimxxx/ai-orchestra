@@ -33,7 +33,7 @@ from orchestra.batch import unexpected_error
 from orchestra.core.config import ModeSpec
 from orchestra.core.errors import NoAgentError, OrchestraError
 from orchestra.diffs import condense
-from orchestra.guard import visible
+from orchestra.guard import diff_secrets, visible
 from orchestra.modes.common import checked, run_role
 from orchestra.modes.pipelines import get_mode
 from orchestra.modes.run import WORK_STEPS, RunEngine, RunReport
@@ -416,6 +416,11 @@ async def _judge(
     router = await autoroute.make_router(
         engine.settings, engine.providers, engine.store, engine.strategy
     )
+    for i in pool:  # nobody agreed to show it to another vendor
+        if await asyncio.to_thread(diff_secrets, report.entries[i].diff):
+            racer = report.entries[i].racer
+            report.notes.append(f"no judge was asked: the change of {racer} may contain a secret")
+            return None
     authors = {report.entries[i].racer.vendor for i in pool}
     decision = router.decide("critic", exclude_vendors=authors)
     if decision.chosen is None:

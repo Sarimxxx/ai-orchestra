@@ -68,6 +68,8 @@ from orchestra.providers.manual import relay_prompt
 
 #: What makes OpenCode look for plugins in a project.
 PROJECT_SETTINGS = (".opencode", "opencode.json", "opencode.jsonc")
+#: git's own files; ``*`` also matches ``/`` here.
+GIT_PLACES = (".git", ".git/*", "*/.git", "*/.git/*")
 ZEN_POOL = "opencode-zen"
 #: Local models: no quota window, no bill; the router still prefers listed roles first.
 LOCAL_POOL = "local"
@@ -108,7 +110,8 @@ def run_config(model: str, *, writing: bool = False) -> str:
             "grep": "allow",
             "list": "allow",
             **pinned["permission"],
-            "edit": "allow",
+            # git runs programs that its folder names (hooks, fsmonitor); the last match wins
+            "edit": {"*": "allow", **dict.fromkeys(GIT_PLACES, "deny")},
         }
         # OpenCode puts what "tools" says before the permissions, and the last match wins: an
         # "edit" from there would come before "*" and lose to it (live, 2026-12-23)
@@ -234,7 +237,7 @@ class OpenCode(Provider):
                 raise ProviderError("policy", f"OpenCode: {model!r} {problem}")
         if found := project_settings(request.cwd):
             raise ProviderError(
-                "policy",
+                "denied",  # another agent can do it
                 f"OpenCode would run code from {found}, even in a read-only run: use another agent "
                 "for this project",
             )

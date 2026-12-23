@@ -26,6 +26,7 @@ const I18N = {
     merge_passed: "fits, the checks of the merged code pass",
     "merge_no-tests": "fits, but no test ran on the merged code",
     "merge_tests-changed": "fits, but it passes only the tests that these runs changed",
+    "merge_files-changed": "fits, but the checks or the setup rewrite files of the project",
     "merge_failed-before": "fits; the checks fail, but they failed without it too",
     merge_conflict: "left out: conflict", merge_broken: "left out: the checks fail with it",
     merge_all: "Check together and merge", not_merged: "Nothing was merged",
@@ -89,6 +90,7 @@ const I18N = {
     merge_passed: "подходит, проверки слитого кода проходят",
     "merge_no-tests": "подходит, но на слитом коде не запустился ни один тест",
     "merge_tests-changed": "подходит, но проходят только тесты, изменённые этими запусками",
+    "merge_files-changed": "подходит, но проверки или setup переписывают файлы проекта",
     "merge_failed-before": "подходит; проверки падают, но падали и без него",
     merge_conflict: "оставлен в стороне: конфликт", merge_broken: "оставлен в стороне: с ним проверки падают",
     merge_all: "Проверить вместе и влить", not_merged: "Ничего не влито",
@@ -728,7 +730,7 @@ function renderRace(box, data, onUpdate) {
   const winnerRow = (data.racers || []).find((r) => r.winner);
   if (winnerRow && winnerRow.commit && !winnerRow.merged && !data.merged_run_id) {
     box.append(el("div", { class: "row-actions" },
-      el("button", { type: "button", class: "primary", text: t("merge_winner"), onclick: () => mergeRuns([winnerRow.run_id]) })));
+      el("button", { type: "button", class: "primary", text: t("merge_winner"), onclick: () => mergeRuns([data.race_id]) })));
   }
   const excludedItems = (data.excluded || []).map((e) => e.racer + ": " + e.reason);
   if (excludedItems.length) box.append(list(t("race_excluded"), excludedItems));

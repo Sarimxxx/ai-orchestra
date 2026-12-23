@@ -54,6 +54,15 @@ _DECIDED = {
 _OUTCOMES = {"passed": "passed", "failed": "failed", "no-tests": "ran no test"}
 
 
+_SECRET_OPTION = re.compile(
+    r"(?i)(?<!\S)(--?[\w-]*(?:passw|pwd|token|secret|api-?key|credential)[\w-]*)([ =])"
+    r"(\"[^\"]*\"|\S+)"
+)
+_FULL_PATH = re.compile(
+    r"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|/(?=\w[\w.-]*/))[^\s\"'=;,]*[^\s\"'=;,\\/]"
+)
+
+
 class Quoted(str):
     """Text from an agent, the project or the user: shown, never interpreted."""
 
@@ -229,7 +238,7 @@ def _round(title: str, found: evidence.Checked | None, hide: _Hider) -> Iterable
         tail = f" and {more} more" if more > 0 else ""
         yield (f"{title}, failed tests: ", *_listed(map(hide, found.failures)), tail)
     elif found.failed:
-        yield (f"{title}, failed commands: ", *_listed(map(hide, found.failed)))
+        yield (f"{title}, failed commands: ", *_listed(map(hide.command, found.failed)))
     if found.flaky:
         yield (f"{title}, unstable, passed at the second try: ", *_listed(map(hide, found.flaky)))
 
@@ -237,9 +246,10 @@ def _round(title: str, found: evidence.Checked | None, hide: _Hider) -> Iterable
 def _checks(
     meta: Mapping[str, str], found: evidence.Evidence | None, hide: _Hider
 ) -> Iterable[Part]:
-    commands = _commands(meta)
+    ran = (found.after or found.before) if found else None  # a resumed run may use others
+    commands = ran.commands if ran else tuple(check.name for check in _commands(meta))
     if commands:
-        yield Paragraph(("Commands: ", *_listed(hide(check.name) for check in commands)))
+        yield Paragraph(("Commands: ", *_listed(map(hide.command, commands))))
     else:
         yield Paragraph(("No check was configured or found in the project.",))
     if found is None:
@@ -425,6 +435,11 @@ class _Hider:
         bare = INVISIBLE.sub("", block(text))
         clean = self._clean(bare)
         return Quoted(clean if clean != bare else text)
+
+    def command(self, text: str) -> Quoted:
+        """A command line: no value of an option for a secret, and of full paths the name."""
+        text = _SECRET_OPTION.sub(r"\1\2[removed]", self(text))
+        return Quoted(_FULL_PATH.sub(lambda found: re.split(r"[\\/]", found[0])[-1], text))
 
     def _clean(self, text: str) -> str:
         if self.pattern is not None:

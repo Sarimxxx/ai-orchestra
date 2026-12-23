@@ -124,18 +124,88 @@ def test_a_conflict_names_the_file(tmp_path: Path, repo: Path, store: StateStore
     assert queue.steps[1].detail == "app.py"
 
 
-def test_the_code_a_run_checked_is_not_checked_again(
+def test_what_a_run_checked_itself_is_checked_again(
     tmp_path: Path, repo: Path, store: StateStore
 ) -> None:
+    """The commands may be others now (``--verify``), or the setup."""
     with_tests(repo)
     good = finished(store, repo, {"app.py": "def f():\n    return 2\n"})
     broken = [[sys.executable, "-c", "raise SystemExit(1)"]]
-    assert fates(prepare(tmp_path, store, good, commands=broken)) == [(good, "merged", "passed")]
-    # as soon as the branch has moved on, the combination is new
-    (repo / "other.py").write_text("y = 1\n", encoding="utf-8")
-    git(repo, "add", ".")
-    git(repo, "commit", "-q", "-m", "mine")
-    assert fates(prepare(tmp_path, store, good, commands=broken))[0][1] == "broken"
+    assert fates(prepare(tmp_path, store, good, commands=broken)) == [(good, "broken", "failed")]
+
+
+def test_checks_that_rewrite_files_prove_nothing(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    with_tests(repo, "from app import f\n\n\ndef test_f():\n    assert f() == 1\n")
+    run_id = finished(store, repo, {"app.py": "def f():\n    return 5\n"}, proof="review")
+    fix = "open('app.py', 'w').write('def f(): return 1')"
+    queue = prepare(tmp_path, store, run_id, commands=[[sys.executable, "-c", fix], PYTEST])
+    assert fates(queue) == [(run_id, "merged", "files-changed")]
+    assert queue.steps[0].detail == "app.py" and len(queue.doubts) == 1
+
+
+def test_a_cancelled_merge_does_not_move_the_branch(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    with_tests(repo)
+    run_id = finished(store, repo, {"new.py": "x = 1\n"})
+    queue = prepare(tmp_path, store, run_id)
+    store.request_cancel(queue.merge_id)
+    with pytest.raises(OrchestraError, match="was cancelled"):
+        asyncio.run(mergequeue.land(store, queue))
+    assert store.run_status(queue.merge_id) == "cancelled"
+    assert git(repo, "rev-parse", "HEAD") == queue.start
+
+
+def test_a_file_that_git_ignores_is_not_replaced(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    (repo / ".gitignore").write_text("prompts.log\nlocal.json\n", encoding="utf-8")
+    with_tests(repo)
+    run_id = finished(store, repo, {".gitignore": "prompts.log\n", "local.json": "{}\n"})
+    (repo / "local.json").write_text("mine", encoding="utf-8")
+    queue = prepare(tmp_path, store, run_id)
+    with pytest.raises(OrchestraError, match="nothing was merged"):
+        asyncio.run(mergequeue.land(store, queue))
+    assert (repo / "local.json").read_text(encoding="utf-8") == "mine"
+    assert git(repo, "rev-parse", "HEAD") == queue.start
+
+
+def test_settings_of_the_branch_do_not_change_the_merge(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    with_tests(repo)
+    git(repo, "config", "branch.main.mergeOptions", "--squash --no-commit")
+    run_id = finished(store, repo, {"new.py": "x = 1\n"})
+    queue = prepare(tmp_path, store, run_id)
+    asyncio.run(mergequeue.land(store, queue))
+    assert git(repo, "rev-parse", "HEAD") == queue.head
+
+
+def test_a_hook_that_leaves_the_branch_is_noticed(
+    tmp_path: Path, repo: Path, store: StateStore
+) -> None:
+    with_tests(repo)
+    run_id = finished(store, repo, {"new.py": "x = 1\n"})
+    hook = repo / ".git" / "hooks" / "post-merge"
+    hook.write_text("#!/bin/sh\ngit switch -q -c elsewhere\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    queue = prepare(tmp_path, store, run_id)
+    with pytest.raises(OrchestraError, match="left main during the merge"):
+        asyncio.run(mergequeue.land(store, queue))
+    assert "merged" not in store.meta(run_id)
+
+
+def test_preparing_runs_no_hook(tmp_path: Path, repo: Path, store: StateStore) -> None:
+    with_tests(repo)
+    run_id = finished(store, repo, {"new.py": "x = 1\n"})
+    marker = (tmp_path / "ran").as_posix()
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\necho x > '{marker}'\n", encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+    assert prepare(tmp_path, store, run_id).outcome == "passed"
+    assert not (tmp_path / "ran").exists()
 
 
 def test_old_failures_do_not_keep_a_run_out_but_prove_nothing(
@@ -252,6 +322,8 @@ def test_tests_that_no_longer_run_keep_a_run_out(
     queue = prepare(tmp_path, store, gone, commands=[PYTEST, green])
     assert fates(queue) == [(gone, "broken", "failed")]
     assert "no test ran any more" in queue.steps[0].detail
+    alone = prepare(tmp_path, store, gone, commands=[PYTEST])
+    assert fates(alone) == [(gone, "broken", "failed")]
 
 
 def test_a_race_stands_for_its_winner(tmp_path: Path, repo: Path, store: StateStore) -> None:

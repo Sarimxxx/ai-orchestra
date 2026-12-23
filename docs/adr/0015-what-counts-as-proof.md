@@ -187,6 +187,32 @@ a user without a second vendor must still be able to work. What changes is what 
 - a run with no record (made before this ADR) is treated like `none`: fail closed;
 - a lone finisher of a race without tests wins by `walkover`.
 
+### A merge is a new result (phase 18)
+A proof is about one commit on the code where the run started. Merged into a branch that has
+moved on, or together with another run, the code is one that nobody has checked. `orchestra
+merge` (`application/mergequeue.py`) therefore checks the merged code:
+- The merge commits are made in git's object store (`git merge-tree`, git 2.38+), so nothing in
+  the person's checkout changes and no hook runs. The checks run in a clean worktree with the
+  project's profile, also if a run checked this exact code: its commands or setup may have been
+  others. If a check or the setup rewrites files of the project, the result is not proven.
+- If the merged change edits older tests or runner settings, the original ones run on the merged
+  code too: a test that one run weakened, harmlessly for itself, may be the one that would catch
+  the next. Without them passing the result is `tests-changed`, which nothing proves.
+- The window's merge buttons use the same queue. `branches.merge`, which merges one run without
+  these checks, is only a library function now.
+- The runs go one after another. One that conflicts or fails the checks is left out, and the
+  next goes on without it. Tests that fail in the same way without the run do not keep it out,
+  but then nothing is proven.
+- Unproven results (`none`, `tests-changed`, no test, red before) need a second yes; `--yes` alone
+  does not cover them. The branch moves with `--ff-only` to the checked commit. If the branch,
+  the checkout or a run changed meanwhile, nothing happens. The same if the merge would replace a
+  file of the person that git ignores.
+
+### The passport (phase 18)
+`orchestra report` shows the record of a run. For that a run stores a short form of its evidence
+(`evidence` in `run_meta`): commands, outcomes and names of failed tests, findings, notes; never
+the output of the tests. An older run shows its level and says that no details were kept.
+
 ## Consequences
 - `verification.passed` in `run --json` is now false when no test ran. The new
   `verification.outcome` (`passed`, `failed`, `no-tests`) tells the cases apart.
@@ -215,9 +241,10 @@ a user without a second vendor must still be able to work. What changes is what 
   test gives `tests-changed` even if the originals would pass.
 - What a setup installs lies outside git, so green checks run once more in a clean worktree with
   a setup of its own. That costs time, not quota.
-- On Linux and macOS a file copied by the profile gets the default permissions, not those of the
-  original: a `.env` with mode 600 can be read by other users of the machine while the worktree
-  exists. On Windows it inherits the rights of the state folder.
+- A file copied by the profile can be read only by its owner on Linux and macOS. On Windows it
+  inherits the rights of the state folder.
+- `orchestra merge` runs neither `pre-merge-commit` nor `commit-msg` hooks: the commits are made
+  outside the checkout. `post-merge` runs as usual.
 - A part of a monorepo that is installed from the user's checkout (`pip install -e`) is tested
   as it is there, unless it lies in the folder of the check or in its `src`.
 - A file that the code needs, git ignores and only the checks themselves write goes unnoticed.

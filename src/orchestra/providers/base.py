@@ -23,6 +23,7 @@ from orchestra.core.models import ProviderName, QuotaSnapshot
 from orchestra.core.process import ProcessResult, ProcessSpec, run_process
 from orchestra.core.resolve import Executable, resolve_executable
 from orchestra.schemas import extract_json
+from orchestra.workspace import link_outside
 
 Access = Literal["read-only", "workspace-write"]
 ErrorKind = Literal["quota", "auth", "timeout", "invalid-output", "denied", "policy", "failed"]
@@ -182,6 +183,8 @@ class Provider(ABC):
     direct_quota: ClassVar[bool]
     quota_pools: ClassVar[tuple[str, ...]] = ()
     workspace_write: ClassVar[bool] = False
+    #: The CLI limits writing by its own rules, not by a sandbox of the system: ``doctor
+    #: --deep`` tries it, and a repository with links that lead out of it is refused.
     write_canary: ClassVar[bool] = False
     native_schema: ClassVar[bool] = True
 
@@ -329,9 +332,20 @@ class Provider(ABC):
             raise ProviderError("failed", f"{self.label}: --version failed: {result.stderr_text}")
         return result.stdout_text.strip().splitlines()[0] if result.stdout_text.strip() else ""
 
+    async def _refuse_links(self, request: TaskRequest) -> None:
+        if request.access == "read-only" or not self.write_canary:
+            return
+        if link := await link_outside(request.cwd):
+            raise ProviderError(
+                "denied",  # another agent can do it
+                f"{self.label}: the link {link} leads out of the project, and only its own rules "
+                "keep this agent inside; use another agent to edit here",
+            )
+
     async def run(self, request: TaskRequest) -> TaskResult:
         try:
             self.check_policy(request)
+            await self._refuse_links(request)
         except ProviderError as exc:
             return TaskResult(
                 provider=self.name,

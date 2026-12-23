@@ -315,13 +315,14 @@ class Bridge:
         """Resume a stopped run from its last finished step."""
         rid = _require_int(run_id, "run_id", minimum=1)
         opts = _require_dict(options, "options")
-        settings = self._settings()
-        with service.open_store(settings) as store:
+        with service.open_store(self._settings()) as store:
             if not app_runs.can_resume(store, rid):
                 raise OrchestraError(f"run {rid} cannot be resumed")
             meta = store.meta(rid)
-            mode_name = meta.get("mode", "")
-            task_text = meta.get("task", "")
+        # the settings of the run's own project, whichever is open in the window
+        settings = Project.at(Path(meta["cwd"]), profile=self._profile).settings()
+        mode_name = meta.get("mode", "")
+        task_text = meta.get("task", "")
         plan_gate = _require_bool(opts.get("plan"), "plan", default=False) and (
             mode_name != "" and "plan" in get_mode(settings, mode_name).steps
         )
@@ -335,14 +336,20 @@ class Bridge:
             hooks = app_runs.Hooks(
                 decider=decider, on_event=ctx.on_event, operation_id=ctx.operation_id
             )
-            report = await app_runs.resume(settings, rid, hooks=hooks)
+            try:
+                report = await app_runs.resume(settings, rid, hooks=hooks)
+            except asyncio.CancelledError:
+                with service.open_store(settings) as own:
+                    if own.run_status(rid) == "running":
+                        own.mark_cancelled(rid)
+                raise
             resumable = _resumable_map(settings, [report.run_id] if report.run_id else [])
             return views.run_report(
                 report,
                 resumable=resumable.get(report.run_id or -1, False),
             )
 
-        return {"op": self._host.submit("resume", title, work)}
+        return {"op": self._host.submit("resume", title, work, resumes=rid)}
 
     def _work(
         self, kind: str, text: str, root: Path, settings: Settings, opts: dict[str, Any]
@@ -530,6 +537,7 @@ class Bridge:
                 operation_id=ctx.operation_id,
                 emit=lambda line: self._host.emit_line(ctx.operation_id, line),
                 task_scope=task_scope,
+                stopped=ctx.stopping,
             )
             report = await app_runs.run_batch(
                 settings, tasks, mode, root, parallel=parallel, hooks=hooks
@@ -676,22 +684,21 @@ class Bridge:
                 queue = await mergequeue.prepare(settings, store, ids, emit=emit)
                 view = {"op": ctx.operation_id, **views.merge_queue(queue)}
                 try:
-                    if not await self._agreed(queue, view):
-                        mergequeue.leave(store, queue, declined=bool(queue.merged))
-                        return views.merge_report(queue, None)
-                    landing = asyncio.ensure_future(
-                        mergequeue.land(store, queue, accept_unproven=bool(queue.doubts))
-                    )
-                    try:
-                        commit = await asyncio.shield(landing)
-                    except asyncio.CancelledError:  # half a merge is worse than a late one
-                        await asyncio.wait({landing})
-                        raise
+                    agreed = await self._agreed(queue, view)
                 except asyncio.CancelledError:
-                    if store.run_status(queue.merge_id) == "running":
-                        mergequeue.leave(store, queue, declined=True)
+                    mergequeue.leave(store, queue, declined=True)
                     raise
-                return views.merge_report(queue, commit)
+                if not agreed:
+                    mergequeue.leave(store, queue, declined=bool(queue.merged))
+                    return views.merge_report(queue, None)
+
+            async def land() -> str:  # on its own: a stopped operation must not close its store
+                with service.open_store(settings) as own:
+                    return await mergequeue.land(own, queue, accept_unproven=bool(queue.doubts))
+
+            landing = asyncio.create_task(land())
+            self._host.finish_first(landing)
+            return views.merge_report(queue, await asyncio.shield(landing))
 
         title = "#" + ", #".join(map(str, ids))
         return {"op": self._host.submit("merge", title, work)}

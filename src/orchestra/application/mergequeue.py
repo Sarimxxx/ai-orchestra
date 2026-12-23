@@ -41,13 +41,15 @@ from orchestra.workspace import (
     tree_changes,
     tree_entries,
     verify,
+    workspace_tree,
 )
 
 #: ``merged``: goes in. The others stay out: ``conflict``, ``broken`` (the checks fail).
 Fate = Literal["merged", "conflict", "broken"]
 #: What the checks said about the merged code. ``tests-changed``: they pass only with tests or
 #: runner settings that these runs changed. ``failed-before``: red, but only as without the run.
-Outcome = Literal["passed", "tests-changed", "no-tests", "failed-before", "failed"]
+#: ``files-changed``: they pass, but on files that a check or the setup rewrote.
+Outcome = Literal["passed", "tests-changed", "files-changed", "no-tests", "failed-before", "failed"]
 Emit = Callable[[str], None]
 
 
@@ -103,6 +105,8 @@ class Queue:
         ]
         if any(step.outcome == "tests-changed" for step in self.merged):
             found.append("the merged code passes only the tests that these runs changed")
+        if any(step.outcome == "files-changed" for step in self.merged):
+            found.append("the checks or the setup rewrite files, so they passed on other code")
         if self.outcome == "no-tests":
             found.append("no test ran on the merged code")
         if self.outcome == "failed-before":
@@ -134,7 +138,8 @@ async def prepare(
         store.set_meta(merge_id, "candidate", queue.head if queue.merged else "")
         store.set_meta(merge_id, "outcome", queue.outcome or "")
     except BaseException as exc:
-        store.close_run(merge_id, "failed" if isinstance(exc, Exception) else "cancelled")
+        stopped = not isinstance(exc, Exception) or store.cancel_requested(merge_id)
+        store.close_run(merge_id, "cancelled" if stopped else "failed")
         raise
     return queue
 
@@ -198,6 +203,7 @@ class _Checker:
                 own = json.loads(self.store.meta(target.branch.run_id).get("checks", "[]"))
                 self.checks += [x for x in map(Check.load, own) if x not in self.checks]
         for target in targets:
+            _refuse_cancelled(self.store, self.queue)
             step = await self._one(target)
             self.queue.steps.append(step)
             if step.commit is not None:
@@ -211,7 +217,7 @@ class _Checker:
         tree, conflicts = await _merge_tree(repo, head, target.head)
         if tree is None:
             return Step(target, "conflict", _names(conflicts))
-        outcome, detail, result = await self._check(target, tree)
+        outcome, detail, result = await self._check(tree)
         if outcome == "failed":
             return Step(target, "broken", detail, outcome=outcome)
         message = branches.merge_message(self.store, target.branch)
@@ -219,17 +225,14 @@ class _Checker:
         self.last = result
         return Step(target, "merged", detail, commit, outcome)
 
-    async def _check(
-        self, target: branches.MergeTarget, tree: str
-    ) -> tuple[Outcome, str, VerifyResult | None]:
-        own = await _text(self.queue.repo, "rev-parse", f"{target.head}^{{tree}}")
-        if own == tree and target.proof in ("tests", "tests+review"):
-            self.say(f"run {target.branch.run_id}: this exact code passed its checks already")
-            return "passed", "", None
-        result = await self._verify(tree)
+    async def _check(self, tree: str) -> tuple[Outcome, str, VerifyResult]:
+        # also if the run checked this exact code: with other commands, or another setup
+        result, rewritten = await self._verify(tree)
+        if lost := await self._lost(result):
+            return "failed", f"no test ran any more: {_names(lost)}", result
+        if result.proven and rewritten:
+            return "files-changed", _names(rewritten), result
         if result.proven:
-            if lost := await self._lost(result):
-                return "failed", f"no test ran any more: {_names(lost)}", result
             changed = await self._needs_changed_tests(tree, result)
             return ("tests-changed" if changed else "passed"), _names(changed), result
         if result.skipped or result.nothing_ran:
@@ -238,14 +241,14 @@ class _Checker:
             raise OrchestraError(f"the checks cannot run: {broken}")
         failed = _names([failure.test for failure in result.failures] or result.failed)
         self.say("the checks fail: comparing with the code before this merge …")
-        before = self.last or await self._verify(await self._tree_of(self.queue.head))
+        before = self.last or await self._at_start()
         if self._as_before(result, before):
             return "failed-before", failed, result
         return "failed", failed, result
 
     async def _at_start(self) -> VerifyResult:
         if self.begin is None:
-            self.begin = await self._verify(await self._tree_of(self.queue.start))
+            self.begin, _ = await self._verify(await self._tree_of(self.queue.start))
         return self.begin
 
     async def _lost(self, result: VerifyResult) -> list[str]:
@@ -271,7 +274,7 @@ class _Checker:
                 return ()
             old = await mixed_tree(place, tree, edits.put_back)
         self.say("tests or their settings changed: running the ones of the branch as well …")
-        again = await self._verify(old)
+        again, _ = await self._verify(old)
         if again.proven and not await self._lost(again):
             return ()
         # a project without any test before has no originals: its first tests count (ADR 0015)
@@ -295,7 +298,8 @@ class _Checker:
     async def _tree_of(self, commit: str) -> str:
         return await _text(self.queue.repo, "rev-parse", f"{commit}^{{tree}}")
 
-    async def _verify(self, tree: str) -> VerifyResult:
+    async def _verify(self, tree: str) -> tuple[VerifyResult, list[str]]:
+        """What the checks say about ``tree``, and its files that are different afterwards."""
         limit = self.settings.verify.timeout_s
         async with base_copy(self.space, tree) as path:
             roots = (self.queue.repo, path)
@@ -303,11 +307,15 @@ class _Checker:
             setup = project.checks(self.project.setup)
             failure = await set_up(path, setup, timeout_s=limit, forbidden_roots=roots)
             if failure is not None:
-                return failure
+                return failure, []
             # what a run added counts as well, but cannot replace what was there before
             found = await project.find_checks(self.settings, path, self.queue.repo)
             commands = [*self.checks, *(check for check in found if check not in self.checks)]
-            return await verify(path, commands, timeout_s=limit, forbidden_roots=roots)
+            result = await verify(path, commands, timeout_s=limit, forbidden_roots=roots)
+            place = replace(self.space, path=path, private=())
+            wanted = await tree_entries(place, tree)
+            now = await tree_entries(place, await workspace_tree(place))
+            return result, [name for name, entry in wanted.items() if now.get(name) != entry]
 
 
 async def land(store: StateStore, queue: Queue, *, accept_unproven: bool = False) -> str:
@@ -317,7 +325,8 @@ async def land(store: StateStore, queue: Queue, *, accept_unproven: bool = False
     try:
         await _move(store, queue, accept_unproven=accept_unproven)
     except Exception:
-        store.finish_run(queue.merge_id, "failed")
+        stopped = store.cancel_requested(queue.merge_id)
+        store.finish_run(queue.merge_id, "cancelled" if stopped else "failed")
         raise
     for step in queue.merged:
         sha = await _text(queue.repo, "rev-parse", "--short", str(step.commit))
@@ -341,11 +350,28 @@ async def _move(store: StateStore, queue: Queue, *, accept_unproven: bool) -> No
             "the result is not proven, confirm that separately: " + "; ".join(queue.doubts)
         )
     await _refuse_moved(store, queue)
-    # the repository's own post-merge hook runs, as after a merge by hand
-    moved = await git(queue.repo, "-c", "core.fsmonitor=false", "merge", "--ff-only", queue.head)
-    if not moved.ok:
+    _refuse_cancelled(store, queue)
+    # On the command line, so no setting of the branch changes what this does. An ignored file
+    # that the merge would replace stops it. The repository's own post-merge hook runs, as
+    # after a merge by hand.
+    options = ("--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore")
+    moved = await git(queue.repo, "-c", "core.fsmonitor=false", "merge", *options, queue.head)
+    # what counts is where the branch is: a hook may fail after the merge
+    there = await git(queue.repo, "merge-base", "--is-ancestor", queue.head, "HEAD")
+    on = await git(queue.repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if not there.ok:
         detail = (moved.stderr_text or moved.stdout_text).strip()
         raise OrchestraError(f"nothing was merged: {detail}")
+    if on.stdout_text.strip() != queue.into:
+        raise OrchestraError(
+            f"the project left {queue.into} during the merge: look at the branch it is on now, "
+            f"{on.stdout_text.strip() or 'none'}, which was moved to {queue.head[:12]}"
+        )
+
+
+def _refuse_cancelled(store: StateStore, queue: Queue) -> None:
+    if store.cancel_requested(queue.merge_id):
+        raise OrchestraError(f"merge {queue.merge_id} was cancelled; nothing was merged")
 
 
 async def _refuse_moved(store: StateStore, queue: Queue) -> None:

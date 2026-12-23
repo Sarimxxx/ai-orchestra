@@ -28,6 +28,8 @@ orchestra run --escalate "fix the flaky timeout"            # cheap tier first, 
 orchestra batch tasks.toml --parallel 3                     # many tasks, one worktree each
 orchestra logs 12 --follow           # watch a run; orchestra cancel 12 stops it
 orchestra history                    # past runs: status, agents, cost, branches
+orchestra merge 12 14 15             # merge runs together; the merged code is checked first
+orchestra report 12 --out run.html   # one file: what the run did and what backs it
 orchestra clean                      # list old worktrees/branches of finished runs; --yes removes
 orchestra bench --smoke              # orchestrator vs single agents, hidden tests
 ```
@@ -94,12 +96,16 @@ Choose a project folder, write a task and press a button:
 | Review | a critic of another vendor reviews your uncommitted changes | no |
 | Fix | `fix` mode: failing test first, then the fix, checks, review | in its own worktree and branch |
 | Build feature | `auto` mode: plan (you approve it), code, checks, review | in its own worktree and branch |
+| Race | 2 to 4 vendors solve the same task; you see them side by side and can choose another winner | a worktree and branch each |
+| Escalation | a cheap model first, a stronger one only while the tests fail | a worktree and branch each |
+| Multiple tasks | one task per line, up to 8 at a time | a worktree and branch each |
+| Estimate | which agents would work and what quota it takes; calls none | no |
 
 Steps and the agents' actions appear live. Before an edit, a check run or a commit the
 window asks with a card (a checkbox turns these off). The side panel shows how much of
-every quota pool is left and the history of runs. A finished run shows its diff, and
-"Merge branch" merges it into your current branch after you confirm: only with a clean
-checkout, conflicts are undone, and nothing is pushed. Closing the window stops its runs.
+every quota pool is left and the history of runs; a stopped run can be resumed from there. A
+finished run shows its diff, and "Merge branch" checks the merged code first and then asks: only
+with a clean checkout, and nothing is pushed. Closing the window stops its runs.
 
 The window is a [pywebview](https://pywebview.flowrl.com/) page drawn by WebView2 (part
 of Windows 11). It opens no port: Python and the page talk in-process, the page may run
@@ -141,6 +147,13 @@ flowchart LR
   original ones run against the new code too, so weakening a test proves nothing. "No test
   ran" is never shown as a pass, a critic that fails is replaced once, and the window asks a
   second time before it merges work that nothing checked ([ADR 0015](docs/adr/0015-what-counts-as-proof.md)).
+- **Merge queue.** Two runs can be right each for itself and wrong together. `orchestra merge
+  12 14 15` merges them one after another outside your checkout and runs the checks on the merged
+  code. A run that conflicts or breaks the checks is left out, and your branch moves to exactly
+  the checked commit only after your yes. Nothing is pushed.
+- **Passport.** `orchestra report 12` writes one Markdown or HTML file for a pull request: task,
+  plan, agents, checks before and after, test lock, findings, quota. Text from agents is quoted
+  so that it cannot act as markup, and secrets and folders of your machine are left out.
 - **Guard.** Secrets, CI files, git hooks, agent settings and invisible characters in a
   change are committed only after you say yes; with nobody to ask, the run stops and waits
   for `--resume`. A new secret is not shown to the critic without your yes either.

@@ -284,3 +284,15 @@ def test_cli_batch_refuses_unknown_mode_before_starting(
     assert main(["batch", str(tasks), "--cwd", str(repo)]) == 2
     assert "unknown mode 'nope'" in capsys.readouterr().err
     assert not (tmp_path / "state" / "worktrees").exists()
+
+
+def test_no_task_starts_after_a_stop() -> None:
+    started: list[int] = []
+
+    async def one(index: int, task: batch.BatchTask) -> RunReport:
+        started.append(index)
+        return RunReport(index, "auto", task.task, "cancelled")
+
+    tasks = [batch.BatchTask("a"), batch.BatchTask("b"), batch.BatchTask("c")]
+    found = asyncio.run(batch.run_batch(tasks, one, stopped=lambda: bool(started)))
+    assert started == [1] and found.count("cancelled") == 3

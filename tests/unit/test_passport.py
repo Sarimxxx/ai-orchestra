@@ -153,6 +153,29 @@ def test_folders_are_hidden_in_every_spelling() -> None:
     assert hide(str(Path.home() / "x")) == str(Path("~") / "x")
 
 
+def test_a_command_line_shows_no_password_and_no_folder() -> None:
+    hide = passport._Hider.of({"repo": "E:/Work/Shop"})
+    for text, shown in (
+        ("tool --password hunter2 -q", "tool --password [removed] -q"),
+        ("tool --api-key=abc --db-token 'x", "tool --api-key=[removed] --db-token [removed]"),
+        (r"C:\py\python.exe -m pytest E:\Work\Shop\t", r"python.exe -m pytest .\t"),
+        ("/opt/tools/bin/check --config D:/Private/s.toml", "check --config s.toml"),
+        ("npm run test/unit --keep-going", "npm run test/unit --keep-going"),
+    ):
+        assert hide.command(text) == shown
+
+
+def test_the_commands_that_really_ran_are_shown(tmp_path: Path, repo: Path) -> None:
+    report, store = go(tmp_path, repo)
+    with store:
+        run_id = report.run_id or 0
+        found = evidence.load(store.meta(run_id))
+        assert found is not None and found.after is not None and found.review_is_current
+        after = found.after.model_copy(update={"commands": ("short check",)})
+        evidence.save(store, run_id, found.model_copy(update={"after": after}))
+        assert "Commands: `short check`" in markdown(store, run_id)
+
+
 # ----------------------------------------------------------------------------- the CLI
 def test_cli_writes_a_file_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -173,7 +196,10 @@ def test_cli_writes_a_file_once(
     page = (tmp_path / "r.html").read_bytes()
     assert page.startswith(b"<!DOCTYPE html>") and "привет".encode() in page and b"\r" not in page
     assert main(["report", str(run_id), "--out", "r.html"]) == 2, "it is not overwritten"
-    assert main(["report", str(run_id), "--out", "r.html", "--force", "--format", "md"]) == 0
-    assert (tmp_path / "r.html").read_bytes().startswith(b"# Run")
+    assert main(["report", str(run_id), "--out", "r.HTML", "--force", "--format", "md"]) == 2, (
+        "a browser would run markup in it"
+    )
+    assert main(["report", str(run_id), "--out", "r.html", "--force"]) == 0
+    assert main(["report", str(run_id), "--out", "r.md"]) == 0
     assert main(["report", str(asked)]) == 2
     assert main(["report", "99"]) == 2

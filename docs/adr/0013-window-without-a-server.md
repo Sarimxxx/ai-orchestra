@@ -77,6 +77,8 @@ agents wrote act on the machine.
   single runs (`fix`, `auto`) and read-only questions.
 
 ## Addendum (phase 18)
+- **Checked merge:** `merge(runs)` starts an operation of `application.mergequeue`: the merged code
+  is checked in a clean worktree, then a card asks, and a second one if the result is not proven.
 - **Lazy result fetching:** `poll(cursor)` returns operation states with `has_result` and
   omits finished payloads. The page fetches each finished result once via `result(op)`
   and retries on the next poll if that fetch fails.

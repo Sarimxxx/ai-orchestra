@@ -136,19 +136,14 @@ def _load_diff_stat(raw: str | None) -> DiffSize | None:
     return None
 
 
-async def _branch_matches(repo: Path, branch: str, expected_commit: str) -> bool:
-    if not repo.is_dir():
-        return False
-    head = await git(
-        repo,
-        "-c",
-        "core.fsmonitor=false",
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        f"refs/heads/{branch}",
-    )
-    return head.ok and head.stdout_text.strip() == expected_commit
+async def _branch_head(meta: Mapping[str, str]) -> str | None:
+    """The commit a racer's branch is at now; ``None`` if it is gone."""
+    repo, branch = meta.get("repo"), meta.get("branch")
+    if not (repo and branch and Path(repo).is_dir()):
+        return None
+    name = f"refs/heads/{branch}"
+    head = await git(Path(repo), "rev-parse", "--verify", "--quiet", name)
+    return head.stdout_text.strip() if head.ok else None
 
 
 async def _diff_size(meta: Mapping[str, str]) -> DiffSize | None:
@@ -216,26 +211,25 @@ async def compare(store: StateStore, race_id: int) -> RaceView:
         )
         branch = cmeta.get("branch") or None
         commit = cmeta.get("commit") or None
-        proof_commit = cmeta.get("proof.commit") or None
-        repo_raw = cmeta.get("repo")
-        on_checked_commit = False
-        if (
+        checked, head = cmeta.get("proof.commit") or None, await _branch_head(cmeta)
+        proof = cmeta.get("proof") or None
+        if head is not None and head != checked and commit:  # the diff shows the new commits
+            proof, notes = None, (*notes, "the branch has moved since the checks")
+        choosable = (
             status != "running"
             and merged_run_id is None
             and child.status == "done"
-            and commit
+            and bool(commit)
             and cid != winner_run_id
-            and branch
-            and proof_commit
-            and repo_raw
-        ):
-            on_checked_commit = await _branch_matches(Path(repo_raw), branch, proof_commit)
+            and head is not None
+            and head == checked
+        )
         racers.append(
             RacerView(
                 run_id=cid,
                 racer=cmeta.get("role.worker") or "unknown",
                 status=child.status,
-                proof=cmeta.get("proof") or None,
+                proof=proof,
                 repairs=repairs,
                 diff=diff,
                 seconds=history.wall_seconds(child),
@@ -245,7 +239,7 @@ async def compare(store: StateStore, race_id: int) -> RaceView:
                 commit=commit,
                 merged=cmeta.get("merged") or None,
                 winner=cid == winner_run_id,
-                choosable=on_checked_commit,
+                choosable=choosable,
                 resumable=app_runs.can_resume(store, cid),
             )
         )
@@ -296,11 +290,10 @@ async def choose(
     if not cmeta.get("commit"):
         raise OrchestraError(f"run {run_id} has no commit")
     branch = cmeta.get("branch") or ""
-    proof_commit = cmeta.get("proof.commit") or ""
-    repo_raw = cmeta.get("repo") or ""
-    if not (branch and proof_commit and repo_raw):
+    checked = cmeta.get("proof.commit")
+    if not (branch and checked):
         raise OrchestraError(f"run {run_id} has no checked commit to verify its branch")
-    if not await _branch_matches(Path(repo_raw), branch, proof_commit):
+    if await _branch_head(cmeta) != checked:
         raise OrchestraError(
             f"branch {branch} does not point to the checked commit of run {run_id}"
         )

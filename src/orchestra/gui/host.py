@@ -62,6 +62,8 @@ def question_context(**fields: Any) -> Generator[None]:
 EVENT_LIMIT = 5000
 #: The most events one poll returns.
 POLL_LIMIT = 500
+#: How long a closed window waits for a merge that is moving the branch (seconds).
+FINISH_S = 60.0
 
 
 class EventBuffer:
@@ -265,6 +267,8 @@ class Operation:
     result: Json | None = None
     error: str | None = None
     cancel_asked: bool = False
+    #: The run it continues: only one operation at a time may do that.
+    resumes: int | None = None
     task: asyncio.Task[Json] | None = None
 
     def view(self) -> Json:
@@ -288,6 +292,8 @@ class Context:
     operation_id: str
     on_event: Callable[[events.Envelope], None]
     activity: Callable[[str, str], None]
+    #: Whether the person clicked Stop.
+    stopping: Callable[[], bool] = lambda: False
 
 
 #: Turns a finished operation's report into a plain dict for the page.
@@ -336,6 +342,13 @@ class Host:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
+        #: Work that a closed window must not break off: half a merge.
+        self._finishing: set[asyncio.Task[Any]] = set()
+
+    def finish_first(self, task: asyncio.Task[Any]) -> None:
+        """Let ``task`` come to its end even if the window closes."""
+        self._finishing.add(task)
+        task.add_done_callback(self._finishing.discard)
 
     # ---------------------------------------------------------------- the loop
     def start(self) -> None:
@@ -382,11 +395,19 @@ class Host:
             raise
 
     # ----------------------------------------------------------- operations
-    def submit(self, kind: str, title: str, work: Work) -> str:
-        op = Operation(f"op{next(self._ids)}", kind, title, datetime.now(UTC))
+    def submit(self, kind: str, title: str, work: Work, *, resumes: int | None = None) -> str:
+        op = Operation(f"op{next(self._ids)}", kind, title, datetime.now(UTC), resumes=resumes)
         with self._lock:
+            busy = [x for x in self._ops.values() if x.status == "running"]
+            if resumes is not None and any(x.resumes == resumes for x in busy):
+                raise OrchestraError(f"run {resumes} is being resumed already")
             self._ops[op.id] = op
-        context = Context(op.id, lambda env: self._on_event(op, env), self._activity(op))
+        context = Context(
+            op.id,
+            lambda env: self._on_event(op, env),
+            self._activity(op),
+            lambda: op.cancel_asked,
+        )
         loop = self._running_loop()
 
         def begin() -> None:
@@ -427,6 +448,8 @@ class Host:
                 op.runs.append(payload.run_id)
                 if payload.parent is None:
                     op.roots.append(payload.run_id)
+            if payload.parent is None and op.cancel_asked:  # Stop came just before it
+                self._cancel_runs([payload.run_id])
         self.events.add(envelope_view(envelope))
 
     def _activity(self, op: Operation) -> Callable[[str, str], None]:
@@ -512,9 +535,9 @@ class Host:
                 waiter.result(timeout + 1)
         # reads still going (a quota refresh, a diff): cancel them so their child
         # processes are stopped before the loop goes away
-        drained = asyncio.run_coroutine_threadsafe(_drain(), loop)
+        drained = asyncio.run_coroutine_threadsafe(_drain(self._finishing), loop)
         with contextlib.suppress(concurrent.futures.TimeoutError, RuntimeError):
-            drained.result(5)
+            drained.result(FINISH_S + 5)
         loop.call_soon_threadsafe(loop.stop)
         if self._thread is not None:
             self._thread.join(timeout)
@@ -532,7 +555,9 @@ async def _wait(tasks: list[asyncio.Task[Json]], timeout: float) -> None:
         await asyncio.wait(pending, timeout=2)
 
 
-async def _drain() -> None:
+async def _drain(finishing: set[asyncio.Task[Any]]) -> None:
+    if last := set(finishing):
+        await asyncio.wait(last, timeout=FINISH_S)
     others = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
     for task in others:
         task.cancel()

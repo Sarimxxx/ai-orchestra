@@ -591,7 +591,7 @@ def opencode(scenario: str, args: list[str]) -> int:
     text = json.dumps({"argv": args, "prompt": prompt, "env": env})
     if (
         scenario.startswith("probe-")
-        and json.loads(env["OPENCODE_CONFIG_CONTENT"])["tools"]["write"]
+        and json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"]["edit"] != "deny"
     ):
         free_probe(scenario, prompt)
     if scenario.startswith("schema-"):

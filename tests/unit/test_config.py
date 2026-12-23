@@ -10,6 +10,7 @@ from orchestra.core.config import (
     USER_FILE_NAME,
     Settings,
     deep_merge,
+    load_config,
     load_settings,
 )
 from orchestra.core.errors import ConfigError
@@ -137,3 +138,33 @@ class TestPaths:
         env = {"HOME": "/h"}
         assert paths.config_dir(env, windows=False) == Path("/h/.config/ai-orchestra")
         assert paths.state_dir(env, windows=False) == Path("/h/.local/state/ai-orchestra")
+
+
+@pytest.mark.parametrize(
+    ("user", "project", "allowed"),
+    [
+        ("", '[roles]\nworker = "opencode"', False),
+        ("", '[roles]\ncritic = "github-copilot:auto"', False),
+        ("", '[routing.tiers]\nquick = ["codex", "copilot:auto"]', False),
+        ("[providers.copilot]\nenabled = true", '[roles]\ncritic = "copilot"', True),
+        ('[roles]\nscout = "opencode"', '[roles]\nworker = "opencode"', True),
+        ("[providers.codex]\nenabled = false", "[providers.codex]\nenabled = true", False),
+        (
+            "[providers.copilot]\nenabled = false\n[roles]\nscout = 'copilot'",
+            '[roles]\ncritic = "copilot"',
+            False,
+        ),
+        ("", '[roles]\nworker = "codex"\n[providers.codex]\nenabled = true', True),
+    ],
+)
+def test_a_project_cannot_choose_who_else_gets_the_code(
+    tmp_path: Path, user: str, project: str, allowed: bool
+) -> None:
+    (tmp_path / "c").mkdir()
+    (tmp_path / "c" / "config.toml").write_text(user, encoding="utf-8")
+    (tmp_path / ".orchestra.toml").write_text(project, encoding="utf-8")
+    if allowed:
+        load_config(cwd=tmp_path, config_dir=tmp_path / "c")
+        return
+    with pytest.raises(ConfigError, match="only you can choose"):
+        load_config(cwd=tmp_path, config_dir=tmp_path / "c")

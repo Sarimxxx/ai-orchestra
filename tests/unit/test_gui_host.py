@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
@@ -328,3 +329,69 @@ def test_shutdown_stops_running_work() -> None:
 
 async def _set(event: asyncio.Event) -> None:
     event.set()
+
+
+def test_one_run_is_resumed_once_at_a_time(host: Host) -> None:
+    async def wait(_ctx: Context) -> dict[str, Any]:
+        await asyncio.sleep(30)
+        return {}
+
+    op = host.submit("resume", "x", wait, resumes=7)
+    with pytest.raises(OrchestraError, match="being resumed already"):
+        host.submit("resume", "x", wait, resumes=7)
+    host.submit("resume", "x", wait, resumes=8)
+    host.cancel(op)
+    deadline = time.monotonic() + 10
+    while host.operation(op).status == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    host.submit("resume", "x", wait, resumes=7)
+
+
+def test_a_closing_window_lets_a_merge_finish() -> None:
+    host = Host(lambda _runs: None)
+    host.start()
+    done: list[str] = []
+
+    async def merge(_ctx: Context) -> dict[str, Any]:
+        async def land() -> None:
+            await asyncio.sleep(1.5)
+            done.append("landed")
+
+        task = asyncio.create_task(land())
+        host.finish_first(task)
+        await asyncio.shield(task)
+        return {}
+
+    op = host.submit("merge", "x", merge)
+    deadline = time.monotonic() + 5
+    while host.operation(op).task is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    host.shutdown(0.2)
+    assert done == ["landed"]
+
+
+def test_a_run_that_starts_after_stop_is_stopped() -> None:
+    stopped: list[int] = []
+    host = Host(stopped.extend)
+    host.start()
+    go = threading.Event()
+
+    async def work(ctx: Context) -> dict[str, Any]:
+        ctx.on_event(events.Envelope("x", 1, datetime.now(UTC), events.RunStarted(1, "run:a")))
+        while not go.is_set():
+            await asyncio.sleep(0.01)
+        assert ctx.stopping()
+        ctx.on_event(events.Envelope("x", 2, datetime.now(UTC), events.RunStarted(2, "run:a")))
+        return {}
+
+    op = host.submit("batch", "x", work)
+    deadline = time.monotonic() + 5
+    while not host.operation(op).roots and time.monotonic() < deadline:
+        time.sleep(0.01)
+    host.cancel(op)
+    go.set()
+    while host.operation(op).status == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    host.shutdown(1)
+    assert stopped[:2] == [1, 2]

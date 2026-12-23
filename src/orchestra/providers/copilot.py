@@ -57,6 +57,8 @@ AUTO_MODEL = "auto"
 READ_ONLY_TOOLS = ("view", "rg", "glob", "lexical_code_search")
 #: Tool kinds denied as well, in case a tool above ever gains a side effect.
 READ_ONLY_DENY = ("shell", "write", "url", "memory")
+#: git's own files, in the workspace and in repositories below it.
+GIT_PLACES = (".git", ".git/**", "**/.git", "**/.git/**")
 WRITE_TOOLS = (*READ_ONLY_TOOLS, "apply_patch", "create", "edit")
 _ALWAYS = (
     "--output-format",
@@ -166,6 +168,9 @@ class Copilot(Provider):
                 "--allow-tool",
                 f"write({scope})",
             ]
+            # git runs programs that its folder names (hooks, fsmonitor); a deny wins
+            for place in GIT_PLACES:
+                args += ["--deny-tool", f"write({scope.removesuffix('**')}{place})"]
         for tool in WRITE_TOOLS if writing else READ_ONLY_TOOLS:
             args += ["--available-tools", tool]
         for kind in READ_ONLY_DENY:

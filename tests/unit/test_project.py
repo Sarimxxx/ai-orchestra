@@ -350,3 +350,21 @@ def test_a_second_copy_replaces_the_first(tmp_path: Path) -> None:
         (repo / ".env").write_text(text, encoding="utf-8")
         project.bring(space, [".env"], target)
         assert (target / ".env").read_text(encoding="utf-8") == text
+
+
+def test_a_link_in_the_copy_does_not_reach_the_original(tmp_path: Path) -> None:
+    """An interrupted run is prepared again: its folder may lead back to the user's files."""
+    repo, target = tmp_path / "repo", tmp_path / "w"
+    (repo / "local" / "sub").mkdir(parents=True)
+    (repo / "local" / "sub" / "config").write_text("mine", encoding="utf-8")
+    (target / "local").mkdir(parents=True)
+    link = target / "local" / "sub"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(repo / "local" / "sub"), str(link))
+    else:
+        link.symlink_to(repo / "local" / "sub", target_is_directory=True)
+    with pytest.raises(OrchestraError, match="is a link"):
+        project.bring(Workspace(repo, target, "main", "x"), ["local"], target)
+    assert (repo / "local" / "sub" / "config").read_text(encoding="utf-8") == "mine"

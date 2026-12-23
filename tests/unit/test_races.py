@@ -206,3 +206,26 @@ def test_choose_rejects_invalid_requests(tmp_path: Path, repo: Path) -> None:
         chosen = asyncio.run(races.choose(store, found.race_id, r0.run_id, reason="   "))
         assert chosen.reason == "chosen by person"
         assert git(repo, "rev-parse", "--verify", r0.branch or "")
+
+
+def test_a_branch_that_moved_keeps_no_proof(tmp_path: Path, repo: Path) -> None:
+    found, db = _run_race(tmp_path, repo)
+    with StateStore(db) as store:
+        view = asyncio.run(races.compare(store, found.race_id or 0))
+        [winner] = [racer for racer in view.racers if racer.winner]
+        worktree = Path(store.meta(winner.run_id)["worktree"])
+        git(worktree, "commit", "-q", "--allow-empty", "-m", "later")
+        view = asyncio.run(races.compare(store, found.race_id or 0))
+    [winner] = [racer for racer in view.racers if racer.winner]
+    assert winner.proof is None and "moved since the checks" in winner.notes[-1]
+
+
+def test_a_possible_secret_is_not_shown_to_the_judge(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(race, "diff_secrets", lambda _diff: ["secret"])
+    found, db = _run_race(tmp_path, repo)
+    assert found.decided_by == "fallback" and found.judge is None
+    assert any("may contain a secret" in note for note in found.notes)
+    with StateStore(db) as store:
+        assert "judge" not in {a.role for a in store.attempts(found.race_id or 0)}

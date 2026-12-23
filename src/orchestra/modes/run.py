@@ -261,6 +261,8 @@ class _Context:
     #: content, whoever changed it, proves nothing about the commit.
     verified_tree: str | None = None
     reviewed_tree: str | None = None
+    #: What was committed: a person may have edited the worktree after the review.
+    committed_tree: str | None = None
     #: The verification commands found before the first edit: they always run, so an edit
     #: can add a check but not remove one.
     checks: list[Check] = field(default_factory=list)
@@ -925,7 +927,9 @@ class RunEngine:
             leans_on=ctx.leans_on,
             failed_before=ctx.failed_before,
             critics=critics,
-            review_is_current=ctx.reviewed_tree is not None and ctx.reviewed_at == ctx.edits,
+            review_is_current=ctx.reviewed_tree is not None
+            and ctx.reviewed_at == ctx.edits
+            and ctx.committed_tree in (None, ctx.reviewed_tree),
             findings=findings,
             unseen=ctx.review.unseen if ctx.review else (),
             notes=evidence.texts(report.notes),
@@ -1140,8 +1144,10 @@ class RunEngine:
             json_schema=strict_json_schema(shape) if shape is not None else None,
         )
         result = await call(provider, request)
+        if shape is not None:  # an answer in another form is no success in the history either
+            result = checked(shape, result)[1]
         service.make_recorder(self.store, ctx.run_id)(role_name, provider, request, result)
-        return result if shape is None else checked(shape, result)[1]
+        return result
 
     async def _replace(
         self, role_name: str, ctx: _Context, why: str, *, spent: bool = False
@@ -2008,6 +2014,7 @@ class RunEngine:
         if agreed is None:
             return False
         tree, head = agreed
+        ctx.committed_tree = tree
         proof = ctx.proof(tree)
         if ctx.failed_before and ctx.verification is not None:
             report.notes.append(

@@ -67,6 +67,8 @@ class Hooks:
     task_scope: Callable[[int], AbstractContextManager[None]] = field(default=_no_scope)
     #: Typed events of the operation (``orchestra.events.Envelope``), as they happen.
     on_event: Callable[[events.Envelope], None] | None = None
+    #: Whether the person stopped the operation: a batch then starts no further task.
+    stopped: Callable[[], bool] = lambda: False
     #: The operation's id in those events; a new one when ``None``.
     operation_id: str | None = None
 
@@ -416,4 +418,6 @@ async def run_batch(
             with hooks.task_scope(index), events.in_task(index):
                 return await engine.run(item.mode or mode, item.task, cwd, dry_run=dry_run)
 
-        return await batch.run_batch(tasks, run_one, parallel=parallel, emit=hooks.emit)
+        return await batch.run_batch(
+            tasks, run_one, parallel=parallel, emit=hooks.emit, stopped=hooks.stopped
+        )

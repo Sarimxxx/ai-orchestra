@@ -79,7 +79,8 @@ What the CLIs report (checked live on 2026-12-16):
   identifies the actual model developer. Local models cannot be critics.
 - Checked live on 2026-12-23: Copilot 1.0.127 and OpenCode 1.19.6 V1 pass the write canary.
   They stay out of the default tiers all the same: routing there by default would send code
-  to two more companies without the user's decision.
+  to two more companies without the user's decision. For the same reason a project file cannot
+  name them, or switch on a provider that the user switched off, unless the user config does.
 - A repository can bring code that OpenCode 1.19.6 runs at startup, whatever its flags say.
   A project with OpenCode settings is therefore refused, for reading as well. See
   [provider policies and limits](../providers.md#free-workers-and-structured-answers-phase-181).

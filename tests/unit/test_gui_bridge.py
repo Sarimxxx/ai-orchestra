@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -348,7 +349,8 @@ def test_diff_and_merge_through_the_bridge(host: Host, tmp_path: Path) -> None:
     assert git(repo, "rev-parse", "HEAD") == start
     with service.open_store(Settings()) as store:
         store.set_meta(run_id, "proof", "tests")
-    merged = merging(bridge, host, [run_id], "yes")
+    # the run had a test, the project has none: the merged code is not proven either
+    merged = merging(bridge, host, [run_id], "yes", "yes")
     assert merged["status"] == "done" and merged["result"]["into"] == "main"
     assert git(repo, "rev-parse", "--short", "HEAD") == merged["result"]["commit"]
     again = bridge.merge([run_id])
@@ -561,6 +563,7 @@ def test_resume_and_input_validation(
         stopped_id = store.start_run("run:fix")
         store.set_meta(stopped_id, "mode", "fix")
         store.set_meta(stopped_id, "task", "fix it")
+        store.set_meta(stopped_id, "cwd", str(project))
         store.finish_run(stopped_id, "failed")
 
     async def fake_resume(_s: Any, rid: int, **_kw: Any) -> RunReport:
@@ -585,3 +588,36 @@ def test_resume_and_input_validation(
     assert bridge.run_detail(stopped_id)["run"]["resumable"] is True
     resumed = finish(bridge, bridge.resume(stopped_id)["op"])
     assert resumed["status"] == "done"
+
+
+def test_resume_uses_the_runs_own_project_and_stop_closes_it(
+    host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    for folder in (mine, other):
+        folder.mkdir()
+    off = "[providers.antigravity]\nenabled = false\n"
+    (mine / ".orchestra.toml").write_text(off, encoding="utf-8")
+    with service.open_store(Settings()) as store:
+        run_id = store.start_run("run:fix")
+        for key, value in {"mode": "fix", "task": "x", "cwd": str(mine)}.items():
+            store.set_meta(run_id, key, value)
+        store.finish_run(run_id, "failed")
+    seen: list[Settings] = []
+
+    async def resume(settings: Settings, rid: int, **_kw: Any) -> Any:
+        with service.open_store(settings) as store:
+            store.claim(rid)
+        seen.append(settings)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(bridge_module.app_runs, "resume", resume)
+    bridge = Bridge(host, project=other)
+    op = bridge.resume(run_id)["op"]
+    wait_for(lambda: seen, 20)
+    assert not seen[0].providers.antigravity.enabled
+    assert "already" in bridge.resume(run_id)["error"] or "cannot" in bridge.resume(run_id)["error"]
+    assert bridge.cancel(op)["ok"]
+    wait_for(lambda: host.operation(op).status == "cancelled", 20)
+    with service.open_store(Settings()) as store:
+        assert store.run_status(run_id) == "cancelled"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from orchestra.providers import (
     TaskRequest,
     TaskResult,
 )
+from orchestra.providers.opencode import GIT_PLACES
 from orchestra.providers.registry import PROVIDER_TYPES
 from orchestra.roles import RoleSpec
 from orchestra.schemas import (
@@ -35,6 +37,7 @@ from orchestra.schemas import (
     Synthesis,
     strict_json_schema,
 )
+from orchestra.workspace import link_outside
 
 FAKE = Path(__file__).resolve().parent.parent / "helpers" / "fake_cli.py"
 BINARY = {
@@ -559,11 +562,8 @@ def test_copilot_writes_only_under_cwd(tmp_path: Path) -> None:
         "create",
         "edit",
     }
-    assert {argv[i + 1] for i, flag in enumerate(argv) if flag == "--deny-tool"} == {
-        "shell",
-        "url",
-        "memory",
-    }
+    denied = {argv[i + 1] for i, flag in enumerate(argv) if flag == "--deny-tool"}
+    assert {rule for rule in denied if not rule.startswith("write(")} == {"shell", "url", "memory"}
     assert [argv[i + 1] for i, flag in enumerate(argv) if flag == "--allow-tool"] == [
         f"{kind}({cwd.resolve().as_posix()}/**)" for kind in ("read", "write")
     ]
@@ -691,15 +691,12 @@ def test_opencode_write_policy(tmp_path: Path, model: str) -> None:
         "glob": "allow",
         "grep": "allow",
         "list": "allow",
-        "edit": "allow",
+        "edit": {"*": "allow", **dict.fromkeys(GIT_PLACES, "deny")},
         "bash": "deny",
         "webfetch": "deny",
         "external_directory": "deny",
     }
     assert config["tools"] == {
-        "write": True,
-        "edit": True,
-        "patch": True,
         "bash": False,
         "webfetch": False,
         "task": False,
@@ -789,7 +786,7 @@ def test_write_canary_cleans_up_after_a_crash(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(agent, "run", crash)
     check = asyncio.run(service._write_canary(agent))
     assert check.status == "fail" and "temp" in check.detail and "sibling" in check.detail
-    assert len(targets) == 2 and not any(path.exists() for path in targets)
+    assert len(targets) == 3 and not any(path.exists() for path in targets)
 
 
 def test_opencode_role_spec_with_a_slash_runs(tmp_path: Path) -> None:
@@ -886,3 +883,51 @@ def test_doctor_warns_about_billing_on_allowed_paid_capable_keys() -> None:
     billing = [c for c in checks if c.name == "billing"]
     assert [c.status for c in billing] == ["warn", "warn"]
     assert "'google'" in billing[0].detail and "'groq'" in billing[1].detail
+
+
+def test_free_writers_stay_out_of_gits_own_folder(tmp_path: Path) -> None:
+    """A hook or a setting there would run a program on the next git command."""
+    request = TaskRequest(prompt="x", cwd=tmp_path, access="workspace-write")
+    args, _ = make(Copilot).build_run(request, tmp_path)
+    denied = [args[i + 1] for i, arg in enumerate(args) if arg == "--deny-tool"]
+    root = tmp_path.resolve().as_posix()
+    for place in (".git", ".git/**", "**/.git", "**/.git/**"):
+        assert f"write({root}/{place})" in denied
+    config = json.loads(make(OpenCode).run_env(request)["OPENCODE_CONFIG_CONTENT"])
+    rules = list(config["permission"]["edit"].items())
+    assert rules[0] == ("*", "allow"), "the last match wins"
+    assert {(".git/*", "deny"), ("*/.git/*", "deny")} <= set(rules[1:])
+    assert not {"write", "edit", "patch"} & set(config["tools"]), "they would come before '*'"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need rights on Windows")
+@pytest.mark.parametrize("kind", [Copilot, OpenCode])
+def test_a_repository_with_a_link_to_the_outside_is_not_written(
+    kind: type[Provider], tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "inside").symlink_to(work, target_is_directory=True)
+    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    request = TaskRequest(prompt="x", cwd=work, access="workspace-write")
+    assert asyncio.run(make(kind).run(request)).ok
+    (work / "out").symlink_to(tmp_path, target_is_directory=True)
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    result = asyncio.run(make(kind).run(request))
+    assert result.error == "denied" and "out" in (result.error_message or "")
+
+
+def test_a_recorded_link_is_found_on_any_system(tmp_path: Path) -> None:
+    """Windows writes a recorded link as a text file: then there is nothing to follow."""
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    blob = subprocess.run(
+        [*git, "hash-object", "-w", "--stdin"], input=b"..", check=True, capture_output=True
+    ).stdout.decode()
+    info = f"120000,{blob.strip()},out"
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", info], check=True)
+    assert asyncio.run(link_outside(tmp_path)) is None
+    if sys.platform != "win32":
+        (tmp_path / "out").symlink_to("..")
+        assert asyncio.run(link_outside(tmp_path)) == "out"

@@ -1756,6 +1756,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
             parts = asyncio.run(passport.build(store, args.run_id))
         except KeyError:
             raise OrchestraError(f"no run with id {args.run_id}") from None
+    if by_name == "html" and args.format == "md":
+        raise OrchestraError(f"{out}: a browser would run markup in it; give Markdown another name")
     text = passport.render(parts, args.format or by_name)
     if out is None:
         print(text, end="")

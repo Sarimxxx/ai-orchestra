@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 18: merge queue and result passport
+- `orchestra merge RUN…` merges finished runs one after another outside your checkout and runs the
+  checks on the merged code. A run that conflicts or breaks the checks is left out. Your branch
+  moves to the checked commit only after a yes; `--check` only tries, `--yes` does not cover a
+  result that nothing proves. If the runs edit older tests, the original ones run on the merged
+  code as well.
+- `orchestra report RUN` writes a run, a race or an escalation as one Markdown or HTML file: task,
+  plan, agents, checks before and after, test lock, findings and quota.
+- `batch` ends with the `orchestra merge` command for its finished tasks.
+
+### Added — phase 18: free agents write code
+- Copilot and OpenCode (free Zen models, OpenRouter `:free`, Ollama) can be workers, planners and
+  racers: `orchestra run --race copilot,opencode "…"`. They edit files only inside the worktree and
+  have no shell and no web. The default tiers do not name them; `docs/providers.md` shows how to add them.
+- `orchestra doctor --deep` checks their write mode live: inside the folder it must work, outside of
+  it, in the shell and through repository hooks it must not.
+- Agents without native JSON schemas get the schema in the prompt and one more try.
+
+### Added — phase 18: the window as a cockpit
+- Race, Escalation, Multiple tasks, Resume and Estimate. Every racer and task has its own row, and
+  questions name who asks.
+- Racers side by side: proof, repairs, size of the change, time, quota, notes. You can choose another
+  winner; that does not change what is proven.
+- Merge checks the merged code first and then asks, also for several runs at once.
+- The page fetches a finished result once instead of with every poll.
+
+### Security — phase 18
+- OpenCode 1.19.6 runs plugins that a repository brings (`.opencode/`, `opencode.json`), even in a
+  read-only run and in spite of `--pure`. ai-orchestra now refuses OpenCode in such projects. No
+  release had OpenCode support yet.
+
+### Fixed — phase 18
+- On Linux and macOS only the owner can read the files that a project profile copies to a
+  worktree (`.env`).
+
 ### Added — phase 17: a failing agent does not end the run
 - A crash or a malformed answer gets one more try. After that, or at once after a limit, a missing
   login or a hang, another agent takes over the step and keeps the role. This holds for the

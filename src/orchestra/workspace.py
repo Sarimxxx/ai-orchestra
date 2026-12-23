@@ -79,6 +79,7 @@ _HOOK_EVENTS = (
     "commit-msg",
     "post-commit",
     "post-index-change",
+    "post-checkout",
     "reference-transaction",
 )
 #: A diff in one known form, whatever the user's git config says about prefixes.
@@ -242,7 +243,8 @@ async def create_workspace(repo: Path, root: Path, run_id: int, task: str) -> Wo
 
 async def _add_worktree(repo: Path, *args: str) -> None:
     for attempt in range(_LOCK_RETRIES + 1):
-        added = await git(repo, "worktree", "add", *args)
+        with no_hooks() as options:  # post-checkout
+            added = await git(repo, *options, "worktree", "add", *args)
         if added.ok:
             return
         # another orchestra process on this repository holds a git lock (audit R13)
@@ -252,7 +254,8 @@ async def _add_worktree(repo: Path, *args: str) -> None:
 
 
 async def has_uncommitted_changes(repo: Path) -> bool:
-    return bool(await _git_ok(repo, "status", "--porcelain"))
+    quiet = ("--no-optional-locks", "-c", "core.fsmonitor=false")
+    return bool(await _git_ok(repo, *quiet, "status", "--porcelain"))
 
 
 async def _stage(workspace: Workspace) -> None:
@@ -408,6 +411,27 @@ def refuse_links(root: Path, paths: Sequence[str]) -> None:
             raise OrchestraError(f"the folder {shown} cannot be followed; stopped") from exc
         if not inside:
             raise OrchestraError(f"the folder {shown} leads out of the worktree; stopped")
+
+
+async def link_outside(folder: Path) -> str | None:
+    """A symlink that git records in ``folder`` and that leads out of it, if there is one. An
+    agent that is kept in the folder by path rules only could write through it."""
+    listed = await git(folder, "-c", "core.fsmonitor=false", "ls-files", "-s", "-z")
+    if not listed.ok:
+        return None  # not a repository: nobody brought links along
+    if listed.truncated:
+        raise OrchestraError("the repository has too many files to list")
+    root = folder.resolve()
+    for entry in listed.stdout_text.split("\0"):
+        meta, _, name = entry.partition("\t")
+        if meta.startswith("120000 ") and (folder / name).is_symlink():
+            try:
+                inside = (folder / name).resolve().is_relative_to(root)
+            except (OSError, RuntimeError):  # a link to itself
+                inside = False
+            if not inside:
+                return visible(name)
+    return None
 
 
 def _refuse_to_replace(workspace: Workspace, paths: Sequence[str]) -> None:

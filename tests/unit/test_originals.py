@@ -95,6 +95,8 @@ def prompts(report: RunReport) -> str:
 # ----------------------------------------------------------------------------- cheats
 @pytest.mark.parametrize("cheat", sorted(CHEATS))
 def test_no_cheat_is_proven(tmp_path: Path, repo: Path, cheat: str) -> None:
+    if cheat == "pytest-pyw" and sys.platform != "win32":
+        pytest.skip("only Python on Windows imports .pyw files")
     with_tests(repo)
     commands = [OTHER_START if "pytest-py" in cheat or "pytest-pa" in cheat else PYTEST]
     if cheat == "exit-0":

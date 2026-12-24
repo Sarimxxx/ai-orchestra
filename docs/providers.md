@@ -27,7 +27,9 @@ returns 1. Run the ordinary doctor separately for billing checks.
 Copilot 1.0.127 and OpenCode 1.19.6 V1 passed the write canary live on 2026-12-23.
 The default tiers still omit both, on purpose: your code would go to two more companies
 without your saying so, and free models may keep what you send. To let the router use
-them, run `orchestra doctor --deep` on your installation and add them to your user config:
+them, run `orchestra doctor --deep` on your installation. Without Claude and Codex the built-in
+profile `free` is enough (`profile = "free"` in the user config, or `--profile free`). Otherwise add
+them to the tiers yourself:
 
 ```toml
 [routing.tiers]

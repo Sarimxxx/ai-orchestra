@@ -40,6 +40,8 @@ quota cost without calling any. `--lang ru` switches the CLI's own messages to R
 
 **No subscription?** Free plans and local models are enough: Antigravity and Codex on a free
 account, Copilot Free, OpenCode with free Zen models or Ollama. Any vendor can be switched off.
+Without Claude and ChatGPT put `profile = "free"` into the user config: Gemini writes and Copilot or
+a free Zen model reviews. Your code then goes to those companies as well.
 How much a free plan gives is the vendor's decision; `orchestra status` shows what is left where
 the CLI tells it.
 
@@ -98,25 +100,24 @@ orchestra app                  # or the "ai-orchestra" shortcut the installer ad
 orchestra app --self-check     # opens it hidden, checks it works here, closes it
 ```
 
-Choose a project folder, write a task and press a button:
+Say what to do, then who works on it:
 
-| Button | What runs | Changes files? |
+| What to do | What happens | Changes files? |
 |---|---|---|
-| Ask | one agent answers (best pool your quota allows) | no |
-| Council | agents of different vendors answer, one sums up | no |
-| Review | a critic of another vendor reviews your uncommitted changes | no |
-| Fix | `fix` mode: failing test first, then the fix, checks, review | in its own worktree and branch |
-| Build feature | `auto` mode: plan (you approve it), code, checks, review | in its own worktree and branch |
-| Race | 2 to 4 vendors solve the same task; you see them side by side and can choose another winner | a worktree and branch each |
-| Escalation | a cheap model first, a stronger one only while the tests fail | a worktree and branch each |
-| Multiple tasks | one task per line, up to 8 at a time | a worktree and branch each |
-| Estimate | which agents would work and what quota it takes; calls none | no |
+| Fix | a failing test first, then the fix, tests, review | in its own copy and branch |
+| Build | a plan (you approve it), code, tests, review | in its own copy and branch |
+| Ask | one agent answers, or several and one sums up | no |
+| Check my changes | an agent reviews what you have not committed yet | no |
 
-Steps and the agents' actions appear live. Before an edit, a check run or a commit the
-window asks with a card (a checkbox turns these off). The side panel shows how much of
-every quota pool is left and the history of runs; a stopped run can be resumed from there. A
-finished run shows its diff, and "Merge branch" checks the merged code first and then asks: only
-with a clean checkout, and nothing is pushed. Closing the window stops its runs.
+For Fix and Build you choose who works: **one agent**, a **race** of 2 to 4 vendors, **cheap first**
+(a stronger model steps in only while the tests fail) or a **list of tasks**, up to 8 at a time. "What
+will it cost?" shows the agents and the quota before anything starts.
+
+A run is drawn like a score: a line for every agent, a note for every step, hollow until it is done.
+Before an edit or a commit the window asks (a checkbox turns this off). A finished run says what
+proves its result and shows its changes; "Merge" checks the merged code first and then asks: only
+with a clean checkout, and nothing is pushed. On the left are earlier runs and what is left of every
+limit; a stopped run can be continued from there. Closing the window stops its runs.
 
 The window is a [pywebview](https://pywebview.flowrl.com/) page drawn by WebView2 (part
 of Windows 11). It opens no port: Python and the page talk in-process, the page may run

@@ -19,7 +19,8 @@ from orchestra.core.errors import ConfigError, OrchestraError
 from orchestra.core.models import QuotaSnapshot, QuotaWindow
 from orchestra.core.state import StateStore
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
-from orchestra.roles import RoleSpec, ensure_independent_critic, parse_roles
+from orchestra.providers.registry import PROVIDER_TYPES, section_name
+from orchestra.roles import RoleSpec, ensure_independent_critic, parse_role, parse_roles
 from orchestra.routing.costmodel import MIN_SAMPLES, CostEstimate, CostModel, window_delta
 from orchestra.routing.pools import PoolView, assess
 from orchestra.routing.router import Router, pool_of
@@ -397,6 +398,18 @@ def test_profiles_layer_between_user_and_project(tmp_path: Path) -> None:
     assert flagged.settings.routing.strategy == "quality"
     assert flagged.settings.routing.claude_reserve == 0.10
     assert flagged.sources["routing.strategy"] == "flag"
+
+
+def test_the_free_profile_has_a_critic_without_claude_and_codex(tmp_path: Path) -> None:
+    settings = config.load_config(cwd=tmp_path, config_dir=tmp_path, profile="free").settings
+    sections = {name: settings.providers.section(section_name(name)) for name in PROVIDER_TYPES}
+    names = {name for name, section in sections.items() if section is None or section.enabled}
+    assert {"antigravity", "copilot", "opencode"} <= names
+    assert not {"codex", "claude-code"} & names
+    tiers = settings.routing.tiers
+    for tier in (tiers.quick, tiers.standard, tiers.deep):
+        vendors = {parse_role(spec).vendor for spec in tier}
+        assert len(vendors) == 3  # whoever writes, another vendor can review
 
 
 def test_profile_errors(tmp_path: Path) -> None:

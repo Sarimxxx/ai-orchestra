@@ -91,7 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
-        "--profile", help="apply a profile (cheap, fast, max-quality, night-burn, …)"
+        "--profile", help="apply a profile (cheap, fast, max-quality, night-burn, free, …)"
     )
     parser.add_argument(
         "--strategy",
@@ -1050,7 +1050,7 @@ INIT_TEMPLATE = """\
 # ai-orchestra user configuration — see `orchestra config --sources` for what is active.
 # Everything is optional; delete what you do not need.
 
-# profile = "cheap"            # default profile: cheap | fast | max-quality | night-burn | yours
+# profile = "cheap"            # cheap | fast | max-quality | night-burn | free | yours
 
 [routing]
 strategy = "balanced"          # balanced | quality | economy | speed | burn | free-first

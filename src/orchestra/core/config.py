@@ -396,6 +396,30 @@ BUILTIN_PROFILES: dict[str, dict[str, Any]] = {
         "routing": {"strategy": "quality", "role_tiers": {"worker": "deep", "critic": "deep"}}
     },
     "night-burn": {"routing": {"strategy": "burn", "claude_reserve": 0.10}},
+    # Without Claude and ChatGPT: Gemini writes, Copilot or a free Zen model reviews. A profile
+    # and not the default, because the code then goes to two more companies.
+    "free": {
+        "providers": {"claude_code": {"enabled": False}, "codex": {"enabled": False}},
+        "routing": {
+            "tiers": {
+                "quick": [
+                    "antigravity:gemini-4-hydrogen-medium",
+                    "copilot:auto",
+                    "opencode:opencode/deepseek-v4.1-flash-free",
+                ],
+                "standard": [
+                    "antigravity:gemini-4-neon-medium",
+                    "copilot:auto",
+                    "opencode:opencode/deepseek-v4.1-flash-free",
+                ],
+                "deep": [
+                    "antigravity:gemini-4-neon-high",
+                    "copilot:auto",
+                    "opencode:opencode/deepseek-v4.1-flash-free",
+                ],
+            }
+        },
+    },
 }
 
 

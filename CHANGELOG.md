@@ -46,6 +46,18 @@ yet, so this release claims no better solve rate than a single agent.
 - The judge needs hidden tests that ran to their end; exit code 0 alone is no pass.
 - Results from before ADR 0016 stay in the file but are not resumed or mixed with new ones.
 
+### Changed — phase 19: the window looks and reads differently
+- First what to do (fix, build, ask, check my changes), then who works on it, then one button. Before,
+  nine buttons of the same weight stood side by side.
+- A run is drawn as a score: a line for every agent, a note for every step. The same score shows what
+  will happen before you start.
+- Plain words instead of internal ones, limits as what is left, dates of old readings, an icon of its own,
+  light and dark. A long task in the history no longer makes the window scroll sideways.
+
+### Added — phase 19: profile `free`
+- Without Claude and Codex nobody of another vendor could review, so `run` refused to start. With
+  `profile = "free"` Gemini works and Copilot or a free Zen model reviews.
+
 ### Changed — phase 19: installer
 - `install.ps1` installs v1.0.0 with the window and the MCP server. Without Python 3.11+, or with
   `-Uv`, it uses uv, which keeps a Python of its own for ai-orchestra.

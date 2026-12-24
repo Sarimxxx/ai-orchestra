@@ -22,12 +22,7 @@ def match_by_hash(
     deleted: Mapping[str, FileEntry],
     created: Mapping[str, FileEntry],
 ) -> dict[str, str]:
-    """Greedily pair deleted and created paths sharing the same content hash.
-
-    WARNING: This helper arbitrarily picks a match when multiple deletes or
-    multiple creates share a hash, and MUST NOT be used for authoritative
-    rename detection in sync planning.
-    """
+    """Greedily pair deleted and created paths sharing the same content hash."""
     by_hash: dict[str, list[str]] = {}
     for path in sorted(created):
         by_hash.setdefault(created[path].content_hash, []).append(path)

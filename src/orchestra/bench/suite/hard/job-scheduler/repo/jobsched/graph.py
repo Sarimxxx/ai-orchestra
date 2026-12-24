@@ -7,11 +7,7 @@ from collections.abc import Mapping
 
 
 def direct_dependents(job_id: str, children: Mapping[str, set[str]]) -> set[str]:
-    """Return immediate 1-hop dependents of ``job_id`` only.
-
-    WARNING: This helper does NOT traverse transitive dependents and MUST NOT
-    be used for failure or cancellation cascading.
-    """
+    """Return the jobs that depend directly on ``job_id``."""
     return set(children.get(job_id, ()))
 
 

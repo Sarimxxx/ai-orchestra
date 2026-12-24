@@ -46,7 +46,7 @@ Exported from `jpatch`:
      - `add` into an array at index `i` (or `"-"` appended at concrete index `n`) -> `remove` at that concrete integer index.
      - `remove` from object or array -> `add` old value at `path`.
      - `replace` (including root `""`) -> `replace` with old value.
-     - `move` (when `from != path`): if `path` was an existing object key overwritten by the move, inverse moves back **and** restores the overwritten key; otherwise moves back from concrete destination index/key to `from`.
+     - `move` (when `from != path`): if `path` was an existing object key overwritten by the move, inverse moves back **and** restores the overwritten key; otherwise moves back from concrete destination index/key to `from`. A move to the root (`path == ""`) drops the rest of the document, so its inverse is `replace` of the root with the whole document before the move.
      - `copy` -> same inverse as `add` at destination.
      - `test` -> omitted from `inverse_ops`.
    - `inverse_ops` are ordered so sequential application undoes operations in reverse order.

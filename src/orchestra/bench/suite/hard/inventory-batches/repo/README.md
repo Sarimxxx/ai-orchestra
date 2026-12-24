@@ -29,7 +29,7 @@ Exported from `stocklot`:
    `(expires_at is None, expires_at if expires_at is not None else 0.0, received_seq, batch_id)`.
    Perishable batches with the earliest expiry are picked before later-expiring ones; non-perishable batches (`expires_at is None`) come after all perishable batches. Ties break by receipt order (`received_seq`), then `batch_id`.
 4. **Availability and reservations.**
-   - `available(sku)` returns total remaining quantity across non-expired batches minus quantities held by **active (non-expired, non-cancelled, non-committed)** reservations.
+   - `available(sku)` is the sum, over the non-expired batches of `sku`, of what is left in the batch minus the units that **active (non-expired, non-cancelled, non-committed)** reservations hold **in that batch**. Units held in an expired batch do not reduce it.
    - `reserve(order_id, sku, qty, hold_ttl)` atomically reserves `qty` units across eligible batches in FEFO/FIFO order; raises `InsufficientStockError` without mutating state if `available(sku) < qty`.
    - `pick(sku, qty)` immediately ships `qty` units from **non-expired, unreserved** stock in FEFO/FIFO order; it must **never** consume stock held by an active reservation. Raises `InsufficientStockError` atomically if unreserved non-expired stock is insufficient.
    - `cancel_reservation(reservation_id)` releases held stock; unknown `reservation_id` or already-committed reservation raises `ReservationError`; cancelling an already-cancelled reservation is an idempotent no-op.

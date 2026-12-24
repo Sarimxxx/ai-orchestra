@@ -16,11 +16,7 @@ class RegisteredPlugin:
 
 
 def sort_by_priority(plugins: Sequence[PluginSpec]) -> list[PluginSpec]:
-    """Sort plugins solely by numeric priority for UI/debug listings.
-
-    WARNING: Ignores ``before``/``after`` dependency constraints and registration
-    sequence tie-breaking. Do NOT use for hook dispatch ordering (README.md).
-    """
+    """Sort plugins by numeric priority."""
     return sorted(plugins, key=lambda p: p.priority)
 
 

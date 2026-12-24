@@ -140,7 +140,18 @@ class WebhookReceiver:
             buf[event.seq] = event
             return DeliveryResult("buffered", ())
 
+        pending = self._store.pending_retry.get(event.stream_id)
+        if pending is not None or self._dead_at(event.stream_id, expected) is not None:
+            raise SequenceConflictError(
+                f"stream {event.stream_id!r} is blocked at seq {expected} by another event"
+            )
         return self._deliver_head(event)
+
+    def _dead_at(self, stream_id: str, seq: int) -> WebhookEvent | None:
+        return next(
+            (e for e in self._store.dlq_items if e.stream_id == stream_id and e.seq == seq),
+            None,
+        )
 
     def retry_failed(self, stream_id: str) -> DeliveryResult:
         pending = self._store.pending_retry.get(stream_id)
@@ -150,11 +161,7 @@ class WebhookReceiver:
 
     def skip_dead_letter(self, stream_id: str) -> DeliveryResult:
         expected = self._store.cursor(stream_id)
-        blocking = next(
-            (e for e in self._store.dlq_items if e.stream_id == stream_id and e.seq == expected),
-            None,
-        )
-        if blocking is None:
+        if self._dead_at(stream_id, expected) is None:
             raise WebhookError(f"no dead-lettered event blocking stream {stream_id!r}")
         self._store.set_cursor(stream_id, expected + 1)
         delivered: list[str] = []

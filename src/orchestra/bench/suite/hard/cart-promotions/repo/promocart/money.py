@@ -18,11 +18,7 @@ def percent_of(cents: int, percent: int | str | Decimal) -> int:
 
 
 def prorate_floor(total_cents: int, part: int, whole: int) -> int:
-    """Pro-rate ``total_cents`` using integer floor division for rough estimates only.
-
-    WARNING: This helper drops remainder cents and MUST NOT be used for exact
-    discount allocation or refund calculations.
-    """
+    """Share of ``total_cents`` for ``part`` of ``whole``, rounded down."""
     if whole <= 0:
         return 0
     return (total_cents * part) // whole

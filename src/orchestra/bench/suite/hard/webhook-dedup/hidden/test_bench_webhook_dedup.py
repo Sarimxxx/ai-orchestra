@@ -158,3 +158,21 @@ def test_reentrant_receive_on_same_stream_raises():
     assert res.status == "delivered"
     assert len(caught) == 1
     assert rec.stream_cursor("s1") == 2
+
+
+# README.md: "If another event with a different event_id blocks the stream at expected (pending retry, or in the DLQ), raise SequenceConflictError: only the recovery methods of rule 6 move a blocked stream."
+def test_another_event_cannot_take_the_place_of_a_blocking_one():
+    def handler(ev: WebhookEvent) -> None:
+        if ev.event_id == "e1":
+            raise RuntimeError("bad")
+
+    rec = WebhookReceiver(handler, ManualClock(0.0), max_attempts=2)
+    assert rec.receive(WebhookEvent("e1", "s1", 1, {})).status == "failed"
+    with pytest.raises(SequenceConflictError):
+        rec.receive(WebhookEvent("other", "s1", 1, {}))
+    assert rec.retry_failed("s1").status == "dead_lettered"
+    with pytest.raises(SequenceConflictError):
+        rec.receive(WebhookEvent("other", "s1", 1, {}))
+    assert rec.stream_cursor("s1") == 1
+    assert rec.skip_dead_letter("s1").status == "delivered"
+    assert rec.stream_cursor("s1") == 2

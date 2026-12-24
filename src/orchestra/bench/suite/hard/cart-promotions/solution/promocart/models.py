@@ -109,6 +109,7 @@ class Receipt:
     _items: tuple[CartItem, ...] = field(default=(), repr=False)
     _promos: tuple[Promo, ...] = field(default=(), repr=False)
     _returned: dict[str, int] = field(default_factory=dict, repr=False)
+    _refunded: int = field(default=0, repr=False)
 
     def returned_qty(self, sku: str) -> int:
         """Total units of ``sku`` returned so far."""
@@ -146,7 +147,7 @@ class Receipt:
                 raise PromotionError(f"return qty exceeds purchased qty for {sku!r}")
 
         before_items = self._remaining_items()
-        before_lines, _b_sub, _b_disc, before_total, _b_app = evaluate_promos(
+        before_lines, _b_sub, _b_disc, _b_total, _b_app = evaluate_promos(
             before_items, self._promos
         )
         before_by_sku = {line.sku: line for line in before_lines}
@@ -156,7 +157,7 @@ class Receipt:
             after_items, self._promos
         )
 
-        refund_cents = max(0, before_total - after_total)
+        refund_cents = max(0, self.total_cents - self._refunded - after_total)
         returned_allocated_cents = sum(
             round_half_up(
                 Decimal(before_by_sku[sku].final_cents)
@@ -169,6 +170,7 @@ class Receipt:
 
         for sku, qty in returned.items():
             self._returned[sku] = self._returned.get(sku, 0) + qty
+        self._refunded += refund_cents
 
         return RefundResult(
             refund_cents=refund_cents,

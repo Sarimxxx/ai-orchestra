@@ -44,7 +44,7 @@ Multi-currency invoicing with invoice-level discounts, line/summary tax modes, F
 5. **Credit notes**:
    * `issue(quantities=None)` credits all remaining quantities on the invoice.
    * `issue(quantities={sku: qty, ...})` validates **all** entries before mutating state (atomic on error): non-empty mapping, every `sku` exists on the invoice, every `qty` is an integer `> 0`, and `qty <= remaining[sku]`. Violations raise `CreditNoteError` leaving `remaining()` and prior credits unchanged.
-   * All monetary fields on a `CreditNote` (`subtotal`, `discount_total`, every value in `tax_breakdown`, `tax_total`, `total`) are **negative** (or zero).
+   * All monetary fields on a `CreditNote` (`subtotal`, `discount_total`, every value in `tax_breakdown`, `tax_total`, `total`) are **negative** (or zero). One exception: on a closing credit note `discount_total` and the values of `tax_breakdown` (and so `tax_total`) settle earlier rounding and may be positive.
    * For a **non-closing** credit note (some quantity remains on the invoice afterwards):
      * `subtotal = -sum(line_unit_price.minor * qty)`
      * `discount_total = -sum(allocated_discount_for_qty)` where each SKU's credited discount is rounded from `Decimal(line_discount) * qty / line.quantity` with `ROUND_HALF_EVEN`.
@@ -52,5 +52,5 @@ Multi-currency invoicing with invoice-level discounts, line/summary tax modes, F
    * For the **closing** credit note (brings **every** SKU's remaining quantity to `0`):
      * `discount_total` is set to `-(invoice.discount_total().minor + sum(prior.discount_total.minor))`.
      * Each rate's tax in `tax_breakdown` (in the invoice's rate-code order) is set to `-(invoice_tax[code].minor + sum(prior.tax_breakdown.get(code, 0).minor))`.
-     * `tax_total = sum(tax_breakdown.values())`, `total = subtotal - discount_total + tax_total` (note: since `subtotal`, `discount_total`, and `tax_total` are negative/zero, `total = -(-subtotal - (-discount_total) + (-tax_total))`).
+     * `tax_total = sum(tax_breakdown.values())`, `total = subtotal - discount_total + tax_total`.
      * Therefore, across all issued credit notes covering the full invoice: `sum(note.subtotal) == -invoice.subtotal()`, `sum(note.discount_total) == -invoice.discount_total()`, `sum(note.tax_total) == -invoice.tax_total()`, and `sum(note.total) == -invoice.grand_total()`.

@@ -29,11 +29,7 @@ class Order:
         return sum(int(item.get("qty", 0)) for item in self.items)
 
     def shallow_snapshot(self) -> dict[str, Any]:
-        """Return a shallow dict copy of order fields for logging/diagnostics.
-
-        WARNING: Nested lists and dicts (``items``, ``metadata``, ``history``) are shared
-        by reference. Do NOT use this method for transactional rollback (README.md).
-        """
+        """Return a shallow dict copy of the order fields."""
         return {
             "state": self.state,
             "items": self.items,

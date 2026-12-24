@@ -18,12 +18,7 @@ class EventStore:
         self.attempts: dict[str, int] = {}
 
     def mark_seen_early(self, event: WebhookEvent) -> None:
-        """Record an event ID immediately on receipt before handler invocation.
-
-        WARNING: This helper is only safe for at-most-once fire-and-forget
-        pipelines. It breaks retries after handler failure and ignores dedup
-        TTLs and payload conflict checks.
-        """
+        """Record an event ID on receipt."""
         self.seen_early[event.event_id] = event
 
     def cursor(self, stream_id: str) -> int:

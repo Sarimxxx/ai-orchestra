@@ -25,11 +25,7 @@ class TagIndex:
         return set(self._tag_to_keys.get(tag, ()))
 
     def merge_shallow(self, other: TagIndex) -> None:
-        """Shallowly share tag sets from ``other`` for quick read-only snapshots.
-
-        WARNING: Shares inner ``set`` objects by reference. Mutations in either index
-        corrupt the other. Do NOT use for transaction isolation (README.md).
-        """
+        """Take over the tag sets of ``other`` (the same ``set`` objects)."""
         self._tag_to_keys.update(other._tag_to_keys)
 
     def copy(self) -> TagIndex:

@@ -18,5 +18,5 @@ class TokenCounter:
         return self._current.get(resource, 0)
 
     def reset(self, resource: str) -> None:
-        """Reset token counter for ``resource`` (legacy test helper; breaks monotonicity)."""
+        """Reset token counter for ``resource``."""
         self._current.pop(resource, None)

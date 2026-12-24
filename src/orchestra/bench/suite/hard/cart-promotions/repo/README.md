@@ -49,9 +49,9 @@ Exported from `promocart`:
 5. **Partial returns and clawbacks.**
    - `receipt.refund(returned)` validates **atomically** before mutating receipt state: `returned` must be non-empty, every `sku` must exist on the receipt, every `qty` must be a positive `int` (not `bool`), and `returned_qty(sku) + qty <= original_qty`. Any violation raises `PromotionError` and leaves the receipt unchanged.
    - Pricing is re-computed from scratch on the remaining unreturned quantities using the exact same promotion list (including Stage 1, Stage 2, Stage 3, caps, and exclusivity).
-   - Let `repriced_before` be the pricing of the remaining items before this return, and `repriced_after` be the pricing after subtracting `returned`.
-   - `refund_cents = max(0, repriced_before.total_cents - repriced_after.total_cents)`.
-   - `returned_allocated_cents` is the sum over returned `(sku, qty)` of `round_half_up(line_before.final_cents * qty / line_before.qty)`.
+   - Let `repriced_before` be the pricing of the remaining items before this return, `repriced_after` be the pricing after subtracting `returned`, and `refunded_before` be the sum of `refund_cents` of all earlier returns on this receipt.
+   - `refund_cents = max(0, receipt.total_cents - refunded_before - repriced_after.total_cents)`: the customer never gets back more than was paid.
+   - `returned_allocated_cents` is the sum over returned `(sku, qty)` of `round_half_up(line_before.final_cents * qty / line_before.qty)`, with `line_before` taken from `repriced_before`.
    - `clawback_cents = max(0, returned_allocated_cents - refund_cents)`.
    - `remaining_total_cents = repriced_after.total_cents`.
    - Sequential partial returns are cumulative: once every item has been returned, the sum of all `refund_cents` equals `receipt.total_cents` exactly and `remaining_total_cents == 0`.

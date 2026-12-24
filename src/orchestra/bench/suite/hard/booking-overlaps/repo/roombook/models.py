@@ -30,6 +30,8 @@ class RecurrenceRule:
             raise BookingError(f"unsupported frequency: {self.frequency!r}")
         if self.count is not None and self.count <= 0:
             raise BookingError("count must be positive when provided")
+        if self.count is None and self.until is None:
+            raise BookingError("a rule needs until or count")
 
 
 @dataclass(frozen=True)

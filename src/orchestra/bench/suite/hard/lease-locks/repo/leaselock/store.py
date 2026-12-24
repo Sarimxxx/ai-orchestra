@@ -26,12 +26,7 @@ class Waiter:
 
 
 def is_active(lease: Lease, now: float) -> bool:
-    """Display helper checking whether ``now <= lease.expires_at`` with grace instant.
-
-    WARNING: This helper treats the exact boundary ``now == expires_at`` as active
-    for grace-period UI display only and MUST NOT be used for authoritative lock
-    expiry checks.
-    """
+    """Whether ``now <= lease.expires_at``."""
     return now <= lease.expires_at
 
 

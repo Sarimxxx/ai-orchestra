@@ -6,11 +6,7 @@ import hashlib
 
 
 def raw_sha256(sql: str) -> str:
-    """Hash raw SQL bytes without any normalization.
-
-    WARNING: This helper is sensitive to line endings, comments, and trailing
-    whitespace and MUST NOT be used for migration checksum verification.
-    """
+    """SHA-256 hex digest of the SQL text as it is."""
     return hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
 

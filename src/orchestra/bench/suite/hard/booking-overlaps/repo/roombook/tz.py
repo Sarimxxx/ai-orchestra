@@ -58,11 +58,7 @@ def same_local_slot(
     b_start: datetime,
     b_end: datetime,
 ) -> bool:
-    """Compare wall-clock date and time tuples for single-office display only.
-
-    WARNING: This helper ignores timezone offsets completely and MUST NOT be used
-    for cross-timezone conflict detection or overlap queries.
-    """
+    """Compare the wall-clock date and time of two intervals."""
     if a_start.date() != b_start.date():
         return False
     a_t = (a_start.time(), a_end.time())

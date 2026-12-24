@@ -63,6 +63,6 @@ A field with `when=Condition(field, op, value)`:
    * `"int"` / `"float"`: `min_value` -> code `"min_value"`, `max_value` -> code `"max_value"`.
    * `choices` (if not `None`): value must be in `choices` -> code `"choices"`.
 3. `sub_schema` (for `"object"`) and `item_schema` (for `"list"`): recurse with extended path prefix (`f"{path}."` or `f"{path}[{i}]"`). Unknown keys inside nested objects and list item objects are checked according to each nested schema's own `allow_unknown`.
-4. `validate()` must **never** mutate the caller's input `payload` or any mutable default stored on a `Field`.
+4. `validate()` must **never** mutate the caller's input `payload` or any mutable default stored on a `Field`, and `result.data` shares no list or dict with either: changing the result later changes neither of them.
 5. With `allow_unknown=True`, unknown keys of that object level are kept in the normalized `data` as they are (deep-copied).
 6. `result.valid` is `True` iff `result.errors == []`.

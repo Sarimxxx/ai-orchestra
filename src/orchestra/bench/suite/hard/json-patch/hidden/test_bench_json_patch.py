@@ -117,3 +117,16 @@ def test_inverse_preserves_root_replace_and_skips_test():
     assert restored == doc
     assert type(restored["flag"]) is bool
     assert all(op["op"] != "test" for op in inv)
+
+
+# README.md: "A move to the root (path == \"\") drops the rest of the document, so its inverse is replace of the root with the whole document before the move."
+# README.md: "Applying apply_patch(patched_doc, inverse_ops) must reproduce the original doc"
+def test_inverse_of_moves_that_lose_or_shift_things():
+    for doc, op, moved in (
+        ({"a": 1, "b": 2}, {"op": "move", "from": "/a", "path": ""}, 1),
+        ([5, {"x": 1}, {"x": 2}], {"op": "move", "from": "/0", "path": "/1/x"}, [{"x": 1}, {"x": 5}]),
+        ({"l": [1, 2, 3]}, {"op": "move", "from": "/l/0", "path": "/l/-"}, {"l": [2, 3, 1]}),
+    ):
+        patched, inv = apply_with_inverse(doc, [op])
+        assert patched == moved
+        assert apply_patch(patched, inv) == doc

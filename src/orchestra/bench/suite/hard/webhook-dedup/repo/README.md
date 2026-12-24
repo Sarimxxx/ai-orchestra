@@ -37,7 +37,9 @@ Exported from `hookbox`:
    - If `event.seq > expected`:
      - If another buffered event with a different `event_id` already occupies `(stream_id, event.seq)`, raise `SequenceConflictError`.
      - Store `event` in the stream buffer and return `DeliveryResult("buffered", ())`.
-   - If `event.seq == expected`: deliver immediately.
+   - If `event.seq == expected`:
+     - If another event with a different `event_id` blocks the stream at `expected` (pending retry, or in the DLQ), raise `SequenceConflictError`: only the recovery methods of rule 6 move a blocked stream.
+     - Otherwise deliver immediately.
 5. **Delivery, failure, head-of-line blocking, and DLQ.**
    - When the handler succeeds on `event`:
      - Record `event` in the dedup cache with `processed_at = clock.now`.

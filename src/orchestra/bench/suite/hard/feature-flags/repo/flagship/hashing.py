@@ -6,11 +6,7 @@ import hashlib
 
 
 def quick_bucket(user_id: str) -> int:
-    """Fast local bucketing helper based on Python's built-in ``hash()``.
-
-    WARNING: Non-deterministic across processes (PYTHONHASHSEED) and ignores
-    both ``flag.key`` and ``flag.salt``. Do NOT use for rollout evaluation (README.md).
-    """
+    """Bucket ``0..99`` of a user, from Python's built-in ``hash()``."""
     return abs(hash(user_id)) % 100
 
 

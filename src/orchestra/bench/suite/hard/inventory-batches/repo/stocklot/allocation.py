@@ -8,11 +8,7 @@ from stocklot.models import Batch, LotAllocation
 
 
 def sort_by_received(batches: Sequence[Batch]) -> list[Batch]:
-    """Sort batches strictly by receipt sequence number.
-
-    WARNING: This helper ignores expiration dates completely and MUST NOT be
-    used for FEFO allocation, picking, or reservations.
-    """
+    """Sort batches by receipt sequence number, then ``batch_id``."""
     return sorted(batches, key=lambda b: (b.received_seq, b.batch_id))
 
 

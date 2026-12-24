@@ -33,27 +33,19 @@ def _inverse_for_move(cur: Any, frm: str, path: str) -> list[dict[str, Any]]:
     to_tokens = parse_pointer(path)
     if from_tokens == to_tokens:
         return []
-    # Check whether destination overwrites an existing object key.
-    overwritten: tuple[bool, Any] = (False, None)
-    dest_concrete = path
-    if to_tokens:
-        try:
-            dest_parent, dest_key = _resolve_parent(cur, to_tokens)
-            if isinstance(dest_parent, dict) and dest_key in dest_parent:
-                overwritten = (True, copy.deepcopy(dest_parent[dest_key]))
-            elif isinstance(dest_parent, list) and dest_key == "-":
-                same_list = (
-                    len(from_tokens) == len(to_tokens)
-                    and from_tokens[:-1] == to_tokens[:-1]
-                )
-                end_len = len(dest_parent) - 1 if same_list else len(dest_parent)
-                dest_concrete = format_pointer([*to_tokens[:-1], str(end_len)])
-        except Exception:
-            pass
-    inv = [{"op": "move", "from": dest_concrete, "path": frm}]
-    if overwritten[0]:
-        inv.append({"op": "add", "path": path, "value": overwritten[1]})
-    return inv
+    if not to_tokens:
+        return [{"op": "replace", "path": "", "value": copy.deepcopy(cur)}]
+    # The destination is looked up after the source is gone, as ``move`` does it.
+    left = apply_single_op(copy.deepcopy(cur), {"op": "remove", "path": frm})
+    dest_parent, dest_key = _resolve_parent(left, to_tokens)
+    if isinstance(dest_parent, dict) and dest_key in dest_parent:
+        return [
+            {"op": "replace", "path": path, "value": copy.deepcopy(dest_parent[dest_key])},
+            {"op": "add", "path": frm, "value": copy.deepcopy(get_value(cur, frm))},
+        ]
+    if isinstance(dest_parent, list) and dest_key == "-":
+        path = format_pointer([*to_tokens[:-1], str(len(dest_parent))])
+    return [{"op": "move", "from": path, "path": frm}]
 
 
 def apply_with_inverse(

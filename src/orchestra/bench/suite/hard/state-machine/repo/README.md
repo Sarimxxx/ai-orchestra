@@ -9,7 +9,7 @@ Transactional order state machine with guards, entry/exit hooks, internal transi
 * `GuardRejected(OrderError)` — matching transitions existed for `(state, event)`, but every guard returned `False`.
 * `ActionFailed(OrderError)` — a hook (`on_exit`, `action`, or `on_enter`) raised an exception; the original exception is chained as `__cause__`.
 * `Order(order_id: str, state: str, items: list[dict[str, Any]] = ..., metadata: dict[str, Any] = ..., history: list[tuple[str, str, str]] = ...)`.
-  * `Order.shallow_snapshot()` — diagnostic copy (NOT safe for rollback; shares mutable lists/dicts).
+  * `Order.shallow_snapshot()` — shallow copy of the fields as a `dict`, for logs.
 * `Transition(source: str, event: str, target: str, guard=None, action=None, rollback=None, internal: bool = False)`.
 * `StateMachine(initial_transitions=(), *, max_chain: int = 16)`:
   * `add_transition(transition: Transition) -> None` (if `internal=True` and `source != target`, raise `TransitionError`)

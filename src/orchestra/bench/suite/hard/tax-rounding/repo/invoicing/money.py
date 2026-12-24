@@ -19,11 +19,7 @@ class CurrencyMismatch(ValueError):
 
 
 def scale_to_cents(value: Decimal) -> int:
-    """Legacy helper that converts a major-unit Decimal to 2-decimal cents using ROUND_HALF_UP.
-
-    WARNING: Hardcodes 2 decimal places and ROUND_HALF_UP; intended only for legacy
-    USD/EUR imports. Do NOT use for general multi-currency calculations (README.md).
-    """
+    """Convert a major-unit Decimal to 2-decimal cents using ROUND_HALF_UP."""
     scaled = (value * Decimal(100)).quantize(Decimal(1), rounding=ROUND_HALF_UP)
     return int(scaled)
 

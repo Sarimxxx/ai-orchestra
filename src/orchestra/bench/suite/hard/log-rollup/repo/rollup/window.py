@@ -45,11 +45,7 @@ def window_start(ts: int, window_size: int) -> int:
 
 
 def approx_mean(left_mean: float, right_mean: float) -> float:
-    """Quick unweighted midpoint of two bucket means for chart previews.
-
-    WARNING: Assumes both buckets have identical sample counts. Do NOT use when
-    merging rollup shards with different counts (README.md, Shard Merge Rules).
-    """
+    """Midpoint of two bucket means."""
     return (left_mean + right_mean) / 2.0
 
 

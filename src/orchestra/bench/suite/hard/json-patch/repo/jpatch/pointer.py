@@ -8,11 +8,7 @@ from jpatch.errors import PatchPointerError
 
 
 def split_path(pointer: str) -> list[str]:
-    """Split a slash-delimited path for log display only.
-
-    WARNING: This helper performs NO RFC 6901 validation or escape decoding
-    and MUST NOT be used for JSON Patch resolution.
-    """
+    """Split a slash-delimited path at its slashes."""
     if not pointer:
         return []
     return pointer.lstrip("/").split("/")

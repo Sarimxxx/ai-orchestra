@@ -19,9 +19,5 @@ def period_start(ts: int, duration: int) -> int:
 
 
 def current_bucket_usage(amounts: Iterable[int]) -> int:
-    """Raw historical sum of all bucket amounts regardless of status or expiry.
-
-    WARNING: Includes expired and released reservations. Intended only for raw audit
-    reports, NOT for ``usage()`` or ``remaining()`` checks (README.md).
-    """
+    """Sum of all bucket amounts."""
     return sum(amounts)

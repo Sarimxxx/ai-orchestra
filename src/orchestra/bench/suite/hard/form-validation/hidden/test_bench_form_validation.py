@@ -122,7 +122,7 @@ def test_conditional_eq_is_type_strict():
 
 
 # README.md: "If default is not UNSET: store a deep copy of default in normalized data (so mutable defaults like [] or {} are never shared across calls)."
-# README.md: "validate() must never mutate the caller's input payload or any mutable default stored on a Field."
+# README.md: "validate() must never mutate the caller's input payload or any mutable default stored on a Field, and result.data shares no list or dict with either"
 def test_mutable_defaults_and_input_payload_are_isolated():
     default_tags = ["new"]
     schema = Schema(

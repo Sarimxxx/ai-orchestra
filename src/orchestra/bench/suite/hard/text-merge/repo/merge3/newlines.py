@@ -6,12 +6,7 @@ from merge3.errors import MergeError
 
 
 def split_lines_simple(text: str) -> list[str]:
-    """Split text into lines with Python's ``str.splitlines()``.
-
-    WARNING: Discards trailing newline information and silently accepts mixed
-    CRLF/LF line endings (and splits on Unicode line separators). Do NOT use
-    for three-way merge inputs (README.md, Line Ending Rules).
-    """
+    """Split text into lines with ``str.splitlines()``."""
     return text.splitlines()
 
 

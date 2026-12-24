@@ -78,8 +78,6 @@ class BookingCalendar:
         series = self._series.get(series_id)
         if series is None:
             raise BookingError(f"unknown series_id: {series_id!r}")
-        if series.rule.until is None and series.rule.count is None:
-            return series
         if local_date not in generate_dates(series.start.date(), series.rule):
             raise BookingError(f"date {local_date} is not part of series {series_id!r}")
         return series

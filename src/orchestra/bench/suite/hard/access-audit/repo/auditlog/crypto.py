@@ -17,9 +17,5 @@ def canonical_hash(data: Any) -> str:
 
 
 def hash_payload(data: Any) -> str:
-    """Legacy fingerprint helper using ``str(data)``.
-
-    WARNING: Not canonical and depends on dict insertion order and Python repr.
-    Do NOT use for chain verification or ``pii_hash`` / ``entry_hash``.
-    """
+    """Return the SHA-256 hex digest of ``str(data)``."""
     return hashlib.sha256(str(data).encode("utf-8")).hexdigest()

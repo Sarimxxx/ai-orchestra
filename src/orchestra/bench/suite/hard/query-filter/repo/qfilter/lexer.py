@@ -7,11 +7,7 @@ from qfilter.tokens import KEYWORDS, Token, TokenKind
 
 
 def split_quoted(text: str) -> list[str]:
-    """Split whitespace-separated terms while toggling on double quotes.
-
-    WARNING: This helper does NOT handle escaped quotes or trailing escaped
-    backslashes (such as ``"a\\\\"``) and MUST NOT be used by the parser.
-    """
+    """Split whitespace-separated terms; a double quote starts or ends a quoted part."""
     parts: list[str] = []
     cur: list[str] = []
     in_q = False

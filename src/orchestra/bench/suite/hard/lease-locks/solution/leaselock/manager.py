@@ -131,7 +131,6 @@ class LeaseManager:
         for resource in sorted(list(self._store.leases)):
             cur = self._store.leases[resource]
             if is_expired(cur, now):
-                self._store.leases.pop(resource, None)
                 nxt = self._promote_resource(resource)
                 if nxt is not None:
                     promoted.append(nxt)

@@ -107,7 +107,7 @@ def test_buy_x_get_y_discounts_cheapest_across_lines():
     assert receipt.total_cents == 2000
 
 
-# README.md: "refund_cents = max(0, repriced_before.total_cents - repriced_after.total_cents)."
+# README.md: "refund_cents = max(0, receipt.total_cents - refunded_before - repriced_after.total_cents)"
 def test_partial_return_triggers_min_subtotal_clawback():
     cart = Cart([CartFixedPromo("c20", 2000, min_subtotal_cents=10000)])
     cart.add("a", "gen", 6000, qty=1)
@@ -144,6 +144,20 @@ def test_buy_x_get_y_sequential_returns_conserve_total():
     assert r3.refund_cents == 1000
     assert r3.remaining_total_cents == 0
     assert r1.refund_cents + r2.refund_cents + r3.refund_cents == receipt.total_cents
+
+
+# README.md: "the customer never gets back more than was paid." / "the sum of all refund_cents equals receipt.total_cents exactly"
+def test_a_lost_discount_is_made_up_by_later_returns():
+    cart = Cart([CartFixedPromo("c5", 500, min_subtotal_cents=1000)])
+    cart.add("small", "gen", 100, qty=1)
+    cart.add("big", "gen", 900, qty=1)
+    receipt = cart.checkout()
+    assert receipt.total_cents == 500
+
+    r1 = receipt.refund({"small": 1})
+    assert (r1.refund_cents, r1.remaining_total_cents) == (0, 900)
+    r2 = receipt.refund({"big": 1})
+    assert (r2.refund_cents, r2.remaining_total_cents) == (500, 0)
 
 
 # README.md: "receipt.refund(returned) validates atomically before mutating receipt state"

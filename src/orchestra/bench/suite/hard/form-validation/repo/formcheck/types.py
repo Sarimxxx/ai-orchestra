@@ -6,11 +6,7 @@ from typing import Any
 
 
 def is_number(value: Any) -> bool:
-    """Quick numeric check for display formatting.
-
-    WARNING: Treats ``bool`` as ``int`` and accepts ``NaN`` and ``Inf``.
-    Do NOT use for strict schema validation (README.md, Type Rules).
-    """
+    """Whether ``value`` is an ``int`` or a ``float``."""
     return isinstance(value, (int, float))
 
 

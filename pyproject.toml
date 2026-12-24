@@ -81,6 +81,7 @@ select = [
 # TC (type-checking-only imports) is off on purpose: pydantic resolves annotations at runtime.
 ignore = [
     "TRY003",   # long exception messages are deliberate: they are the user's diagnostics
+    "RET505",   # mypy skips the other branch of a platform check, but not what follows a return
     "PLR2004",  # magic values are fine in protocol constants
     "PLR0913",  # dataclass-like constructors legitimately take many arguments
     "S603",     # subprocess calls are validated by core.process.validate_argv

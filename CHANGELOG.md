@@ -17,6 +17,8 @@ early exit or a skipped suite proves nothing, and the window, `merge` and `repor
   window, a plugin and an MCP server.
 - **After a run:** `merge` checks merged code before your branch moves; `report` writes a passport.
 - **Unattended:** an agent that fails or hits its limit is replaced by another one.
+- **Window:** redrawn. First what to do, then who works on it, then one button.
+- **Without Claude and ChatGPT:** `profile = "free"` lets Gemini write and Copilot or a free model review.
 
 Known limits: Windows 11 is where it is used every day. The measured run of ADR 0016 has not been made
 yet, so this release claims no better solve rate than a single agent.
@@ -57,6 +59,11 @@ yet, so this release claims no better solve rate than a single agent.
 ### Added — phase 19: profile `free`
 - Without Claude and Codex nobody of another vendor could review, so `run` refused to start. With
   `profile = "free"` Gemini works and Copilot or a free Zen model reviews.
+
+### Fixed — phase 19: Gemini as the worker
+- Antigravity's sandbox cannot start the project's Python. If Gemini ran the tests before its first
+  edit, its turn ended there and it had changed nothing. It is now told to edit first and not to
+  repeat a refused command.
 
 ### Changed — phase 19: installer
 - `install.ps1` installs v1.0.0 with the window and the MCP server. Without Python 3.11+, or with

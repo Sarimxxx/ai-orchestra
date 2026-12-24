@@ -63,6 +63,15 @@ READ_ONLY_NOTE = (
     "This task is read-only: use only the tools that read, list and search files. Do not "
     "call MCP tools and do not run shell commands: they are refused and would end the task."
 )
+#: Writers may run commands, but only in agy's sandbox, which cannot start the project's Python
+#: ("Access is denied"). The agent then retries outside of it, that is refused, and the turn is
+#: over: a worker that ran the tests before its first edit had changed nothing (live, 2026-12-24).
+WRITE_NOTE = (
+    "Make all your edits first, with your file-editing tools. Run a command only after them, and "
+    "each command once. Commands run in a sandbox: if one fails with 'Access is denied', do not "
+    "run it again and do not ask to run it outside the sandbox, because a refusal ends the task "
+    "at once. That is no problem: the checks are run for you afterwards."
+)
 WRITE_SETTINGS = json.dumps({"toolPermission": "proceed-in-sandbox"}, separators=(",", ":"))
 THIRD_PARTY_POOL = "Claude and GPT models"
 _CREDITS_TIMEOUT = "30s"
@@ -173,8 +182,8 @@ class Antigravity(Provider):
             # "SUCCESS" (live, 2026-12-13). Commands run inside the terminal sandbox.
             args += ["--mode", "accept-edits", "--sandbox", "--settings", WRITE_SETTINGS]
         prompt = request.prompt
-        if request.access == "read-only":
-            prompt = f"{READ_ONLY_NOTE}\n\n{prompt}"
+        note = READ_ONLY_NOTE if request.access == "read-only" else WRITE_NOTE
+        prompt = f"{note}\n\n{prompt}"
         message = {"event": "user", "message": {"content": prompt}}
         return args, (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
 

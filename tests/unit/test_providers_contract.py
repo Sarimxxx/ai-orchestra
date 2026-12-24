@@ -411,8 +411,8 @@ def test_opencode_models_parser() -> None:
     ]
 
 
-def test_agy_read_only_prompt_names_the_tools_it_may_use() -> None:
-    from orchestra.providers.antigravity import READ_ONLY_NOTE
+def test_agy_prompts_say_what_would_end_the_turn() -> None:
+    from orchestra.providers.antigravity import READ_ONLY_NOTE, WRITE_NOTE
 
     agy = Antigravity(ProviderSettings())
     _, stdin = agy.build_run(TaskRequest(prompt="plan it", cwd=Path()), Path())
@@ -421,4 +421,5 @@ def test_agy_read_only_prompt_names_the_tools_it_may_use() -> None:
     _, stdin = agy.build_run(
         TaskRequest(prompt="edit it", cwd=Path(), access="workspace-write"), Path()
     )
-    assert json.loads(stdin)["message"]["content"] == "edit it"
+    content = json.loads(stdin)["message"]["content"]
+    assert content == f"{WRITE_NOTE}\n\nedit it", "live run 116: tests before the first edit"

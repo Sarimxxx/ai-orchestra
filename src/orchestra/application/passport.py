@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from orchestra import __version__, evidence, history
-from orchestra.checks import Check
+from orchestra.checks import Check, hide_secrets
 from orchestra.core.errors import OrchestraError
 from orchestra.core.state import StateStore
 from orchestra.core.terminal import block
@@ -54,10 +54,6 @@ _DECIDED = {
 _OUTCOMES = {"passed": "passed", "failed": "failed", "no-tests": "ran no test"}
 
 
-_SECRET_OPTION = re.compile(
-    r"(?i)(?<!\S)(--?[\w-]*(?:passw|pwd|token|secret|api-?key|credential)[\w-]*)([ =])"
-    r"(\"[^\"]*\"|\S+)"
-)
 _FULL_PATH = re.compile(
     r"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|/(?=\w[\w.-]*/))[^\s\"'=;,]*[^\s\"'=;,\\/]"
 )
@@ -438,7 +434,7 @@ class _Hider:
 
     def command(self, text: str) -> Quoted:
         """A command line: no value of an option for a secret, and of full paths the name."""
-        text = _SECRET_OPTION.sub(r"\1\2[removed]", self(text))
+        text = hide_secrets(self(text))
         return Quoted(_FULL_PATH.sub(lambda found: re.split(r"[\\/]", found[0])[-1], text))
 
     def _clean(self, text: str) -> str:

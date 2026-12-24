@@ -18,23 +18,33 @@ _KEPT_HEAD, _KEPT_TAIL = 2000, 6000
 _NOISE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b\d+(\.\d+)? ?m?s\b|\bpytest-\d+\b|\bpopen-gw\d+\b")
 
 
-#: An option or a variable whose value is a secret.
-_SECRET_NAME = re.compile(r"(?i)-{0,2}[\w-]*(passw|pwd|token|secret|api-?_?key|credential)[\w-]*")
+#: What the name of an option or a variable has in it if its value is a secret.
+_WORD = r"(?:passw|passphrase|pwd|token|secret|credential|(?:api|access|private)[-_.]?key)"
+#: Such a name as a whole: also ``sonar.token``, ``p:Password``, ``//host/:_authToken``.
+_NAME = rf"[^\s=;,&?\"']*?{_WORD}[^\s=:\"']*"
+#: The name with what stands before the value. A colon only after an option: the path of a
+#: test (``test_token.py::test_x``) has them too.
+_BEFORE = rf"(?i)((?<![^\s\"'=;,&?])(?:--?{_NAME}[ =:]|/[\w.-]*{_WORD}[\w.-]*:|{_NAME}=))"
+_IN_TEXT = re.compile(_BEFORE + r"(?:\[[a-z ]+ removed\]\S*|\"[^\"]*\"|'[^']*'|\S+)")
+_IN_ARGUMENT = re.compile(_BEFORE + r".+", re.DOTALL)
+#: ``https://user:password@host``
+_IN_URL = re.compile(r"(://[^\s/:@]*:)[^\s/]+(?=@)")
+_OPTION = re.compile(rf"(?i)--?{_NAME}")
+
+
+def hide_secrets(line: str) -> str:
+    """A command line as text: no values of options that are named like a secret."""
+    return _IN_TEXT.sub(r"\1[removed]", _IN_URL.sub(r"\1[removed]", line))
 
 
 def without_secrets(argv: Sequence[str]) -> str:
-    """A command line for other people: no values of options that are named like a secret."""
+    """The same for arguments that are still apart: a value may have spaces in it."""
     shown: list[str] = []
     hide = False
     for arg in argv:
-        name, equals, _value = arg.partition("=")
-        if hide:
-            shown.append("[removed]")
-        elif equals and _SECRET_NAME.fullmatch(name):
-            shown.append(f"{name}=[removed]")
-        else:
-            shown.append(arg)
-        hide = not hide and not equals and arg[:1] == "-" and bool(_SECRET_NAME.fullmatch(arg))
+        safe = _IN_ARGUMENT.sub(r"\1[removed]", _IN_URL.sub(r"\1[removed]", arg))
+        shown.append("[removed]" if hide else safe)
+        hide = not hide and _OPTION.fullmatch(arg) is not None
     return " ".join(shown)
 
 

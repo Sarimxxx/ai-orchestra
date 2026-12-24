@@ -15,6 +15,7 @@ from orchestra.application.passport import Block, Heading, Paragraph, Points, Qu
 from orchestra.checks import Check
 from orchestra.cli import main
 from orchestra.core.state import StateStore
+from orchestra.workspace import VerifyResult
 from tests.unit.test_proof import go
 from tests.unit.test_run import git, repo
 
@@ -171,6 +172,47 @@ def test_a_secret_argument_goes_as_a_whole() -> None:
     assert Check(argv, "web").public_name == (
         "tool --password [removed] --token=[removed] API_KEY=[removed] -q --token (in web)"
     )
+
+
+@pytest.mark.parametrize(
+    ("argument", "shown"),
+    [
+        ("-Dsonar.token=s3 cr3t", "-Dsonar.token=[removed]"),
+        ("--spring.datasource.password=s3cr3t", "--spring.datasource.password=[removed]"),
+        ("/p:Password=s3cr3t", "/p:Password=[removed]"),
+        ("/password:s3cr3t", "/password:[removed]"),
+        ("--token:s3cr3t", "--token:[removed]"),
+        ("--//registry.local/:_authToken=s3cr3t", "--//registry.local/:_authToken=[removed]"),
+        ("--define=api.key=s3cr3t", "--define=api.key=[removed]"),
+        ("--api_key=p@s3cr3t", "--api_key=[removed]"),
+        ("https://me:s3@cr3t@host/x", "https://me:[removed]@host/x"),
+        ("https://host/x?a=1&token=s3cr3t", "https://host/x?a=1&token=[removed]"),
+        ("tool --passphrase s3cr3t", "tool --passphrase [removed]"),
+        ("tests/test_token.py::test_x[a=b]", "tests/test_token.py::test_x[a=b]"),
+        ("--deselect=tests/test_token.py::test_x", "--deselect=tests/test_token.py::test_x"),
+        ("token or secret", "token or secret"),
+    ],
+)
+def test_names_of_secrets_in_every_spelling(argument: str, shown: str) -> None:
+    assert Check(("run", argument, "-q")).public_name == f"run {shown} -q"
+    if "s3 cr3t" not in argument:  # as text, a space ends the value
+        assert passport._Hider.of({}).command(f"run {argument} -q") == f"run {shown} -q"
+
+
+def test_notes_and_unknown_commands_show_no_password(tmp_path: Path, repo: Path) -> None:
+    red = [sys.executable, "-c", "raise SystemExit(1)", "--password", "two words"]
+    report, store = go(tmp_path, repo, "docs", commands=[red])
+    with store:
+        meta = store.meta(report.run_id or 0)
+        text = markdown(store, report.run_id)
+    assert "two words" in " ".join(report.notes), "the person at this computer sees all of it"
+    assert "two words" not in meta["evidence"] and "two words" not in text
+    assert "--password [removed]" in text
+    long = Check(("tool", "x" * 400, "--token", "abc"))
+    assert evidence.texts([f"failed: {long.name}"], [long]) == (f"failed: {long.public_name}",)
+    ran = VerifyResult(False, "", ("tool --pin 1234",), failed=("tool --pin 1234",))
+    found = evidence.Checked.of(ran, [long])
+    assert found.commands == found.failed == (evidence.UNKNOWN,)
 
 
 def test_the_commands_that_really_ran_are_shown(tmp_path: Path, repo: Path) -> None:

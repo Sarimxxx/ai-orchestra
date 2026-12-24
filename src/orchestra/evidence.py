@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from orchestra import guard
 from orchestra.checks import Check
 from orchestra.core.state import StateStore
 from orchestra.modes.review import ReviewReport
@@ -20,6 +21,7 @@ from orchestra.workspace import VerifyResult
 META_KEY = "evidence"
 #: The most items kept of one kind, and the most characters of one text.
 _MOST, _LONGEST = 50, 4000
+UNKNOWN = "(a command that was not recorded)"
 
 
 class _Part(BaseModel):
@@ -40,13 +42,14 @@ class Checked(_Part):
     flaky: tuple[str, ...] = ()
 
     @classmethod
-    def of(cls, result: VerifyResult, checks: Sequence[Check] = ()) -> Checked:
-        """``checks`` are the commands with their arguments apart, as far as they are known."""
+    def of(cls, result: VerifyResult, checks: Sequence[Check]) -> Checked:
+        """``checks`` are the commands with their arguments apart. One that is missing there
+        is not named: it could hold a password."""
         public = {check.name: check.public_name for check in checks}
         return cls(
-            commands=tuple(public.get(name, name) for name in result.commands),
+            commands=tuple(public.get(name, UNKNOWN) for name in result.commands),
             outcome=result.outcome,
-            failed=tuple(public.get(name, name) for name in result.failed),
+            failed=tuple(public.get(name, UNKNOWN) for name in result.failed),
             failures=tuple(failure.test for failure in result.failures[:_MOST]),
             failure_count=len(result.failures),
             flaky=result.flaky[:_MOST],
@@ -92,8 +95,21 @@ def of_review(review: ReviewReport | None) -> tuple[tuple[Critic, ...], tuple[Fi
     return critics, tuple(item.finding for item in review.findings[:_MOST])
 
 
-def texts(items: Sequence[str]) -> tuple[str, ...]:
-    return tuple(item[:_LONGEST] for item in items[:_MOST])
+def texts(items: Sequence[str], checks: Sequence[Check]) -> tuple[str, ...]:
+    """Notes for a person, with the commands of ``checks`` as they may leave this machine."""
+    names = {
+        form(check.name): form(check.public_name)
+        for check in checks
+        for form in (str, guard.visible)  # notes name them in both ways
+        if check.name != check.public_name
+    }
+    kept = []
+    for item in items[:_MOST]:
+        text = item
+        for name in sorted(names, key=len, reverse=True):
+            text = text.replace(name, names[name])
+        kept.append(text[:_LONGEST])
+    return tuple(kept)
 
 
 def save(store: StateStore, run_id: int, evidence: Evidence) -> None:

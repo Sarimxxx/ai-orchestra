@@ -266,6 +266,8 @@ class _Context:
     #: The verification commands found before the first edit: they always run, so an edit
     #: can add a check but not remove one.
     checks: list[Check] = field(default_factory=list)
+    #: The ones that came with an edit.
+    later_checks: list[Check] = field(default_factory=list)
     #: The user's settings for this repository.
     project: Project = field(default_factory=Project)
     #: The content (git tree) that the project's setup last ran on.
@@ -919,10 +921,11 @@ class RunEngine:
         if ctx.base_check is not None and ctx.base_check.done() and not ctx.base_check.cancelled():
             base = None if ctx.base_check.exception() else ctx.base_check.result()
         critics, findings = evidence.of_review(ctx.review)
+        known = [*ctx.checks, *ctx.later_checks, *self._setup(ctx)]
         found = evidence.Evidence(
-            before=evidence.Checked.of(base, ctx.checks) if base else None,
-            after=evidence.Checked.of(ctx.verification, ctx.checks) if ctx.verification else None,
-            original=evidence.Checked.of(ctx.original, ctx.checks) if ctx.original else None,
+            before=evidence.Checked.of(base, known) if base else None,
+            after=evidence.Checked.of(ctx.verification, known) if ctx.verification else None,
+            original=evidence.Checked.of(ctx.original, known) if ctx.original else None,
             changed_tests=ctx.changed_tests,
             leans_on=ctx.leans_on,
             failed_before=ctx.failed_before,
@@ -932,8 +935,8 @@ class RunEngine:
             and ctx.committed_tree in (None, ctx.reviewed_tree),
             findings=findings,
             unseen=ctx.review.unseen if ctx.review else (),
-            notes=evidence.texts(report.notes),
-            risks=evidence.texts(report.risks) if report.held else (),
+            notes=evidence.texts(report.notes, known),
+            risks=evidence.texts(report.risks, known) if report.held else (),
         )
         evidence.save(self.store, ctx.run_id, found)
 
@@ -1463,7 +1466,9 @@ class RunEngine:
         """Run the verification commands and note which content they are evidence for."""
         workdir, repo = workspace.path, workspace.repo
         found = await self._commands(workdir, repo)
-        commands = [*ctx.checks, *(command for command in found if command not in ctx.checks)]
+        later = [command for command in found if command not in ctx.checks]
+        ctx.later_checks += [command for command in later if command not in ctx.later_checks]
+        commands = [*ctx.checks, *later]
         hidden: list[str] = []  # what the commit will not have
         # the reproduction alone: a red suite would hide whether it fails
         only = ctx.lock.files if ctx.lock is not None and kind == "expect-fail" else ()

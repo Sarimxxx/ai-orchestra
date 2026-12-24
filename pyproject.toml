@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "ai-orchestra contributors" }]
 keywords = ["ai", "agents", "orchestrator", "claude-code", "codex", "antigravity", "cli"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows :: Windows 11",

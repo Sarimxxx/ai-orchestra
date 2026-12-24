@@ -2,19 +2,24 @@
 #
 #   irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 #
-# or, after reading it:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Ref v0.2.0] [-NoApp]
+# or, after reading it:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Ref v1.0.0] [-NoApp] [-Uv]
 #
-# What it does: checks Python 3.11+ and git, installs ai-orchestra for the current user
-# with pip, puts pip's user Scripts folder on the user PATH (only if it is missing) and
-# tells you which agent CLIs it found. Unless -NoApp is given it also installs the window
-# (pywebview) and adds "ai-orchestra" shortcuts to the desktop and the Start menu.
+# What it does: checks git and Python 3.11+, installs ai-orchestra (with its MCP server) for
+# the current user with pip, puts the folder of the 'orchestra' command on the user PATH (only
+# if it is missing) and tells you which agent CLIs it found. Unless -NoApp is given it also
+# installs the window (pywebview) and adds "ai-orchestra" shortcuts to the desktop and the
+# Start menu. Without Python 3.11+, or with -Uv, it uses uv instead of pip: uv keeps a Python
+# of its own for ai-orchestra. If uv is missing too, its official installer is run
+# (https://astral.sh/uv/install.ps1).
 # It needs no admin rights and reads no credentials.
 # Keep this file ASCII: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 
 param(
-    [string]$Ref = "v0.2.0",
+    [string]$Ref = "v1.0.0",
     # Skip the window: no pywebview, no shortcuts.
-    [switch]$NoApp
+    [switch]$NoApp,
+    # Install with uv and its own Python, even if Python is there.
+    [switch]$Uv
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,14 +51,26 @@ function Find-Python {
     return $null
 }
 
-Write-Step "Checking Python 3.11+"
-$py = Find-Python
-if (-not $py) {
-    Stop-Install "Python 3.11 or newer was not found. Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), open a new PowerShell window and run this again."
+function Find-Uv {
+    $found = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.Source }
+    $own = Join-Path $env:USERPROFILE ".local\bin\uv.exe"
+    if (Test-Path $own) { return $own }
+    return $null
 }
-$pyExe = $py[0]
-$pyArgs = @($py | Select-Object -Skip 1)
-Write-Ok ((& $pyExe @pyArgs --version) -join " ")
+
+$py = $null
+if (-not $Uv) {
+    Write-Step "Checking Python 3.11+"
+    $py = Find-Python
+    if ($py) {
+        $pyExe = $py[0]
+        $pyArgs = @($py | Select-Object -Skip 1)
+        Write-Ok ((& $pyExe @pyArgs --version) -join " ")
+    } else {
+        Write-Note "not found; uv will bring a Python only for ai-orchestra"
+    }
+}
 
 Write-Step "Checking git"
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -62,16 +79,34 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 Write-Ok ((git --version) -join " ")
 
 Write-Step "Installing ai-orchestra ($Ref) for the current user"
-# -P (3.11+): never import modules from the current folder. Not -I: pip must still
-# see the user site to upgrade an existing install cleanly.
-$package = "git+$Repo@$Ref"
-if (-not $NoApp) { $package = "ai-orchestra[app] @ git+$Repo@$Ref" }
-& $pyExe @pyArgs -P -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location $package
-if ($LASTEXITCODE -ne 0) { Stop-Install "pip failed; the lines above say why." }
+$extras = "app,mcp"
+if ($NoApp) { $extras = "mcp" }
+$package = "ai-orchestra[$extras] @ git+$Repo@$Ref"
+if ($py) {
+    # -P (3.11+): never import modules from the current folder. Not -I: pip must still
+    # see the user site to upgrade an existing install cleanly.
+    & $pyExe @pyArgs -P -m pip install --user --upgrade --disable-pip-version-check --no-warn-script-location $package
+    if ($LASTEXITCODE -ne 0) { Stop-Install "pip failed; the lines above say why." }
+} else {
+    $uvExe = Find-Uv
+    if (-not $uvExe) {
+        Write-Note "uv was not found; running its official installer (https://astral.sh/uv/install.ps1)"
+        & powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex"
+        $uvExe = Find-Uv
+        if (-not $uvExe) { Stop-Install "uv could not be installed. Install Python 3.11+ from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), open a new PowerShell window and run this again." }
+    }
+    # pytest: a project without a .venv of its own is checked with this Python.
+    & $uvExe tool install --force --python 3.13 --with pytest $package
+    if ($LASTEXITCODE -ne 0) { Stop-Install "uv failed; the lines above say why." }
+}
 Write-Ok "installed"
 
 Write-Step "Making the 'orchestra' command available"
-$scripts = (& $pyExe @pyArgs -I -c "import os, sysconfig; print(sysconfig.get_path('scripts', os.name + '_user'))").Trim()
+if ($py) {
+    $scripts = (& $pyExe @pyArgs -I -c "import os, sysconfig; print(sysconfig.get_path('scripts', os.name + '_user'))").Trim()
+} else {
+    $scripts = ((& $uvExe tool dir --bin) -join "").Trim()
+}
 if (-not [System.IO.Path]::IsPathRooted($scripts) -or -not $scripts.StartsWith($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase)) {
     Stop-Install "unexpected Scripts folder '$scripts'; PATH was not changed."
 }
@@ -138,4 +173,4 @@ Write-Host "    orchestra doctor        # checks binaries and logins, spends no 
 Write-Host "    orchestra status        # quota left in each subscription"
 Write-Host "    orchestra ask --tier quick `"Explain this repository in one paragraph`""
 if ((-not $NoApp) -and (Test-Path $app)) { Write-Host "    orchestra app           # the window (also on your desktop and in Start)" }
-Write-Host "If 'orchestra' is still not found, 'python -m orchestra ...' always works."
+if ($py) { Write-Host "If 'orchestra' is still not found, 'python -m orchestra ...' always works." }

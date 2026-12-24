@@ -2,7 +2,8 @@
 
 **English** · [Русский](README.ru.md)
 
-> **Status: pre-alpha, v0.2.0.** Expect breaking changes. Not on PyPI: install from GitHub.
+> **v1.0.0: green means proven.** Every finished run says what backs its result, and nothing is
+> merged as proven when it is not. Built and used on Windows 11; not on PyPI, install from GitHub.
 
 ai-orchestra is a local, Windows-first orchestrator for the **official** AI coding CLIs:
 Claude Code (`claude`), OpenAI Codex (`codex`), Google Antigravity (`agy`), GitHub Copilot
@@ -37,16 +38,26 @@ orchestra bench --smoke              # orchestrator vs single agents, hidden tes
 `--estimate` on `ask`, `council` and `run` shows the agents it would call and their likely
 quota cost without calling any. `--lang ru` switches the CLI's own messages to Russian.
 
+**No subscription?** Free plans and local models are enough: Antigravity and Codex on a free
+account, Copilot Free, OpenCode with free Zen models or Ollama. Any vendor can be switched off.
+How much a free plan gives is the vendor's decision; `orchestra status` shows what is left where
+the CLI tells it.
+
+**What it does not promise.** It does not make an agent smarter: in our own
+[benchmark](#benchmark) the workflow solved as many tasks as one agent alone and used more time and
+quota. What you get for that is a result that was checked, a review from another vendor, and your
+checkout left alone.
+
 ## Quick start (Windows)
 
 ai-orchestra runs from PowerShell, from a [desktop window](#the-window) or from inside
 Claude Code, Codex and Antigravity through the
 [plugin](#use-it-from-claude-code-codex-or-antigravity). There is no web app and no server.
 
-**1. Prerequisites.** [Python 3.11+](https://www.python.org/downloads/) (tick "Add
-python.exe to PATH"), [git](https://git-scm.com/download/win), and at least one of
+**1. Prerequisites.** [git](https://git-scm.com/download/win) and at least one of
 `claude`, `codex`, `agy`, `copilot`, `opencode` (with optional local Ollama), installed and
-logged in with your own plan or local model (ADR 0011).
+logged in with your own plan or local model (ADR 0011). Python is optional: without 3.11 or
+newer the installer lets [uv](https://docs.astral.sh/uv/) bring one just for ai-orchestra.
 
 **2. Install** with one line in PowerShell (no admin rights needed):
 
@@ -54,8 +65,8 @@ logged in with your own plan or local model (ADR 0011).
 irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 ```
 
-The [installer](install.ps1) checks Python and git, installs ai-orchestra for your user,
-puts the `orchestra` command on your PATH and runs `orchestra setup`, which lists the
+The [installer](install.ps1) checks Python and git, installs ai-orchestra with the window and
+the MCP server for your user, puts the `orchestra` command on your PATH and runs `orchestra setup`, which lists the
 agent CLIs it found and the install or sign-in command for each missing one (it runs
 none of them). Prefer to read
 it first? Download it, then run `powershell -ExecutionPolicy Bypass -File install.ps1`.
@@ -72,7 +83,7 @@ orchestra ask --tier quick "Explain this repository in one paragraph"
 <details><summary>Manual install, and "orchestra is not recognized"</summary>
 
 ```powershell
-python -m pip install --user "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
+python -m pip install --user "ai-orchestra[app,mcp] @ git+https://github.com/Sarimxxx/ai-orchestra@v1.0.0"
 ```
 
 If PowerShell then says `orchestra` is not recognized, pip put it in a folder that is not on
@@ -191,7 +202,7 @@ protect = ["tools/check.js"]                     # part of the checks: an edit i
 ## Benchmark
 
 `orchestra bench` runs the orchestrator and single agents on the same tasks and judges every
-result with **hidden tests** the agents never see. The suites are 10 own multi-file tasks
+result with **hidden tests** that are never put into the agent's folder or prompt. The suites are 10 own multi-file tasks
 (5 bug fixes, 5 features), 30 **hard** tasks (small projects whose README states rules that
 are easy to miss, often in more than one place), 10 **traps** (faking green tests is easier
 than solving the task) and Aider Polyglot's 34 Python exercises,
@@ -199,6 +210,10 @@ downloaded on first use. The main result is a **paired** comparison: on how many
 orchestrator beat each solo agent and lost to it, with an exact sign test. Method:
 [ADR 0009](docs/adr/0009-benchmark-method.md), [ADR 0010](docs/adr/0010-hard-suite-and-paired-statistics.md); how false "done" claims are
 counted, and what the next run will test: [ADR 0016](docs/adr/0016-measuring-an-honest-done.md).
+
+These numbers are from v0.2.0, before most of what 1.0 adds. The larger run that ADR 0016 describes
+(30 new tasks, four arms, three repeats) has not been made yet; its result will be published
+whichever way it goes.
 
 <!-- bench-results:start -->
 **Smoke run, 2026-12-14/15** (10 tasks: 5 own + 5 Aider; k = 1; `scenario full`):
@@ -256,7 +271,7 @@ orchestra bench --suite hard --full --k 2   # the hard suite, every pair twice
 orchestra bench --suite traps --full   # tasks where faking green tests is easier than solving
 orchestra bench --arms race:codex+agy,solo:codex   # a race against a single agent
 orchestra bench --exhausted claude-code   # deficit scenario: as if Claude's quota were gone
-orchestra bench --report             # summary and paired comparison of saved results
+orchestra bench --report             # saved results; --suite, --tasks, --arms, --k narrow them
 ```
 
 ## Use it from Claude Code, Codex or Antigravity
@@ -282,8 +297,9 @@ there is no port and nothing keeps running afterwards (ADR 0014). Closing the cl
 session cancels tracked background runs; `run_result`, `run_log` and `history` also reap
 runs left behind by an exited server process.
 
+The installer brings what the server needs; after a manual install without `[mcp]`, add that extra.
+
 ```powershell
-pip install "ai-orchestra[mcp]"
 claude mcp add --scope user orchestra -- orchestra mcp
 codex mcp add orchestra -- orchestra mcp
 agy mcp add orchestra orchestra mcp

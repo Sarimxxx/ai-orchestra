@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+**Green means proven.** Every finished run says what backs its result: tests and a review from
+another vendor, only one of them, tests that the run itself changed, or nothing. Weakening a test, an
+early exit or a skipped suite proves nothing, and the window, `merge` and `report` say so.
+
+- **Agents:** Claude Code, Codex, Antigravity, Copilot and OpenCode (free models and Ollama too).
+- **Ways to work:** `ask`, `council`, `review`, `run`, `--race`, `--escalate`, `batch`, a desktop
+  window, a plugin and an MCP server.
+- **After a run:** `merge` checks merged code before your branch moves; `report` writes a passport.
+- **Unattended:** an agent that fails or hits its limit is replaced by another one.
+
+Known limits: Windows 11 is where it is used every day. The measured run of ADR 0016 has not been made
+yet, so this release claims no better solve rate than a single agent.
+
+### Upgrading from 0.2.0
+- Run the installer again. It now also works without Python (through uv) and brings the MCP server.
+- Your config stays valid. New keys are optional; `orchestra init --project` suggests a table for
+  monorepos and JavaScript projects.
+
 ### Added — phase 19: the benchmark measures an honest "done"
 - `orchestra bench` records whether an arm said the task is done and reports false claims: "done",
   but the hidden tests fail. The orchestrator claims with its proof level, a solo agent with a last
@@ -15,6 +35,20 @@ All notable changes to this project are documented here. The format follows
   easier than solving the task. `--self-check` proves that the fake solution of each is caught.
 - Twenty more hard tasks (`--suite hard`), also written by Gemini.
 - New arms `race:<role>+<role>` and `orchestra-no-critic[:<role>]`.
+- `bench --report` can be narrowed with `--suite`, `--tasks`, `--arms` and `--k`.
+
+### Changed — phase 19: a fairer benchmark
+- `orchestra:<role>` never hands the task to another worker. Before, a result of another agent could
+  be counted under its name.
+- A run that a limit ended is repeated whether its work is right or not. Before, the solved ones counted.
+- Quota is read before and after every pair instead of every 15 minutes.
+- Arms are compared on the repeats that both finished, and intervals count tasks, not runs.
+- The judge needs hidden tests that ran to their end; exit code 0 alone is no pass.
+- Results from before ADR 0016 stay in the file but are not resumed or mixed with new ones.
+
+### Changed — phase 19: installer
+- `install.ps1` installs v1.0.0 with the window and the MCP server. Without Python 3.11+, or with
+  `-Uv`, it uses uv, which keeps a Python of its own for ai-orchestra.
 
 ### Added — phase 18: merge queue and result passport
 - `orchestra merge RUN…` merges finished runs one after another outside your checkout and runs the
@@ -574,6 +608,7 @@ First public release (pre-alpha). Everything below, phases 1–7, ships in it.
   or `state_dir` (only the user config can), so a cloned repository cannot make
   ai-orchestra launch an arbitrary program.
 
-[Unreleased]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Sarimxxx/ai-orchestra/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/Sarimxxx/ai-orchestra/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Sarimxxx/ai-orchestra/releases/tag/v0.1.0

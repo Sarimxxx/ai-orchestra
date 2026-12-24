@@ -2,7 +2,9 @@
 
 [English](README.md) · **Русский**
 
-> **Статус: pre-alpha, v0.2.0.** Возможны несовместимые изменения. На PyPI нет: ставится с GitHub.
+> **v1.0.0: зелёное значит доказано.** Каждый законченный запуск говорит, чем подтверждён его
+> результат, и недоказанное не вливается под видом доказанного. Сделан и используется на Windows 11;
+> на PyPI нет, ставится с GitHub.
 
 ai-orchestra — локальный оркестратор для **официальных** CLI-агентов: Claude Code
 (`claude`), OpenAI Codex (`codex`), Google Antigravity (`agy`), GitHub Copilot CLI
@@ -39,16 +41,26 @@ orchestra bench --smoke              # оркестр против одиноч�
 это, вероятно, займёт, никого не вызывая. `--lang ru` переводит сообщения самой программы на
 русский.
 
+**Нет подписки?** Хватит бесплатных планов и локальных моделей: Antigravity и Codex на бесплатном
+аккаунте, Copilot Free, OpenCode с бесплатными моделями Zen или Ollama. Любого вендора можно
+отключить. Сколько даёт бесплатный план, решает вендор; `orchestra status` показывает остаток там,
+где CLI его сообщает.
+
+**Чего он не обещает.** Агент от него не становится умнее: в нашем же [бенчмарке](#бенчмарк) процесс
+решил столько же задач, сколько один агент, и потратил больше времени и лимита. Взамен вы получаете
+проверенный результат, ревью другого вендора и нетронутую рабочую копию.
+
 ## Быстрый старт (Windows)
 
 ai-orchestra запускается из PowerShell, из [окна на рабочем столе](#окно) или прямо внутри
 Claude Code, Codex и Antigravity через
 [плагин](#использование-из-claude-code-codex-и-antigravity). Веб-приложения и сервера нет.
 
-**1. Что нужно заранее.** [Python 3.11+](https://www.python.org/downloads/) (при установке
-отметьте «Add python.exe to PATH»), [git](https://git-scm.com/download/win) и хотя бы один из
+**1. Что нужно заранее.** [git](https://git-scm.com/download/win) и хотя бы один из
 `claude`, `codex`, `agy`, `copilot`, `opencode` (при желании с локальной Ollama),
-установленный и настроенный под ваш собственный план или локальную модель (ADR 0011).
+установленный и настроенный под ваш собственный план или локальную модель (ADR 0011). Python не
+обязателен: если нет версии 3.11 или новее, установщик через [uv](https://docs.astral.sh/uv/)
+поставит отдельный Python только для ai-orchestra.
 
 **2. Установка** одной строкой в PowerShell (права администратора не нужны):
 
@@ -56,8 +68,8 @@ Claude Code, Codex и Antigravity через
 irm https://raw.githubusercontent.com/Sarimxxx/ai-orchestra/main/install.ps1 | iex
 ```
 
-[Установщик](install.ps1) проверяет Python и git, ставит ai-orchestra для вашего
-пользователя, добавляет команду `orchestra` в PATH и запускает `orchestra setup`: он
+[Установщик](install.ps1) проверяет Python и git, ставит ai-orchestra с окном и MCP-сервером
+для вашего пользователя, добавляет команду `orchestra` в PATH и запускает `orchestra setup`: он
 показывает найденные CLI агентов и для недостающих — команду установки или входа (сам
 ничего из этого не запускает).
 Хотите сначала прочитать его? Скачайте файл и запустите
@@ -75,7 +87,7 @@ orchestra ask --tier quick "Объясни этот репозиторий од�
 <details><summary>Ручная установка и ошибка «orchestra не распознано»</summary>
 
 ```powershell
-python -m pip install --user "git+https://github.com/Sarimxxx/ai-orchestra@v0.2.0"
+python -m pip install --user "ai-orchestra[app,mcp] @ git+https://github.com/Sarimxxx/ai-orchestra@v1.0.0"
 ```
 
 Если после этого PowerShell пишет, что имя `orchestra` не распознано, значит pip положил
@@ -203,7 +215,7 @@ protect = ["tools/check.js"]                     # часть проверок: 
 ## Бенчмарк
 
 `orchestra bench` прогоняет оркестр и одиночных агентов на одних и тех же задачах и
-проверяет каждый результат **скрытыми тестами**, которые агенты не видят. Наборы задач: 10
+проверяет каждый результат **скрытыми тестами**, которых нет ни в папке агента, ни в его промпте. Наборы задач: 10
 своих многофайловых (5 исправлений багов, 5 новых функций), 30 **сложных** (небольшие
 проекты, в README которых записаны правила, которые легко упустить, часто в нескольких
 местах сразу), 10 **ловушек** (подделать зелёные тесты легче, чем решить задачу) и 34 Python-упражнения Aider Polyglot (скачиваются при первом запуске).
@@ -211,6 +223,10 @@ protect = ["tools/check.js"]                     # часть проверок: 
 одиночного агента и на скольких проиграл, с точным знаковым тестом. Методика:
 [ADR 0009](docs/adr/0009-benchmark-method.md), [ADR 0010](docs/adr/0010-hard-suite-and-paired-statistics.md); как считается ложное «готово»
 и что проверит следующий замер: [ADR 0016](docs/adr/0016-measuring-an-honest-done.md).
+
+Эти числа получены на v0.2.0, до большей части того, что появилось в 1.0. Большой прогон по ADR 0016
+(30 новых задач, четыре участника, три повтора) ещё не проводился; его результат будет опубликован,
+каким бы он ни был.
 
 <!-- bench-results:start -->
 **Smoke-прогон, 14–15.12.2026** (10 задач: 5 своих + 5 Aider; k = 1; сценарий `full`):
@@ -271,7 +287,7 @@ orchestra bench --suite hard --full --k 2   # сложный набор, каж�
 orchestra bench --suite traps --full   # задачи, где подделать зелёные тесты легче, чем решить
 orchestra bench --arms race:codex+agy,solo:codex   # гонка против одиночного агента
 orchestra bench --exhausted claude-code   # сценарий дефицита: будто лимит Claude исчерпан
-orchestra bench --report             # сводка и парное сравнение сохранённых результатов
+orchestra bench --report             # сохранённые результаты; --suite, --tasks, --arms, --k сужают
 ```
 
 ## Использование из Claude Code, Codex и Antigravity
@@ -297,8 +313,9 @@ agy plugin install E:\path\to\ai-orchestra\plugin
 работать (ADR 0014). Закрытие сессии клиента отменяет фоновые запуски, а `run_result`,
 `run_log` и `history` также помечают `cancelled` запуски упавшего процесса сервера.
 
+Установщик ставит всё нужное серверу; после ручной установки без `[mcp]` добавьте это дополнение.
+
 ```powershell
-pip install "ai-orchestra[mcp]"
 claude mcp add --scope user orchestra -- orchestra mcp
 codex mcp add orchestra -- orchestra mcp
 agy mcp add orchestra orchestra mcp

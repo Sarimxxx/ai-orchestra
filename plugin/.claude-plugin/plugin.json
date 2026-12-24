@@ -1,6 +1,6 @@
 {
   "name": "orchestra",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Hand tasks, councils, reviews and verify-first runs to your configured coding-agent CLIs on your own logins (paid or free plans, local models, or keys inside the CLI), through the local `orchestra` CLI.",
   "author": {
     "name": "Sarimxxx"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -156,13 +157,13 @@ async def patch_lines(path: Path, base: str) -> int:
 #: Imports the real pytest before any of the agent's files are importable, then puts the
 #: work *behind* the standard library and site-packages: a planted ``pytest.py``,
 #: ``_pytest/`` or stdlib-named module cannot replace the judge. What pytest counted goes to a
-#: file at the very end: work that exits early, with whatever code, leaves none.
+#: file at the very end: work that exits early, with whatever code, leaves none. The file has a
+#: random name that is in no global and not in ``sys.argv``. The tests and the work still share a
+#: process, so code written to attack exactly this could find it (as in ``pytest_run.py``).
 _JUDGE = """
 import json
 import sys
 import pytest
-work, out = sys.argv[1:3]
-sys.path += [work + "/src", work]
 
 class Count:
     passed = failed = 0
@@ -172,11 +173,17 @@ class Count:
         self.failed += report.failed
         self.passed += report.passed and report.when == "call"
 
-count = Count()
-code = int(pytest.main(sys.argv[3:], plugins=[count]))
-with open(out, "w", encoding="utf-8") as file:
-    json.dump([code, count.passed, count.failed], file)
-sys.exit(code)
+def judge():
+    work, out, *options = sys.argv[1:]
+    del sys.argv[1:]
+    sys.path.extend([work + "/src", work])
+    count = Count()
+    code = int(pytest.main(options, plugins=[count]))
+    with open(out, "w", encoding="utf-8") as file:
+        json.dump([code, count.passed, count.failed], file)
+    return code
+
+sys.exit(judge())
 """
 
 
@@ -199,7 +206,7 @@ async def judge(task: BenchTask, path: Path, *, timeout_s: float = 300.0) -> tup
     with tempfile.TemporaryDirectory(prefix="orchestra-judge-") as tmp:
         hidden = Path(tmp) / HIDDEN_DIR
         write_tree(task.hidden, hidden)
-        counted = Path(tmp) / "counted.json"
+        counted = Path(tmp) / f"{secrets.token_hex(16)}.json"
         ini = Path(tmp) / "pytest.ini"
         ini.write_text("[pytest]\n", encoding="utf-8")
         command = [

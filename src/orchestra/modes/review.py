@@ -12,16 +12,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestra.core.env import build_child_env
-from orchestra.core.errors import OrchestraError
+from orchestra.core.errors import DiffTooLargeError, OrchestraError
 from orchestra.core.models import ProviderName
-from orchestra.core.process import ProcessSpec, run_process
-from orchestra.core.resolve import resolve_executable
+from orchestra.diffs import condense
 from orchestra.modes.common import Recorder, checked, no_record, run_role
 from orchestra.prompts import compose, data_block
 from orchestra.providers import Provider, TaskRequest, TaskResult
 from orchestra.roles import RoleSpec, ensure_independent_critic
 from orchestra.schemas import SEVERITY_RANK, Finding, Review, strict_json_schema
+from orchestra.workspace import uncommitted_diff, user_diff
 
 MAX_DIFF_CHARS = 400_000
 _GIT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,199}$")
@@ -55,6 +54,8 @@ class MergedFinding:
 class ReviewReport:
     outcomes: tuple[CriticOutcome, ...]
     findings: tuple[MergedFinding, ...]
+    #: Long lock files: the critics saw only their numbers (:func:`orchestra.diffs.condense`).
+    unseen: tuple[str, ...] = ()
 
     def worst_rank(self) -> int | None:
         ranks = [SEVERITY_RANK[item.finding.severity] for item in self.findings]
@@ -66,26 +67,22 @@ class ReviewReport:
 
 
 async def git_diff(cwd: Path, *, base: str | None = None, staged: bool = False) -> str:
-    args = ["diff", "--no-color", "--no-ext-diff"]
+    """What to review: the uncommitted changes with new files, only the ``staged`` ones, or
+    the commits since ``base``."""
     if staged:
-        args.append("--cached")
-    elif base is not None:
-        if not _GIT_REF.fullmatch(base):
-            raise OrchestraError(f"invalid git ref {base!r}")
-        args.append(f"{base}...HEAD")
-    else:
-        args.append("HEAD")
-    git = resolve_executable("git")
-    result = await run_process(
-        ProcessSpec(argv=git.argv(*args), env=build_child_env(), cwd=cwd, timeout_s=60)
-    )
-    if not result.ok:
-        raise OrchestraError(f"git diff failed: {result.stderr_text.strip()}")
-    return result.stdout_text
+        return await user_diff(cwd, "--cached")
+    if base is None:
+        return await uncommitted_diff(cwd)
+    if not _GIT_REF.fullmatch(base):
+        raise OrchestraError(f"invalid git ref {base!r}")
+    return await user_diff(cwd, f"{base}...HEAD")
 
 
-def build_prompt(diff: str, spec: str | None, test_log: str | None) -> str:
-    blocks = []
+def build_prompt(
+    diff: str, spec: str | None, test_log: str | None, concern: str | None = None
+) -> str:
+    """``concern`` is a question of the engine to the critic, before the data."""
+    blocks = [concern] if concern else []
     if spec:
         blocks.append(data_block("SPEC", spec))
     blocks.append(data_block("DIFF", diff))
@@ -102,13 +99,15 @@ async def run_review(
     *,
     spec: str | None = None,
     test_log: str | None = None,
+    concern: str | None = None,
     author_vendor: str | None = None,
     record: Recorder = no_record,
 ) -> ReviewReport:
     if not diff.strip():
         raise OrchestraError("the diff is empty; nothing to review")
+    diff, unseen = condense(diff)
     if len(diff) > MAX_DIFF_CHARS:
-        raise OrchestraError(
+        raise DiffTooLargeError(
             f"the diff has {len(diff):,} characters (limit {MAX_DIFF_CHARS:,}); "
             "review a narrower range instead of truncating it"
         )
@@ -116,7 +115,7 @@ async def run_review(
         raise OrchestraError("at least one critic is required")
     for critic in critics:
         ensure_independent_critic(critic, author_vendor)
-    prompt = build_prompt(diff, spec, test_log)
+    prompt = build_prompt(diff, spec, test_log, concern)
     schema = strict_json_schema(Review)
 
     async def one(critic: RoleSpec) -> CriticOutcome:
@@ -128,7 +127,7 @@ async def run_review(
         return CriticOutcome(critic, result, review)
 
     outcomes = tuple(await asyncio.gather(*(one(critic) for critic in critics)))
-    return ReviewReport(outcomes, merge_findings(outcomes))
+    return ReviewReport(outcomes, merge_findings(outcomes), tuple(unseen))
 
 
 def merge_findings(outcomes: Sequence[CriticOutcome]) -> tuple[MergedFinding, ...]:

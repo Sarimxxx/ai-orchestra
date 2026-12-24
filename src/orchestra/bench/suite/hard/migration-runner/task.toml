@@ -1,0 +1,8 @@
+title = "Migration runner lacks rollback safety, dirty state, and canonical checksums"
+mode = "auto"
+prompt = """
+The `migrun` migration runner currently applies migrations sequentially and hashes
+raw SQL strings without handling line endings, comments, rollbacks, or partial
+failures. Upgrade `migrun` so verification, transactional rollback, dirty-state
+blocking, out-of-order checks, and down migrations match README.md.
+"""

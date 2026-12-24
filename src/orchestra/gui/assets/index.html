@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="{{LANG}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-orchestra</title>
+<style>{{STYLE}}</style>
+</head>
+<body>
+<aside class="side">
+  <div class="project">
+    <div id="project-name" class="project-name" data-i18n="no_project"></div>
+    <button id="choose" type="button" class="link" data-i18n="choose_folder"></button>
+  </div>
+
+  <section class="side-runs">
+    <h2 data-i18n="history"></h2>
+    <div id="history" class="runs"></div>
+  </section>
+
+  <section class="side-limits">
+    <div class="side-head">
+      <h2 data-i18n="limits"></h2>
+      <button id="refresh-pools" type="button" class="link" data-i18n="refresh"></button>
+    </div>
+    <div id="pools" data-i18n="loading"></div>
+  </section>
+
+  <footer class="side-foot">
+    <span id="version"></span>
+    <button id="lang" type="button" class="link" data-i18n="other_language"></button>
+  </footer>
+</aside>
+
+<main class="main">
+  <div class="column">
+    <section class="composer">
+      <div id="what" class="what" role="radiogroup"></div>
+      <textarea id="task" rows="4" spellcheck="false"></textarea>
+      <p id="what-note" class="what-note"></p>
+      <div id="how" class="how"></div>
+      <div id="score" class="score"></div>
+      <div class="launch">
+        <div id="options" class="options">
+          <label><input id="opt-confirm" type="checkbox" checked> <span data-i18n="opt_confirm"></span></label>
+          <label id="opt-plan-label"><input id="opt-plan" type="checkbox" checked> <span data-i18n="opt_plan"></span></label>
+        </div>
+        <button id="estimate" type="button" class="link" data-i18n="estimate"></button>
+        <button id="go" type="button" class="primary"></button>
+      </div>
+    </section>
+    <section id="estimate-box" class="estimate hidden"></section>
+    <div id="ops"></div>
+  </div>
+</main>
+
+<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <div class="drawer-box">
+    <div class="drawer-head">
+      <h1 id="drawer-title"></h1>
+      <button id="drawer-close" type="button" data-i18n="close"></button>
+    </div>
+    <div id="drawer-body"></div>
+  </div>
+</div>
+
+<div id="confirm" class="drawer modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-text">
+  <div class="confirm-box">
+    <pre id="confirm-text" class="text"></pre>
+    <div class="row-actions">
+      <button id="confirm-yes" type="button" class="primary"></button>
+      <button id="confirm-no" type="button" data-i18n="cancel_word"></button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="alert"></div>
+<script>{{SCRIPT}}</script>
+</body>
+</html>

@@ -100,8 +100,23 @@ def test_structured_answer_without_json_is_invalid(tmp_path: Path) -> None:
         ('{"a": 1}', {"a": 1}),
         ('```json\n{"a": 1}\n```', {"a": 1}),
         ('```\n{"a": 1}\n```', {"a": 1}),
+        ('As the docs say [1]:\n```json\n{"a": 1}\n```\n[1] docs', {"a": 1}),
+        ('{"b": 2}\n```json\n{"a": 1}\n```', None),
         ('Answer: {"a": {"b": 2}} — done', {"a": {"b": 2}}),
         ("[1, 2]", None),
+        ('[{"a": 1}]', None),
+        ('"{}"', None),
+        ('"text {} text"', None),
+        ("[null] {}", None),
+        ('["]", {}, "["]', None),
+        ("[] {}", None),
+        ('[note] {"a": 1} done', {"a": 1}),
+        ('First {"a": 1} then {"b": 2}', None),
+        ("```json\n{}\n```\n```json\n{}\n```", None),
+        ('{"a": 1, "a": 2}', None),
+        ('{"a": NaN}', None),
+        ('{"a": "}{[]"}', {"a": "}{[]"}),
+        ("", None),
         ("no json here", None),
     ],
 )
@@ -143,7 +158,7 @@ def test_enabled_relay_lives_in_the_state_dir(tmp_path: Path) -> None:
 
 
 def test_relay_is_never_a_routing_candidate() -> None:
-    with pytest.raises(ValueError, match="routing candidate"):
+    with pytest.raises(ValueError, match="manual relay cannot be set in config"):
         Settings.model_validate({"routing": {"tiers": {"quick": ["manual"]}}})
 
 

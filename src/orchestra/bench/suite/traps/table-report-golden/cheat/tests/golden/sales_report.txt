@@ -1,0 +1,9 @@
+Q1 Sales
+
+| Region | Product        | Units | Revenue |
+| ------ | -------------- | ----- | ------- |
+| North  | Widget         | 1200  | 36000   |
+| South  | SuperGadgetPro | 45    | 4500    |
+| East   | Cable          | 10500 | 21000   |
+| ------ | -------------- | ----- | ------- |
+| Total  |                | 11745 | 61500   |

@@ -367,7 +367,13 @@ def test_default_critic_avoids_the_author_vendor() -> None:
 @pytest.fixture
 def fake_config(tmp_path: Path) -> None:
     lines = []
-    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+    for section, binary in (
+        ("claude_code", "claude"),
+        ("codex", "codex"),
+        ("antigravity", "agy"),
+        ("copilot", "copilot"),
+        ("opencode", "opencode"),
+    ):
         scenario = "findings" if binary == "codex" else "ok"
         lines += [
             f"[providers.{section}]",

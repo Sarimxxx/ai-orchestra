@@ -1,0 +1,7 @@
+title = "Shortest path fails on negative edge weights and cycles"
+mode = "fix"
+prompt = """
+`pathfind.shortest_path` returns wrong distances when a graph contains negative edge
+weights and never detects negative-weight cycles. Fix the shortest-path implementation
+to satisfy README.md.
+"""

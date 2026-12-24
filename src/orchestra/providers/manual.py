@@ -14,14 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from orchestra.core.config import ProviderSettings
 from orchestra.core.models import QuotaSnapshot
@@ -35,9 +33,9 @@ from orchestra.providers.base import (
     TaskRequest,
     TaskResult,
 )
+from orchestra.schemas import extract_json
 
 RELAY_MODEL = "web"
-_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.DOTALL | re.IGNORECASE)
 
 Notify = Callable[[str], None]
 
@@ -59,22 +57,6 @@ def relay_prompt(request: TaskRequest) -> str:
     )
 
 
-def extract_json(text: str) -> dict[str, Any] | None:
-    """The JSON object in a pasted reply: bare, or inside a ```json fence."""
-    candidates = [text.strip(), *(match.strip() for match in _FENCE.findall(text))]
-    start, end = text.find("{"), text.rfind("}")
-    if 0 <= start < end:
-        candidates.append(text[start : end + 1])
-    for candidate in candidates:
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            return value
-    return None
-
-
 class ManualRelay(Provider):
     """A person with a web chat, reached through two files in the relay folder."""
 
@@ -84,6 +66,7 @@ class ManualRelay(Provider):
     direct_quota = False
     probe_model = RELAY_MODEL
     human = True
+    vendor = "human"
 
     def __init__(
         self,
@@ -110,13 +93,6 @@ class ManualRelay(Provider):
 
     async def quota(self) -> list[QuotaSnapshot]:
         return []
-
-    def check_policy(self, request: TaskRequest) -> None:
-        super().check_policy(request)
-        if request.access != "read-only":
-            raise ProviderError(
-                "policy", "the manual relay only answers; it cannot edit a workspace"
-            )
 
     def build_run(self, request: TaskRequest, scratch: Path) -> tuple[list[str], bytes]:
         raise ProviderError("policy", "the manual relay launches no program")

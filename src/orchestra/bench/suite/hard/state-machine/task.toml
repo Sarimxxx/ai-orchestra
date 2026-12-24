@@ -1,0 +1,9 @@
+title = "Order state machine corrupts state on failed hooks and re-entrant triggers"
+mode = "fix"
+prompt = """
+Production incident reports show that when an order transition hook raises an exception,
+`orderflow` leaves the order in a half-updated state with mutated items and metadata.
+Users also report that internal transitions fire exit/entry hooks and that triggering
+another event from inside `on_enter` runs out of order. Fix `orderflow` to match the
+contract in README.md.
+"""

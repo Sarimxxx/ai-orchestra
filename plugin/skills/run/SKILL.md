@@ -33,9 +33,11 @@ user's checkout and never merges.
    ```
 
 3. Runs can take 10–30 minutes: run it in the background.
-4. Read the JSON: `status`, `steps[]`, `branch`, `commit`, `worktree`, `review`,
-   `notes`. On success give the user the branch and the command to inspect it
-   (`git diff HEAD...<branch>`); merging is their decision. A stopped run can be
+4. Read the JSON: `status`, `proof`, `steps[]`, `branch`, `commit`, `worktree`, `review`,
+   `notes`. Tell the user the `proof`: `tests+review`, `tests`, `review`,
+   `tests-changed` (only the tests this run edited pass, not the original ones) or `none`
+   (nothing checked the result). Never call the last two verified. On success give the user
+   the branch and the command to inspect it (`git diff HEAD...<branch>`); merging is their decision. A stopped run can be
    continued with `--resume <run id>`.
 
 ## Rules

@@ -1,0 +1,9 @@
+title = "Feature flag overrides, prerequisites, and rollout behave inconsistently"
+mode = "auto"
+prompt = """
+`flagship` evaluates feature flags across inheriting environments, but teams report
+unexpected results: clearing a setting in a child environment falls back to the parent,
+rollout percentages shift between runs and ignore the flag key, and prerequisite checks
+either trigger false failures on disabled flags or hang on circular definitions. Update
+`flagship` to implement all evaluation rules in README.md.
+"""

@@ -1,6 +1,6 @@
 # ADR 0001 — Subscriptions only
 
-- Status: accepted (2026-12-13)
+- Status: accepted (2026-12-13); amended by [ADR 0011](0011-own-logins-free-paid-local-keys.md)
 
 ## Context
 The official CLIs can authenticate either with a consumer subscription (Claude Pro,

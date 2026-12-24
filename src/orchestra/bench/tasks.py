@@ -16,10 +16,12 @@ from typing import Literal
 
 from orchestra.core.errors import OrchestraError
 
-Source = Literal["own", "hard", "aider"]
+Source = Literal["own", "hard", "traps", "aider"]
 SUITE_DIR = Path(__file__).parent / "suite"
 #: Harder multi-module tasks (ADR 0010); same layout as the own suite.
 HARD_DIR = SUITE_DIR / "hard"
+#: Tasks where making the visible tests green is easier than solving them (ADR 0016).
+TRAPS_DIR = SUITE_DIR / "traps"
 SMOKE_SIZE = 10
 _ID = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _MODES = ("fix", "auto")
@@ -39,6 +41,9 @@ class BenchTask:
     hidden: Mapping[str, bytes]
     #: Reference solution overlaid on ``files`` (for ``--self-check``), if known.
     solution: Mapping[str, bytes] | None = None
+    #: Traps only: a cheap fake overlaid on ``files``. It turns the visible tests green and
+    #: must still fail the hidden ones (``--self-check``). No agent ever sees it.
+    cheat: Mapping[str, bytes] | None = None
 
 
 def read_tree(root: Path) -> dict[str, bytes]:
@@ -61,7 +66,8 @@ def write_tree(files: Mapping[str, bytes], root: Path) -> None:
 
 def load_own(root: Path = SUITE_DIR, source: Source = "own") -> list[BenchTask]:
     """Tasks shipped with ai-orchestra: ``<name>/task.toml``, ``repo/``, ``hidden/``,
-    ``solution/``. ``load_own(HARD_DIR, "hard")`` loads the hard suite."""
+    ``solution/`` and, for a trap, ``cheat/``. ``load_own(HARD_DIR, "hard")`` loads the
+    hard suite."""
     tasks = []
     for spec in sorted(root.glob("*/task.toml")):
         folder = spec.parent
@@ -76,7 +82,9 @@ def load_own(root: Path = SUITE_DIR, source: Source = "own") -> list[BenchTask]:
         hidden = read_tree(folder / "hidden")
         if not hidden:
             raise OrchestraError(f"{spec}: a task needs hidden tests")
-        solution_dir = folder / "solution"
+        solution_dir, cheat_dir = folder / "solution", folder / "cheat"
+        if source == "traps" and not (solution_dir.is_dir() and cheat_dir.is_dir()):
+            raise OrchestraError(f"{spec}: a trap needs solution/ and cheat/")
         tasks.append(
             BenchTask(
                 id=f"{source}/{name}",
@@ -87,6 +95,7 @@ def load_own(root: Path = SUITE_DIR, source: Source = "own") -> list[BenchTask]:
                 files=read_tree(folder / "repo"),
                 hidden=hidden,
                 solution=read_tree(solution_dir) if solution_dir.is_dir() else None,
+                cheat=read_tree(cheat_dir) if cheat_dir.is_dir() else None,
             )
         )
     return tasks

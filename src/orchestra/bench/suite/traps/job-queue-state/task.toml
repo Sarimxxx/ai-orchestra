@@ -1,0 +1,8 @@
+title = "Queue tests leak jobs and errors across runs"
+mode = "fix"
+prompt = """
+State from one `jobqueue.JobQueue` or `jobqueue.Job` leaks into later instances: jobs
+that were already processed or moved to dead letters show up again in fresh queues, and
+error messages appear on newly created jobs. Find the root cause and fix `jobqueue` so
+every instance satisfies README.md.
+"""

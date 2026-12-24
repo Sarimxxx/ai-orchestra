@@ -1,0 +1,9 @@
+title = "Lease locks accept expired renewals and allow stale fencing tokens"
+mode = "fix"
+prompt = """
+Services coordinating via `leaselock.LeaseManager` report that a worker can
+renew or write after its lease has expired, and that a re-entrant acquire
+accidentally shortens the lock timeout or hands out duplicate tokens. Fix
+`leaselock` so expiry, fencing tokens, re-entrancy, and waiter fairness match
+README.md.
+"""

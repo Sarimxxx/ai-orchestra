@@ -1,0 +1,8 @@
+title = "Cart promotions ignore stacking order, caps, and return clawbacks"
+mode = "auto"
+prompt = """
+The `promocart` checkout engine currently applies discounts independently and
+refunds returned items using a naive per-line division. Upgrade `promocart` so
+that checkout, promotion exclusivity and caps, largest-remainder allocation,
+and sequential partial returns follow all rules specified in README.md.
+"""

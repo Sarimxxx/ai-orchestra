@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-orchestra"
 dynamic = ["version"]
-description = "Subscription-only orchestrator for the official Claude Code, Codex and Antigravity CLIs: quota-aware routing, verify-first execution, Windows-native."
+description = "Local orchestrator for official coding-agent CLIs (Claude Code, Codex, Antigravity, Copilot, OpenCode) on your own logins: quota-aware routing, verify-first execution, Windows-native."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "ai-orchestra contributors" }]
 keywords = ["ai", "agents", "orchestrator", "claude-code", "codex", "antigravity", "cli"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows :: Windows 11",
@@ -30,15 +30,28 @@ classifiers = [
 dependencies = ["pydantic>=2.9,<3"]
 
 [project.optional-dependencies]
+# The window (`orchestra app`); on Windows it draws with the WebView2 runtime.
+app = ["pywebview>=6.2,<7"]
+# The MCP server (`orchestra mcp`), stdio only: the official MCP Python SDK.
+mcp = ["mcp>=2.3,<3"]
 dev = [
+    # the MCP server's tests run on the real SDK, in memory
+    "mcp>=2.3,<3",
     "pytest>=8.3",
     "pytest-cov>=6.0",
+    # Parallel test runs. 3.6.1 fixed a deadlock with pytest-cov; with psutil `-n auto`
+    # counts physical cores: one worker per logical CPU was slower (142 s against 134 s).
+    "pytest-xdist[psutil]>=3.6.1",
     "ruff>=0.8",
     "mypy>=1.13",
 ]
 
 [project.scripts]
 orchestra = "orchestra.cli:main"
+
+[project.gui-scripts]
+# The window without a console (the target of the shortcuts install.ps1 creates).
+orchestra-app = "orchestra.gui.window:main"
 
 [tool.hatch.version]
 path = "src/orchestra/__init__.py"
@@ -68,6 +81,7 @@ select = [
 # TC (type-checking-only imports) is off on purpose: pydantic resolves annotations at runtime.
 ignore = [
     "TRY003",   # long exception messages are deliberate: they are the user's diagnostics
+    "RET505",   # mypy skips the other branch of a platform check, but not what follows a return
     "PLR2004",  # magic values are fine in protocol constants
     "PLR0913",  # dataclass-like constructors legitimately take many arguments
     "S603",     # subprocess calls are validated by core.process.validate_argv
@@ -79,6 +93,8 @@ ignore = [
     "S101", "S108", "S603", "S607", "PLR2004", "PLR0911", "PLR0912", "PT018",
     "ARG001", "PLC0415", "S311",
 ]
+# the Russian message catalog is Cyrillic on purpose
+"src/orchestra/i18n.py" = ["RUF001"]
 
 [tool.ruff.format]
 docstring-code-format = true

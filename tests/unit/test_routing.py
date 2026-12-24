@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from orchestra import autoroute
+from orchestra import autoroute, service
 from orchestra.cli import main
 from orchestra.core import config
 from orchestra.core.config import ClaudeCodeSettings, ProviderSettings, Routing, Settings
@@ -19,7 +19,8 @@ from orchestra.core.errors import ConfigError, OrchestraError
 from orchestra.core.models import QuotaSnapshot, QuotaWindow
 from orchestra.core.state import StateStore
 from orchestra.providers import Antigravity, ClaudeCode, Codex, Provider
-from orchestra.roles import RoleSpec
+from orchestra.providers.registry import PROVIDER_TYPES, section_name
+from orchestra.roles import RoleSpec, ensure_independent_critic, parse_role, parse_roles
 from orchestra.routing.costmodel import MIN_SAMPLES, CostEstimate, CostModel, window_delta
 from orchestra.routing.pools import PoolView, assess
 from orchestra.routing.router import Router, pool_of
@@ -63,6 +64,7 @@ def snap(
         ("gpt-6.3-astra", "low", 1.3 * 0.6),
         ("gemini-4-neon-high", None, 1.0 * 1.6),
         ("gemini-4-hydrogen-low", None, 0.3 * 0.6),
+        ("gemini-helium-xhigh", None, 0.3 * 2.5),
         ("claude-opus-5-5-medium", None, 1.0),
         ("haiku", "low", 0.05 * 0.6),
         ("mystery-model", None, 1.0),
@@ -105,6 +107,45 @@ def test_stale_window_that_already_reset_counts_as_empty() -> None:
     later = NOW + timedelta(hours=4)  # the 5h window (reset at NOW+3h) has rolled over
     assert assess("claude-code", "claude", old, Routing(), now=NOW).state == "blocked"
     assert assess("claude-code", "claude", old, Routing(), now=later).state == "normal"
+
+
+@pytest.mark.parametrize(
+    ("budget", "state", "reason"),
+    [
+        (None, "normal", "plenty left"),
+        (0.3, "blocked", "5-hour window 35% used; budget 30%"),
+        (0.99, "normal", "plenty left"),  # above block_at: block_at still rules
+    ],
+)
+def test_budget_blocks_a_pool_early(budget: float | None, state: str, reason: str) -> None:
+    view = assess("codex", "codex", snap(0.35, 0.1), Routing(), budget=budget, now=NOW)
+    assert (view.state, view.reason) == (state, reason)
+
+
+def test_budget_and_claude_reserve_the_stricter_wins() -> None:
+    settings = Settings.model_validate({"providers": {"claude_code": {"budget": 0.5}}})
+    snapshot = snap(0.55, 0.1, provider="claude-code", pool="claude")
+    blocked = service.assess_pool(
+        settings, snapshot, now=NOW
+    )  # reserve 0.40 → limit 0.60; budget 0.5
+    assert blocked.state == "blocked" and "budget 50%" in blocked.reason
+    assert service.assess_pool(Settings(), snapshot, now=NOW).state == "normal"  # 55% < 60%
+
+
+def test_a_full_window_of_another_length_blocks_the_pool() -> None:
+    """A free plan may report, say, a daily window: it must block like the known ones."""
+    daily = QuotaSnapshot(
+        provider="codex",
+        pool="codex",
+        source="t",
+        observed_at=NOW,
+        windows=(QuotaWindow(kind="other", used_fraction=1.0, resets_at=NOW + timedelta(hours=9)),),
+    )
+    view = assess("codex", "codex", daily, Routing(), now=NOW)
+    assert view.state == "blocked"
+    assert view.resets_at == NOW + timedelta(hours=9)
+    later = assess("codex", "codex", daily, Routing(), now=NOW + timedelta(hours=10))
+    assert later.state == "unknown"  # rolled over; no 5h/weekly data to judge by
 
 
 # -------------------------------------------------------------------- cost model
@@ -216,12 +257,107 @@ def test_disabled_providers_are_excluded() -> None:
     assert sum("not enabled" in why for _, why in decision.excluded) == 2
 
 
+def test_free_racers_and_vendor_boundary() -> None:
+    racers = parse_roles("copilot,opencode")
+    for worker in racers:
+        settings = Settings.model_validate({"roles": {"worker": str(worker)}})
+        choice = router(settings=settings, available=(worker.provider,)).decide("worker")
+        assert choice.explicit and choice.chosen and choice.chosen.role == worker.with_defaults()
+    zen = racers[1].with_defaults()
+    with pytest.raises(OrchestraError, match="same vendor"):
+        ensure_independent_critic(RoleSpec("opencode", "openrouter/x/y:free"), zen.vendor)
+    ensure_independent_critic(racers[0], zen.vendor)
+
+
+def test_local_model_can_write_but_never_reviews() -> None:
+    local = "opencode:ollama/qwen3:4b"
+    settings = Settings.model_validate({"routing": {"tiers": {"standard": [local, "copilot"]}}})
+    routes = router(settings=settings, available=("opencode", "copilot"))
+    assert str(autoroute.pick_one(routes, "worker")) == local
+    assert autoroute.pick_one(routes, "critic", exclude_vendors={"openai"}) == RoleSpec(
+        "copilot", "auto"
+    )
+
+
+def test_routed_write_asks_for_capability_even_for_a_different_role(tmp_path: Path) -> None:
+    from orchestra.providers import Copilot, OpenCode
+    from tests.unit.test_providers_fake import make as fake
+
+    specs = ["opencode:opencode/paid", "copilot"]
+    settings = Settings.model_validate({"routing": {"tiers": {"standard": specs}}})
+    providers = {"opencode": fake(OpenCode), "copilot": fake(Copilot, "probe-work")}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        result = asyncio.run(
+            autoroute.run_routed(
+                settings,
+                providers,
+                store,
+                prompt="edit",
+                cwd=tmp_path,
+                role_name="reader",
+                access="workspace-write",
+            )
+        )
+    assert result.result.ok and result.result.provider == "copilot"
+    assert (tmp_path / "app.py").is_file()
+
+
 def test_claude_carries_the_headless_factor() -> None:
     ranked = {r.role.provider: r for r in router(strategy="economy").decide("scout").ranked}
     reasons = " ".join(ranked["claude-code"].reasons)
     # haiku@low prior 0.05 x 0.6 = 0.03; x1.8 for headless `claude -p` = 0.054
     assert f"cost weight {0.05 * 0.6 * CLAUDE_HEADLESS_FACTOR:.2f}" in reasons
     assert "cost weight 0.03" not in reasons
+
+
+def test_free_first_puts_free_plans_ahead() -> None:
+    plans: dict[Any, Any] = {"antigravity": "free", "codex": "paid"}
+    balanced = Router(Settings(), {}, available=("codex", "antigravity"), plans=plans)
+    first = balanced.decide("worker")
+    assert first.chosen is not None and first.chosen.role.provider == "codex"
+    assert "plan free" in next(r for r in first.ranked if r.role.provider == "antigravity").reasons
+    free = Router(
+        Settings(), {}, available=("codex", "antigravity"), plans=plans, strategy="free-first"
+    ).decide("worker")
+    assert free.chosen is not None and free.chosen.role.provider == "antigravity"
+    assert "free-first: +4" in free.chosen.reasons
+    codex = next(r for r in free.ranked if r.role.provider == "codex")
+    assert not any(reason.startswith("free-first") for reason in codex.reasons)
+
+
+def test_free_first_ranks_local_between_free_and_paid() -> None:
+    plans: dict[Any, Any] = {"codex": "paid", "antigravity": "local", "claude-code": "free"}
+    decision = router(strategy="free-first").decide("worker")  # no plans: tier order
+    assert decision.chosen is not None and decision.chosen.role.provider == "codex"
+    ranked = Router(Settings(), {}, available=tuple(plans), plans=plans, strategy="free-first")
+    order = [r.role.provider for r in ranked.decide("worker").ranked]
+    assert order == ["claude-code", "antigravity", "codex"]
+
+
+def test_free_first_does_not_lift_a_blocked_free_pool() -> None:
+    pools = {("antigravity", "Gemini Models"): view("antigravity", "Gemini Models", "blocked")}
+    plans: dict[Any, Any] = {"antigravity": "free"}
+    decision = Router(
+        Settings(), pools, available=("codex", "antigravity"), plans=plans, strategy="free-first"
+    ).decide("worker")
+    assert [r.role.provider for r in decision.ranked] == ["codex"]
+
+
+def test_no_agent_error_names_the_reset_and_parks() -> None:
+    resets = NOW + timedelta(hours=5)
+    pools = {
+        ("codex", "codex"): PoolView("codex", "codex", "blocked", "weekly window 100% used",
+                                     resets_at=resets),
+    }  # fmt: skip
+    decision = router(pools, available=("codex",)).decide("worker")
+    assert decision.chosen is None
+    message = autoroute.explain_empty(decision)
+    assert f"resets {resets.astimezone():%Y-%m-%d %H:%M}" in message
+    assert "try again after the reset (paid overflow is never used)" in message
+    unavailable = router(available=()).decide("worker")
+    assert "after the reset" not in autoroute.explain_empty(unavailable)
+    assert autoroute.no_agent(decision).parked
+    assert not autoroute.no_agent(unavailable).parked
 
 
 def test_pool_of() -> None:
@@ -264,6 +400,18 @@ def test_profiles_layer_between_user_and_project(tmp_path: Path) -> None:
     assert flagged.sources["routing.strategy"] == "flag"
 
 
+def test_the_free_profile_has_a_critic_without_claude_and_codex(tmp_path: Path) -> None:
+    settings = config.load_config(cwd=tmp_path, config_dir=tmp_path, profile="free").settings
+    sections = {name: settings.providers.section(section_name(name)) for name in PROVIDER_TYPES}
+    names = {name for name, section in sections.items() if section is None or section.enabled}
+    assert {"antigravity", "copilot", "opencode"} <= names
+    assert not {"codex", "claude-code"} & names
+    tiers = settings.routing.tiers
+    for tier in (tiers.quick, tiers.standard, tiers.deep):
+        vendors = {parse_role(spec).vendor for spec in tier}
+        assert len(vendors) == 3  # whoever writes, another vendor can review
+
+
 def test_profile_errors(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="unknown profile"):
         config.load_config(cwd=tmp_path, config_dir=tmp_path, profile="nope")
@@ -302,7 +450,7 @@ def test_run_routed_fails_over_to_another_vendor(tmp_path: Path) -> None:
             }
         }
     )
-    providers = {"codex": make(Codex, "quota"), "claude-code": make(ClaudeCode)}
+    providers = {"codex": make(Codex, "quota-on-turn"), "claude-code": make(ClaudeCode)}
     with StateStore(tmp_path / "s.sqlite3") as store:
         run = asyncio.run(
             autoroute.run_routed(
@@ -364,11 +512,28 @@ def test_pick_members_distinct_vendors(tmp_path: Path) -> None:
         autoroute.pick_members(only, 2)
 
 
+def test_provider_plans_detect_only_when_asked(tmp_path: Path) -> None:
+    providers = {kind.name: make(kind, "free") for kind in (Codex, Antigravity, ClaudeCode)}
+    configured = asyncio.run(autoroute.provider_plans(providers, detect=False))
+    assert configured == {"codex": None, "antigravity": None, "claude-code": None}
+    detected = asyncio.run(autoroute.provider_plans(providers, detect=True))
+    assert detected == {"codex": "free", "antigravity": None, "claude-code": "free"}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        r = asyncio.run(autoroute.make_router(Settings(), providers, store, "free-first"))
+    assert r.plans == detected
+
+
 # --------------------------------------------------------------------------- CLI
 @pytest.fixture
 def fake_config(tmp_path: Path) -> Path:
     lines = []
-    for section, binary in (("claude_code", "claude"), ("codex", "codex"), ("antigravity", "agy")):
+    for section, binary in (
+        ("claude_code", "claude"),
+        ("codex", "codex"),
+        ("antigravity", "agy"),
+        ("copilot", "copilot"),
+        ("opencode", "opencode"),
+    ):
         lines += [
             f"[providers.{section}]",
             f"executable = ['{sys.executable}', '{FAKE}', '{binary}', 'ok']",
@@ -389,7 +554,9 @@ def test_cli_route_models_config_profiles(
     assert "strategy economy" in capsys.readouterr().out
     assert main(["models", "--json"]) == 0
     models = json.loads(capsys.readouterr().out)
-    assert {m["provider"] for m in models} == {"claude-code", "codex", "antigravity"}
+    assert {m["provider"] for m in models} == {
+        "claude-code", "codex", "antigravity", "copilot", "opencode"
+    }  # fmt: skip
     assert main(["--profile", "cheap", "config", "--sources"]) == 0
     out = capsys.readouterr().out
     assert 'routing.strategy = "economy"   [profile:cheap]' in out
@@ -401,7 +568,8 @@ def test_cli_route_models_config_profiles(
 def test_cli_ask_auto_and_status(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["ask", "--cwd", str(tmp_path), "--tier", "quick", "hello"]) == 0
     captured = capsys.readouterr()
-    assert captured.err.startswith("routed: ")
+    assert captured.err.splitlines()[-1].startswith("routed: ")  # after the live steps
+    assert captured.err.startswith("checking quotas")  # no silent wait while routing
     assert json.loads(captured.out)["prompt"] == "hello"
     assert main(["ask", "--model", "x", "hi"]) == 2
     assert "explicit --provider" in capsys.readouterr().err

@@ -1,0 +1,7 @@
+title = "Unsafe URLs and missing rel attributes in links"
+mode = "fix"
+prompt = """
+`safemark` lets dangerous link schemes slip through and omits `rel="noopener noreferrer"`
+on external links. Also `mailto:` and fragment links are broken. Fix `safemark` so it
+follows the URL safety rules in README.md.
+"""

@@ -3,7 +3,9 @@
 Skills for Claude Code, Codex and Antigravity that call the local
 [`orchestra`](../README.md) CLI. The plugin contains instructions only: no hooks, no MCP
 server, no code. Every action goes through `orchestra`, which launches the official CLIs
-on your own subscriptions.
+on your own logins (paid or free plans, local models, or keys kept inside OpenCode —
+ADR 0011). For typed tools instead of skills, register `orchestra mcp`
+as an MCP server (see the main README, "As an MCP server").
 
 | Skill | What it does | Spends quota |
 |---|---|---|
@@ -15,7 +17,7 @@ on your own subscriptions.
 | `doctor` | binaries, logins, env safety | no (`--deep`: a little) |
 
 Requirements: `orchestra` on `PATH` (`pip install -e .` in the repository) and the CLIs
-you use signed in with a subscription.
+you use configured with your own plan or local model (ADR 0011).
 
 Install from a local checkout (`<repo>` is the path of this repository):
 

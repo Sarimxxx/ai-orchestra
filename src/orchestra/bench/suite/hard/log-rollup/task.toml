@@ -1,0 +1,8 @@
+title = "Windowed metric rollups drop late points and mismerge shard means"
+mode = "fix"
+prompt = """
+`rollup` aggregates timestamped metrics into tumbling windows, but dashboards show
+three defects: late data points still inside the allowed-lateness window are dropped,
+merging two rollup shards produces wrong mean and min/max values, and negative
+timestamps land in the wrong window. Fix `rollup` to satisfy README.md.
+"""

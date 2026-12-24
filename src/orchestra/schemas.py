@@ -7,6 +7,8 @@ output is untrusted data, so nothing is used before it passes validation.
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -60,6 +62,11 @@ class Research(_Strict):
     confidence: Literal["low", "medium", "high"]
 
 
+class RaceVerdict(_Strict):
+    winner: str = Field(description="Label of the best candidate, e.g. A")
+    reason: str = Field(description="Why it beats the others, in one or two sentences")
+
+
 class Synthesis(_Strict):
     agreements: list[str]
     disagreements: list[str]
@@ -99,6 +106,54 @@ def strict_json_schema(model: type[BaseModel]) -> dict[str, Any]:
 
     result: dict[str, Any] = fix(schema)
     return result
+
+
+_FENCE = re.compile(
+    r"^```(?:json)?[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL | re.IGNORECASE | re.MULTILINE
+)
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON property")
+    return obj
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def extract_json(text: str) -> dict[str, Any] | None:
+    """One object, optionally fenced or in prose. Never unwrap a list or pick a winner."""
+    fences = _FENCE.findall(text)
+    if len(fences) == 1 and "{" not in _FENCE.sub("", text):
+        text = fences[0]  # the prose around it may cite "[1]"
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    # Consume whole JSON values, so braces inside arrays or quoted strings never
+    # become candidates. Plain prose may contain a bracketed label such as [note].
+    found = None
+    pos = 0
+    try:
+        while pos < len(text):
+            if text[pos] not in '{"[':
+                pos += 1
+                continue
+            try:
+                value, pos = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                if text[pos] == "[" and text[pos + 1 : pos + 2].isalpha():
+                    pos += 1
+                    continue
+                return None
+            if isinstance(value, str):
+                continue
+            if found is not None or not isinstance(value, dict):
+                return None
+            found = value
+    except (ValueError, RecursionError):
+        return None
+    return found
 
 
 _Model = TypeVar("_Model", bound=BaseModel)

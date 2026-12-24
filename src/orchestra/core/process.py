@@ -7,6 +7,8 @@
 * The whole process tree is bound to a Windows Job Object or a POSIX session, so a
   timeout (wall-clock or idle) kills grandchildren too, and leftovers die on exit.
 * stdout and stderr are drained concurrently into bounded buffers: no pipe deadlocks.
+* An optional callback sees each complete stdout line as it arrives (live progress); it
+  can never break the run: its exceptions switch it off, and huge lines are skipped.
 """
 
 from __future__ import annotations
@@ -17,8 +19,8 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +49,8 @@ class ProcessSpec:
     timeout_s: float = 600.0
     idle_timeout_s: float | None = None
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    #: Called with each complete stdout line (no newline) while the child runs.
+    on_stdout_line: Callable[[bytes], None] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +124,54 @@ class _Sink:
         return bytes(self._buffer)
 
 
+class _LineSplitter:
+    """Cuts a byte stream into lines for a callback that must not break the run.
+
+    A line longer than ``limit`` is dropped whole (the sink still keeps the bytes); a
+    callback that raises is switched off for the rest of the run.
+    """
+
+    __slots__ = ("_buffer", "_callback", "_limit", "_skipping")
+
+    def __init__(self, callback: Callable[[bytes], None], limit: int = _LINE_LIMIT) -> None:
+        self._callback: Callable[[bytes], None] | None = callback
+        self._buffer = bytearray()
+        self._limit = limit
+        self._skipping = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self._callback is None:
+            return
+        start = 0
+        while (end := chunk.find(b"\n", start)) != -1:
+            if not self._skipping:
+                self._buffer += chunk[start:end]
+                self._emit()
+            self._buffer.clear()
+            self._skipping = False
+            start = end + 1
+        if not self._skipping:
+            self._buffer += chunk[start:]
+            if len(self._buffer) > self._limit:
+                self._buffer.clear()
+                self._skipping = True
+
+    def finish(self) -> None:
+        """Deliver a last line that had no newline."""
+        if self._buffer and not self._skipping:
+            self._emit()
+        self._buffer.clear()
+
+    def _emit(self) -> None:
+        callback = self._callback
+        if callback is None or len(self._buffer) > self._limit:
+            return
+        try:
+            callback(bytes(self._buffer).rstrip(b"\r"))
+        except Exception:
+            self._callback = None
+
+
 class _Activity:
     __slots__ = ("last",)
 
@@ -173,6 +225,10 @@ else:
     _CREATION_KWARGS: dict[str, Any] = {"start_new_session": True}
 
 
+#: Seconds a cancelled run waits for its killed child to be reaped.
+_REAP_S = 5.0
+
+
 async def run_process(spec: ProcessSpec) -> ProcessResult:
     """Run one child process to completion under the rules in the module docstring."""
     validate_argv(spec.argv)
@@ -191,6 +247,11 @@ async def run_process(spec: ProcessSpec) -> ProcessResult:
         returncode, timed_out, idle_timed_out = await supervisor.wait(tree)
     finally:
         tree.close()
+        if process.returncode is None:
+            # Cancelled (``orchestra cancel``, Ctrl+C): the tree is dead now; reap the
+            # child so its pipes and transport close instead of leaking.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(process.wait(), _REAP_S)
 
     return ProcessResult(
         argv=spec.argv,
@@ -213,6 +274,9 @@ class _Supervisor:
         self.stdout = _Sink(spec.max_output_bytes)
         self.stderr = _Sink(spec.max_output_bytes)
         self._activity = _Activity()
+        self._lines = (
+            _LineSplitter(spec.on_stdout_line) if spec.on_stdout_line is not None else None
+        )
 
     async def wait(self, tree: _ProcessTree) -> tuple[int | None, bool, bool]:
         """Return ``(returncode, timed_out, idle_timed_out)``; kill the tree on timeout."""
@@ -253,7 +317,7 @@ class _Supervisor:
         """
         io = asyncio.gather(
             self._feed(),
-            self._pump(self._process.stdout, self.stdout),
+            self._pump(self._process.stdout, self.stdout, self._lines),
             self._pump(self._process.stderr, self.stderr),
         )
         exited = asyncio.ensure_future(self._exited())
@@ -274,17 +338,39 @@ class _Supervisor:
                         await task
 
     async def _exited(self) -> int:
-        """Return the child's exit code as soon as it exits, pipes open or not."""
-        while (code := self._process.returncode) is None:
-            await asyncio.sleep(_EXIT_POLL_S)
-        return code
+        """Return the child's exit code as soon as it exits, pipes open or not.
 
-    async def _pump(self, stream: asyncio.StreamReader | None, sink: _Sink) -> None:
+        ``Process.wait`` wakes us without delay, but only once the pipes are closed too
+        (Python 3.11 to 3.14); the poll covers a descendant that keeps them open.
+        """
+        waiter = asyncio.ensure_future(self._process.wait())
+        try:
+            while (code := self._process.returncode) is None:
+                done, _ = await asyncio.wait({waiter}, timeout=_EXIT_POLL_S)
+                if done:
+                    return waiter.result()
+            return code
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
+
+    async def _pump(
+        self,
+        stream: asyncio.StreamReader | None,
+        sink: _Sink,
+        lines: _LineSplitter | None = None,
+    ) -> None:
         if stream is None:
             return
         while chunk := await stream.read(_READ_CHUNK):
             sink.feed(chunk)
+            if lines is not None:
+                lines.feed(chunk)
             self._activity.touch()
+        if lines is not None:
+            lines.finish()
 
     async def _feed(self) -> None:
         pipe = self._process.stdin

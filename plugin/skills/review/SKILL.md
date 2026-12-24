@@ -11,7 +11,7 @@ and must come from another vendor than the author. Read-only.
 ## Steps
 
 1. Choose what to review, in the repository:
-   - uncommitted changes: no flag (default);
+   - uncommitted changes, new files included: no flag (default);
    - staged changes: `--staged`;
    - a branch: `--base main` (reviews `main...HEAD`);
    - a saved diff: `--diff-file <path>`.
@@ -35,4 +35,6 @@ and must come from another vendor than the author. Read-only.
 ## Rules
 
 - Exit code 2 with "nested runs are refused": do not retry; tell the user.
+- "nothing was sent" means the diff holds a possible secret. Tell the user which file; do
+  not work around it with another diff.
 - Never review with a critic from the author's own vendor.

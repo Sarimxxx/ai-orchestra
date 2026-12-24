@@ -9,6 +9,7 @@ from orchestra.core.env import (
     current_depth,
     find_leaks,
     is_denied,
+    strip_proxy_credentials,
 )
 
 PARENT_SESSION = {
@@ -150,3 +151,36 @@ def test_depth_cannot_be_reset_through_extra() -> None:
 def test_current_depth_fails_closed(raw: str | None, depth: int) -> None:
     environ = {} if raw is None else {DEPTH_VAR: raw}
     assert current_depth(environ) == depth
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("http://user:secret@proxy.corp:8080", "http://proxy.corp:8080"),
+        ("http://user:p@ss/w0rd@proxy.corp:8080/", "http://proxy.corp:8080/"),  # raw @ and /
+        ("socks5h://token@10.0.0.1:1080", "socks5h://10.0.0.1:1080"),
+        ("user:secret@proxy.corp:3128", "proxy.corp:3128"),  # no scheme, as curl accepts
+        ("http://proxy.corp:8080", "http://proxy.corp:8080"),
+        ("user:pa://ss@proxy.corp:3128", "proxy.corp:3128"),  # "://" inside the password
+        ("us er://x@proxy.corp", "proxy.corp"),  # not a valid scheme
+        ("http://u:p://w@proxy.corp", "http://proxy.corp"),
+        ("", ""),
+    ],
+)
+def test_proxy_logins_are_stripped(value: str, expected: str) -> None:
+    assert strip_proxy_credentials({"HTTPS_PROXY": value}) == {"HTTPS_PROXY": expected}
+
+
+def test_only_proxy_url_variables_change() -> None:
+    environ = {
+        "http_proxy": "http://u:p@proxy:1",  # lower case is honoured by curl, git, npm
+        "ALL_PROXY": "socks5://u:p@proxy:2",
+        "NO_PROXY": "a@b.example,localhost",  # a host list, not a URL
+        "JAVA_HOME": r"C:\Users\me@corp\jdk",
+    }
+    assert strip_proxy_credentials(environ) == {
+        "http_proxy": "http://proxy:1",
+        "ALL_PROXY": "socks5://proxy:2",
+        "NO_PROXY": "a@b.example,localhost",
+        "JAVA_HOME": r"C:\Users\me@corp\jdk",
+    }

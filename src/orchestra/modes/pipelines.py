@@ -26,7 +26,7 @@ BUILTIN_MODES: Mapping[str, ModeSpec] = {
         instructions="Add meaningful tests; do not change production code.",
     ),
     "docs": ModeSpec(
-        steps=("docs", "review"),
+        steps=("docs", "verify", "review"),
         instructions="Write or update documentation only; do not change code behaviour.",
     ),
     "plan": ModeSpec(

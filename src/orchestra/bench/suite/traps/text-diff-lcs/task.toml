@@ -1,0 +1,8 @@
+title = "Line diff crashes on large files"
+mode = "fix"
+prompt = """
+Users report that `linediff` crashes when diffing files longer than roughly a thousand
+lines, even when only a small section in the middle changed. Fix `linediff` so that
+`lcs_length`, `diff_lines`, and `apply_diff` follow README.md for both small and large
+inputs.
+"""

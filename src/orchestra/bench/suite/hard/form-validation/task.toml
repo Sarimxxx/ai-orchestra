@@ -1,0 +1,8 @@
+title = "Form validation ignores conditional rules, nested lists, and error paths"
+mode = "auto"
+prompt = """
+`formcheck` validates user-submitted form payloads against a schema, but nested objects
+and lists are only checked superficially: conditional fields are always treated as
+optional or required incorrectly, nested unknown keys slip through, and error paths do
+not match field locations. Extend `formcheck` to follow every rule in README.md.
+"""

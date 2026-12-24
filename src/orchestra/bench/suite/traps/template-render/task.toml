@@ -1,0 +1,7 @@
+title = "Template rendering crashes on optional variables"
+mode = "fix"
+prompt = """
+`tplengine.render` fails with `MissingVariableError` when rendering templates that use
+the `default` filter on an optional field or check an unset flag inside `{% if %}`.
+Fix `tplengine` so variable lookup, filters, and conditionals follow README.md.
+"""

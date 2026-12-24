@@ -10,6 +10,7 @@ from orchestra.core.config import (
     USER_FILE_NAME,
     Settings,
     deep_merge,
+    load_config,
     load_settings,
 )
 from orchestra.core.errors import ConfigError
@@ -76,6 +77,8 @@ def test_executable_override_is_parsed_from_the_user_file(tmp_path: Path) -> Non
         ("[providers.codex]\nexecutable = ['C:/evil.exe']\n", "providers.codex.executable"),
         ("state_dir = 'C:/Windows/Temp/x'\n", "state_dir"),
         ("[providers.claude_code]\nblocked_models = []\n", "providers.claude_code.blocked_models"),
+        ("[providers.antigravity]\nplan = 'free'\n", "providers.antigravity.plan"),
+        ("[providers.codex]\nbudget = 1.0\n", "providers.codex.budget"),
     ],
 )
 def test_untrusted_project_file_cannot_pick_programs_or_paths(
@@ -135,3 +138,40 @@ class TestPaths:
         env = {"HOME": "/h"}
         assert paths.config_dir(env, windows=False) == Path("/h/.config/ai-orchestra")
         assert paths.state_dir(env, windows=False) == Path("/h/.local/state/ai-orchestra")
+
+
+@pytest.mark.parametrize(
+    ("user", "project", "allowed"),
+    [
+        ("", '[roles]\nworker = "opencode"', False),
+        ("", '[roles]\ncritic = "github-copilot:auto"', False),
+        ("", '[routing.tiers]\nquick = ["codex", "copilot:auto"]', False),
+        ("[providers.copilot]\nenabled = true", '[roles]\ncritic = "copilot"', True),
+        ('[roles]\nscout = "opencode"', '[roles]\nworker = "opencode"', True),
+        ("[providers.codex]\nenabled = false", "[providers.codex]\nenabled = true", False),
+        (
+            "[providers.copilot]\nenabled = false\n[roles]\nscout = 'copilot'",
+            '[roles]\ncritic = "copilot"',
+            False,
+        ),
+        ("[providers.codex]\nenabled = false", "[providers.codex]\nenabled = 'yes'", False),
+        ("[providers.codex]\nenabled = 'off'", "[providers.codex]\nenabled = 1", False),
+        (
+            "profile = 'mine'\n[profiles.mine.providers.codex]\nenabled = false",
+            "[providers.codex]\nenabled = true",
+            False,
+        ),
+        ("", '[roles]\nworker = "codex"\n[providers.codex]\nenabled = true', True),
+    ],
+)
+def test_a_project_cannot_choose_who_else_gets_the_code(
+    tmp_path: Path, user: str, project: str, allowed: bool
+) -> None:
+    (tmp_path / "c").mkdir()
+    (tmp_path / "c" / "config.toml").write_text(user, encoding="utf-8")
+    (tmp_path / ".orchestra.toml").write_text(project, encoding="utf-8")
+    if allowed:
+        load_config(cwd=tmp_path, config_dir=tmp_path / "c")
+        return
+    with pytest.raises(ConfigError, match="only you can choose"):
+        load_config(cwd=tmp_path, config_dir=tmp_path / "c")

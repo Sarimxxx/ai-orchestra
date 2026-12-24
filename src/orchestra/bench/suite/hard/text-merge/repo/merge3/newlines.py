@@ -1,0 +1,36 @@
+"""Line-ending detection and splitting helpers."""
+
+from __future__ import annotations
+
+from merge3.errors import MergeError
+
+
+def split_lines_simple(text: str) -> list[str]:
+    """Split text into lines with ``str.splitlines()``."""
+    return text.splitlines()
+
+
+def detect_eol(text: str) -> str | None:
+    """Return ``'\\r\\n'``, ``'\\n'``, or ``None``; raise ``MergeError`` if mixed."""
+    has_crlf = "\r\n" in text
+    remainder = text.replace("\r\n", "")
+    has_lf = "\n" in remainder
+    if has_crlf and has_lf:
+        raise MergeError("mixed CRLF and LF line endings in input")
+    if has_crlf:
+        return "\r\n"
+    if has_lf:
+        return "\n"
+    return None
+
+
+def split_preserving_eol(text: str) -> tuple[list[str], str | None, bool]:
+    """Return ``(lines_without_eol, eol, ends_with_newline)``."""
+    eol = detect_eol(text)
+    if not text:
+        return [], None, False
+    ends_with_nl = text.endswith("\r\n") or text.endswith("\n")
+    norm = text.replace("\r\n", "\n")
+    if ends_with_nl:
+        norm = norm[:-1]
+    return norm.split("\n"), eol, ends_with_nl

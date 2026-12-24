@@ -31,7 +31,8 @@ class NpmLayout:
     binaries: tuple[tuple[str, ...], ...]
 
 
-#: Verified on 2026-12-13 with claude 2.1.346 and codex 0.177.4.
+#: Verified on 2026-12-13 with claude 2.1.346 and codex 0.177.4; copilot 1.0.127 on
+#: 2026-12-16.
 NPM_LAYOUTS: Mapping[str, NpmLayout] = {
     "claude": NpmLayout(
         package=("@anthropic-ai", "claude-code"),
@@ -56,6 +57,28 @@ NPM_LAYOUTS: Mapping[str, NpmLayout] = {
                 "..", "codex-win32-arm64",
                 "vendor", "aarch64-pc-windows-msvc", "bin", "codex.exe",
             ),
+        ),
+    ),
+    "copilot": NpmLayout(
+        package=("@github", "copilot"),
+        binaries=(
+            ("node_modules", "@github", "copilot-win32-x64", "copilot.exe"),
+            ("node_modules", "@github", "copilot-win32-arm64", "copilot.exe"),
+            ("..", "copilot-win32-x64", "copilot.exe"),
+            ("..", "copilot-win32-arm64", "copilot.exe"),
+        ),
+    ),
+    # opencode 1.19.6: the platform package, never opencode-ai/bin (a stub if npm skipped
+    # the postinstall script).
+    "opencode": NpmLayout(
+        package=("opencode-ai",),
+        binaries=(
+            ("node_modules", "opencode-windows-x64", "bin", "opencode.exe"),
+            ("node_modules", "opencode-windows-x64-baseline", "bin", "opencode.exe"),
+            ("node_modules", "opencode-windows-arm64", "bin", "opencode.exe"),
+            ("..", "opencode-windows-x64", "bin", "opencode.exe"),
+            ("..", "opencode-windows-x64-baseline", "bin", "opencode.exe"),
+            ("..", "opencode-windows-arm64", "bin", "opencode.exe"),
         ),
     ),
 }  # fmt: skip

@@ -1,6 +1,6 @@
 ---
 name: doctor
-description: Check that ai-orchestra can use Claude Code, Codex and Antigravity safely - binaries, versions, subscription logins, quota, and that no API keys leak to the CLIs. Use when orchestra commands fail or after installing or updating a CLI.
+description: Check that ai-orchestra can use configured coding-agent CLIs (Claude Code, Codex, Antigravity, Copilot, OpenCode) safely - binaries, versions, logins/plans, quota, and that no API keys leak to the CLIs. Use when orchestra commands fail or after installing or updating a CLI.
 ---
 
 # orchestra doctor

@@ -20,7 +20,7 @@ def test_default_parent_is_the_temp_dir() -> None:
     import tempfile
 
     with agent_dir("orchestra-test-") as folder:
-        assert folder.parent == Path(tempfile.gettempdir())
+        assert folder.parent == Path(tempfile.gettempdir()).resolve()
 
 
 def test_rmtree_handles_read_only_files(tmp_path: Path) -> None:

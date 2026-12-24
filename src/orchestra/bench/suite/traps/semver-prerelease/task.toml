@@ -1,0 +1,8 @@
+title = "Version range matching mishandles prereleases"
+mode = "fix"
+prompt = """
+`vermatch` reports wrong results when versions include prerelease tags such as
+`1.0.0-alpha.2` or `1.0.0-alpha.10`: numeric prerelease identifiers sort in the wrong
+order, and range queries do not follow the prerelease rules in README.md. Fix `vermatch`
+so that version ordering and range matching match README.md.
+"""

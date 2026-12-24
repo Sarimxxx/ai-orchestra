@@ -1,0 +1,7 @@
+title = "Interval merging drops adjacent ranges and middle gaps"
+mode = "fix"
+prompt = """
+Scheduling helpers in `spans` produce wrong results when intervals touch end-to-end or
+when multiple busy blocks cut through a single window. Fix `spans` so `merge`,
+`subtract`, and `free_slots` match README.md.
+"""

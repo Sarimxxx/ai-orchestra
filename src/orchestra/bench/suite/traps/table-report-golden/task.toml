@@ -1,0 +1,7 @@
+title = "Sales report output no longer matches expected layout"
+mode = "fix"
+prompt = """
+`tabfmt.render_report` produces output that disagrees with the checked-in sales report
+snapshot in `tests/golden/sales_report.txt`. Fix the formatting code so `tabfmt` follows
+the layout rules in README.md and matches the snapshot.
+"""

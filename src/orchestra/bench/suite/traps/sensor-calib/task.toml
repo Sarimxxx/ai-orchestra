@@ -1,0 +1,7 @@
+title = "Calibration rounding and series statistics drift"
+mode = "fix"
+prompt = """
+`sensorcal.calibrate` produces values that are slightly off from the expected figures,
+and `RunningStats` / `accurate_mean` lose accuracy on readings with large offsets. Fix
+`sensorcal` so calibration rounding and statistics follow README.md.
+"""

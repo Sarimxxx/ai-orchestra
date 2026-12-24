@@ -1,0 +1,7 @@
+title = "Cron schedule misses stepped ranges, Sunday 7, and day rules"
+mode = "fix"
+prompt = """
+`cronnext` returns wrong fire times for several valid cron schedules and rejects Sunday
+when written as `7`. Fix parsing and next-run calculation so that `next_run` and
+`upcoming` follow README.md.
+"""

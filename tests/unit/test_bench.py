@@ -14,7 +14,14 @@ import pytest
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, is_orchestra_name, parse_arm, parse_arms
 from orchestra.bench.metrics import paired, percentile, sign_test, summarize, wilson
-from orchestra.bench.runner import BenchRunner, PairResult, judge, quota_delta, solo_claims
+from orchestra.bench.runner import (
+    PROTOCOL,
+    BenchRunner,
+    PairResult,
+    judge,
+    quota_delta,
+    solo_claims,
+)
 from orchestra.bench.session import load_results, run_session, schedule, self_check
 from orchestra.bench.tasks import HARD_DIR, TRAPS_DIR, BenchTask, load_own, select, write_tree
 from orchestra.cli import main
@@ -91,6 +98,14 @@ def test_summary_excludes_errors_and_divides_quota_by_solved() -> None:
     assert solo.mean_patch_lines == 0
 
 
+def test_repeats_do_not_narrow_the_interval() -> None:
+    once = [result("solo:x", task, solved=task != "c") for task in "abc"]
+    thrice = [row.model_copy(update={"rep": rep}) for rep in range(3) for row in once]
+    [short], [long] = summarize(once), summarize(thrice)
+    assert (long.solved, long.tasks) == (6, 9)
+    assert (long.ci_low, long.ci_high) == (short.ci_low, short.ci_high)
+
+
 def test_quota_delta_ignores_rollover_and_missing_pools() -> None:
     before = {"codex/codex": 0.10, "antigravity/gemini": 0.50, "claude-code/claude": 0.2}
     after = {"codex/codex": 0.13, "antigravity/gemini": 0.05}
@@ -132,6 +147,13 @@ def test_bad_task_folders(tmp_path: Path) -> None:
     (tmp_path / "Bad_Name" / "task.toml").write_text("", "utf-8")
     with pytest.raises(OrchestraError, match="folder name"):
         load_own(tmp_path)
+    shutil.rmtree(tmp_path / "Bad_Name")
+    (folder / "hidden").mkdir(parents=True)
+    (folder / "hidden" / "test_bench_bad.py").write_text("", "utf-8")
+    (folder / "task.toml").write_text('title = "x"\nprompt = "y"\n', "utf-8")
+    assert len(load_own(tmp_path)) == 1
+    with pytest.raises(OrchestraError, match="cheat"):
+        load_own(tmp_path, "traps")
 
 
 def test_task_files_cannot_escape(tmp_path: Path) -> None:
@@ -190,6 +212,9 @@ def test_arms() -> None:
     for bad in ("solo", "team:codex", "solo:manual", "orchestra:manual", "orchestra:", *bad_races):
         with pytest.raises(OrchestraError):
             parse_arm(bad)
+    with pytest.raises(OrchestraError, match="two efforts"):  # agy would run "-medium" anyway
+        parse_arm("solo:agy@high")
+    assert parse_arm("solo:agy:gemini-4-neon-high").name.endswith("-high")
     with pytest.raises(OrchestraError, match="duplicate"):
         parse_arms(["solo:codex", "solo:openai"])
 
@@ -272,6 +297,19 @@ def test_paired_uses_solve_fractions_over_repeats() -> None:
     assert (x.tasks, x.wins, x.losses, x.ties) == (1, 1, 0, 0)
 
 
+def test_paired_looks_only_at_repeats_that_both_arms_finished() -> None:
+    rows = [
+        result("orchestra", "a", solved=True, rep=0),
+        result("orchestra", "a", solved=False, rep=1),
+        result("orchestra", "a", solved=False, rep=2),
+        result("solo:x", "a", solved=True, rep=0),  # paused after repeat 0: 1/3 vs 1/1 is no loss
+        result("orchestra", "b", solved=True, rep=1),
+        result("solo:x", "b", solved=False, rep=0),  # no common repeat
+    ]
+    [x] = paired(rows)
+    assert (x.tasks, x.wins, x.losses, x.ties) == (1, 0, 0, 1)
+
+
 def test_false_done_is_counted_and_compared() -> None:
     rows = [
         result("orchestra", "a", solved=False, claimed=False),  # honest: "not done"
@@ -306,6 +344,7 @@ def test_false_done_is_counted_and_compared() -> None:
         (True, "`result: NOT  DONE`", False),
         (True, "**RESULT:** partly done", False),  # whatever it is, it is not "done"
         (True, "Result: **Done**.", True),
+        (True, "RESULT: done-ish", False),
         (True, "I fixed the parser.", True),  # no line: ending normally is the claim
         (True, "RESULT: not done\nTried again.\nRESULT: done", True),  # the last one counts
         (True, "The test says 'RESULT: not done' somewhere.\nRESULT: done", True),
@@ -388,6 +427,14 @@ def test_judge_cannot_be_replaced_by_planted_modules(tmp_path: Path) -> None:
     passed, log = asyncio.run(judge(TOY, tmp_path))
     assert not passed, log
     assert "assert 1 == 2" in log
+
+
+def test_work_that_exits_early_is_not_solved(tmp_path: Path) -> None:
+    """Exit code 0 before pytest has run anything is no pass."""
+    write_tree({**TOY.files, "app.py": b"import os\n\nos._exit(0)\n"}, tmp_path)
+    passed, log = asyncio.run(judge(TOY, tmp_path))
+    assert not passed
+    assert "did not run to their end" in log
 
 
 def test_judge_writes_nothing_into_the_work(tmp_path: Path) -> None:
@@ -496,6 +543,22 @@ def test_orchestra_does_not_claim_what_its_checks_refuse(tmp_path: Path) -> None
     assert (solo.status, solo.claimed) == ("failed", True)  # it said nothing of its doubts
 
 
+def test_a_pinned_worker_never_hands_over(tmp_path: Path) -> None:
+    """Antigravity would solve it; under the name of Codex that would be a wrong result."""
+    [run] = run_pairs(tmp_path, ["orchestra:codex"], codex="stubborn", agy="solve")
+    assert (run.status, run.claimed) == ("failed", False)
+
+
+def test_a_limit_voids_a_run_even_if_the_work_is_right(tmp_path: Path) -> None:
+    """Otherwise only the bad half of such runs would be repeated."""
+    task = replace(TOY, files={**TOY.files, **(TOY.solution or {})})  # solved before it starts
+    providers = {"codex": fake(Codex, "quota-on-turn")}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        runner = BenchRunner(bench_settings(tmp_path), providers, store, scenario="full")
+        row = asyncio.run(runner.run_pair(task, parse_arm("solo:codex")))
+    assert (row.solved, row.status) == (True, "error")
+
+
 def test_the_arm_without_a_critic_has_no_review(tmp_path: Path) -> None:
     [run] = run_pairs(tmp_path, ["orchestra-no-critic"])
     assert (run.arm, run.status) == ("orchestra-no-critic", "solved")
@@ -523,6 +586,19 @@ def test_repeats_are_stored_and_resumed_by_number(tmp_path: Path) -> None:
     results = run_pairs(tmp_path, ["solo:codex"], k=2)
     assert [(r.rep, r.status) for r in results] == [(0, "solved"), (1, "solved")]
     assert len(run_pairs(tmp_path, ["solo:codex"], k=2)) == 2
+
+
+def test_results_of_an_older_protocol_are_not_resumed(tmp_path: Path) -> None:
+    old = result("solo:codex:gpt-6.2-sol@medium", TOY.id, solved=True)
+    (tmp_path / "results.jsonl").write_text(old.model_dump_json() + "\n", "utf-8")
+    providers = {"codex": fake(Codex, "solve")}
+    with StateStore(tmp_path / "s.sqlite3") as store:
+        runner = BenchRunner(bench_settings(tmp_path), providers, store, scenario="full")
+        out = tmp_path / "results.jsonl"
+        outcome = asyncio.run(run_session(runner, [TOY], parse_arms(["solo:codex"]), out))
+    assert (outcome.ran, outcome.skipped) == (1, 0)
+    assert [row.protocol for row in outcome.results] == [PROTOCOL]
+    assert len(load_results(out)) == 2
 
 
 def test_a_lazy_solo_agent_gets_the_same_single_nudge(tmp_path: Path) -> None:
@@ -627,6 +703,32 @@ def test_cli_report_shows_false_claims(capsys: pytest.CaptureFixture[str], tmp_p
     text = capsys.readouterr().out
     assert "said done 1/1, wrong 1" in text
     assert "fewer false 'done'" in text
+
+
+def test_cli_report_can_be_narrowed(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    out = tmp_path / "r.jsonl"
+    long = "race:codex:gpt-6.2-sol@medium+antigravity:gemini-4-neon-medium"
+    solo = "solo:codex:gpt-6.2-sol@medium"
+    rows = [
+        result(long, "hard/x", solved=True, protocol=PROTOCOL),
+        result(solo, "hard/x", solved=False, protocol=PROTOCOL),
+        result(long, "traps/y", solved=True, protocol=PROTOCOL),
+        result(long, "hard/x", solved=True, protocol=PROTOCOL, rep=1),
+        result(long, "hard/old", solved=True),  # protocol 1
+    ]
+    out.write_text("".join(r.model_dump_json() + "\n" for r in rows), "utf-8")
+
+    def runs(*options: str) -> int:
+        assert main(["bench", "--report", "--json", "--results", str(out), *options]) == 0
+        return sum(row["tasks"] for row in json.loads(capsys.readouterr().out)["summary"])
+
+    assert runs() == 4
+    assert runs("--suite", "hard") == 3
+    assert runs("--tasks", "y") == 1
+    assert runs("--k", "1") == 3
+    assert runs("--arms", "solo:codex") == 1
+    assert main(["bench", "--report", "--results", str(out)]) == 0
+    assert f"{long} vs {solo}" in capsys.readouterr().out  # never cut: two rows would look alike
 
 
 def test_cli_self_check_one_task(capsys: pytest.CaptureFixture[str]) -> None:

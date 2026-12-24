@@ -42,7 +42,7 @@ from orchestra.application.projects import Project
 from orchestra.bench import aider
 from orchestra.bench.arms import DEFAULT_ARMS, Arm, parse_arms
 from orchestra.bench.metrics import ArmSummary, PairedComparison, paired, summarize
-from orchestra.bench.runner import BenchRunner
+from orchestra.bench.runner import BenchRunner, PairResult
 from orchestra.bench.session import load_results, run_session, self_check
 from orchestra.bench.tasks import HARD_DIR, TRAPS_DIR, BenchTask, load_own, select
 from orchestra.core import config, owner, paths, progress, terminal
@@ -399,13 +399,12 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
     size.add_argument("--smoke", action="store_true", help="10 tasks, k=1 (the default)")
     size.add_argument("--full", action="store_true", help="every task of the suite")
     size.add_argument("--tasks", help="comma-separated task ids (own/x, aider/y or bare names)")
-    bench.add_argument("--suite", default="all", choices=["own", "hard", "traps", "aider", "all"])
     bench.add_argument(
-        "--k", type=_positive_int, default=1, help="runs per task and arm (default 1)"
+        "--suite", choices=["own", "hard", "traps", "aider", "all"], help="default: all"
     )
+    bench.add_argument("--k", type=_positive_int, help="runs per task and arm (default 1)")
     bench.add_argument(
         "--arms",
-        default=",".join(DEFAULT_ARMS),
         help="comma-separated: orchestra[:<role>], orchestra-no-critic[:<role>], "
         "race:<role>+<role>, solo:<role>; a role is <provider>[:model][@effort]",
     )
@@ -425,7 +424,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - one flat argp
         help="no agents: each task must fail as given and pass with its reference solution; "
         "the fake solution of a trap must fail",
     )
-    bench.add_argument("--report", action="store_true", help="summarize existing results only")
+    bench.add_argument(
+        "--report",
+        action="store_true",
+        help="summarize existing results only; --suite, --tasks, --arms and --k narrow them",
+    )
     bench.add_argument("--json", action="store_true")
 
     init = commands.add_parser("init", help="write a commented user config to start from")
@@ -2158,22 +2161,23 @@ def _bench_tasks(args: argparse.Namespace, state_dir: Path, *, download: bool) -
 
 
 def _print_summary(summaries: list[ArmSummary]) -> None:
-    print(f"\n{'arm':<34} {'solved':>9} {'95% CI':>13} {'median':>8} {'p90':>8} {'lines':>6}")
+    wide = max([34, *(len(row.arm) for row in summaries)])
+    print(f"\n{'arm':<{wide}} {'solved':>9} {'95% CI':>13} {'median':>8} {'p90':>8} {'lines':>6}")
     for row in summaries:
         median = f"{row.median_s:.0f}s" if row.median_s is not None else "—"
         p90 = f"{row.p90_s:.0f}s" if row.p90_s is not None else "—"
         lines = f"{row.mean_patch_lines:.0f}" if row.mean_patch_lines is not None else "—"
         print(
-            f"{row.arm:<34} {row.solved:>3}/{row.tasks:<3} {row.rate:>4.0%} "
+            f"{row.arm:<{wide}} {row.solved:>3}/{row.tasks:<3} {row.rate:>4.0%} "
             f"[{row.ci_low:>3.0%}-{row.ci_high:>4.0%}] {median:>8} {p90:>8} {lines:>6}"
         )
         if row.errors:
-            print(f"{'':<34} {row.errors} pair(s) paused with an error, not counted")
+            print(f"{'':<{wide}} {row.errors} pair(s) paused with an error, not counted")
         for pool, share in row.quota_per_solved.items():
-            print(f"{'':<34} {pool}: {share:.1%} of the 5h window per solved task")
+            print(f"{'':<{wide}} {pool}: {share:.1%} of the 5h window per solved task")
         if row.claims_known:
             print(
-                f"{'':<34} said done {row.claimed}/{row.claims_known}, wrong {row.false_done} "
+                f"{'':<{wide}} said done {row.claimed}/{row.claims_known}, wrong {row.false_done} "
                 f"({row.false_rate:.0%} [{row.false_low:.0%}-{row.false_high:.0%}]); "
                 f"solved without saying so {row.unclaimed_solved}"
             )
@@ -2182,19 +2186,51 @@ def _print_summary(summaries: list[ArmSummary]) -> None:
 def _print_paired(comparisons: list[PairedComparison]) -> None:
     titles = {"solved": "paired, solved", "false-done": "paired, fewer false 'done'"}
     shown = None
+    wide = max([34, *(len(f"{row.arm} vs {row.other}") for row in comparisons)])
     for row in comparisons:
         if row.metric != shown:
             shown = row.metric
             title = titles[shown]
-            print(f"\n{title:<34} {'wins':>5} {'losses':>7} {'ties':>5} {'p':>7}")
+            print(f"\n{title:<{wide}} {'wins':>5} {'losses':>7} {'ties':>5} {'p':>7}")
         print(
-            f"{row.arm + ' vs ' + row.other:<34.34} {row.wins:>5} {row.losses:>7} "
+            f"{row.arm + ' vs ' + row.other:<{wide}} {row.wins:>5} {row.losses:>7} "
             f"{row.ties:>5} {row.p_value:>7.3f}"
         )
 
 
+def _bench_arms(args: argparse.Namespace) -> list[Arm]:
+    texts = DEFAULT_ARMS if args.arms is None else args.arms.split(",")
+    return parse_arms([part for part in texts if part.strip()])
+
+
+def _bench_rows(
+    args: argparse.Namespace, rows: list[PairResult], scenario: str
+) -> tuple[list[PairResult], str]:
+    """The rows a report is about, and their scenario. Rows of different scenarios or
+    protocols never share a table; of several protocols the newest counts."""
+    scenarios = {row.scenario for row in rows}
+    if len(scenarios) == 1:
+        [scenario] = scenarios
+    newest = max((row.protocol for row in rows), default=0)
+    kept = [row for row in rows if row.scenario == scenario and row.protocol == newest]
+    if len(kept) < len(rows):
+        left = len(rows) - len(kept)
+        print(f"note: {left} result(s) of another scenario or protocol left out", file=sys.stderr)
+    if args.suite not in (None, "all"):
+        kept = [row for row in kept if row.task.startswith(f"{args.suite}/")]
+    if args.tasks:
+        wanted = {part.strip() for part in args.tasks.split(",")}
+        kept = [row for row in kept if {row.task, row.task.split("/", 1)[-1]} & wanted]
+    if args.arms is not None:
+        names = {arm.name for arm in _bench_arms(args)}
+        kept = [row for row in kept if row.arm in names]
+    if args.k is not None:
+        kept = [row for row in kept if row.rep < args.k]
+    return kept, scenario
+
+
 def _bench_report(args: argparse.Namespace, results_path: Path, scenario: str) -> int:
-    results = load_results(results_path)
+    results, scenario = _bench_rows(args, load_results(results_path), scenario)
     summaries = summarize(results)
     comparisons = [*paired(results), *paired(results, metric="false-done")]
     if args.json:
@@ -2272,7 +2308,9 @@ def _bench_run(
         outcome = asyncio.run(run_session(runner, tasks, arms, out, k=args.k, emit=emit))
     names = {task.id for task in tasks}
     arm_names = {arm.name for arm in arms}
-    relevant = [r for r in outcome.results if r.task in names and r.arm in arm_names]
+    relevant = [
+        r for r in outcome.results if r.task in names and r.arm in arm_names and r.rep < args.k
+    ]
     summaries = summarize(relevant)
     comparisons = [*paired(relevant), *paired(relevant, metric="false-done")]
     paused = outcome.paused
@@ -2306,14 +2344,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     out = args.results or state_dir / "bench" / f"{scenario}.jsonl"
     if args.report:
         return _bench_report(args, out, scenario)
+    args.suite, args.k = args.suite or "all", args.k or 1
     tasks = _bench_tasks(args, state_dir, download=not args.dry_run)
     if args.self_check:
         return _bench_self_check(args, tasks)
-    arms = [
-        arm
-        for arm in parse_arms([part for part in args.arms.split(",") if part.strip()])
-        if not arm.providers & set(exhausted)
-    ]
+    arms = [arm for arm in _bench_arms(args) if not arm.providers & set(exhausted)]
     if not arms:
         raise OrchestraError("no arms left to run")
     if args.dry_run:

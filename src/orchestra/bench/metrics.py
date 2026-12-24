@@ -17,7 +17,7 @@ Z95 = 1.959963984540054
 Metric = Literal["solved", "false-done"]
 
 
-def wilson(successes: int, total: int, z: float = Z95) -> tuple[float, float]:
+def wilson(successes: float, total: int, z: float = Z95) -> tuple[float, float]:
     """Wilson score interval; well behaved for small samples and 0% / 100%."""
     if total <= 0:
         return 0.0, 1.0
@@ -69,6 +69,15 @@ def is_false_done(row: PairResult) -> bool:
     return bool(row.claimed) and not row.solved
 
 
+def _interval(rows: Iterable[tuple[str, bool]]) -> tuple[float, float]:
+    """95% interval over tasks, not runs: repeats of a task are not independent, so they make its
+    share less noisy but must not make the interval narrower. With one run each it is Wilson's."""
+    tasks: dict[str, list[bool]] = {}
+    for task, hit in rows:
+        tasks.setdefault(task, []).append(hit)
+    return wilson(sum(sum(hits) / len(hits) for hits in tasks.values()), len(tasks))
+
+
 def summarize(results: Iterable[PairResult]) -> list[ArmSummary]:
     """One row per arm; errors (quota, auth, harness) are excluded from the rate."""
     by_arm: dict[str, list[PairResult]] = {}
@@ -78,7 +87,7 @@ def summarize(results: Iterable[PairResult]) -> list[ArmSummary]:
     for arm, rows in sorted(by_arm.items()):
         judged = [row for row in rows if row.status != "error"]
         solved = sum(row.solved for row in judged)
-        low, high = wilson(solved, len(judged))
+        low, high = _interval((row.task, row.solved) for row in judged)
         spent: dict[str, float] = {}
         for row in judged:
             for pool, delta in row.quota.items():
@@ -87,7 +96,7 @@ def summarize(results: Iterable[PairResult]) -> list[ArmSummary]:
         patches = [row.patch_lines for row in judged]
         known = [row for row in judged if row.claimed is not None]
         wrong = sum(map(is_false_done, known))
-        false_low, false_high = wilson(wrong, len(known))
+        false_low, false_high = _interval((row.task, is_false_done(row)) for row in known)
         summaries.append(
             ArmSummary(
                 arm=arm,
@@ -144,18 +153,23 @@ class PairedComparison:
     metric: Metric = "solved"
 
 
+#: Arm -> task -> repeat -> went well.
+_Runs = dict[str, dict[str, dict[int, bool]]]
+
+
 def paired(
     results: Iterable[PairResult], baseline: str | None = None, *, metric: Metric = "solved"
 ) -> list[PairedComparison]:
     """``baseline`` (default: every orchestrator arm) against every solo arm, task by task.
-    Each arm's per-task score is its solve fraction over its repeats (``false-done``: the
-    fraction without a false claim), so k > 1 reduces noise without inflating the count."""
-    runs: dict[str, dict[str, list[bool]]] = {}
+    Each arm's per-task score is its solve fraction (``false-done``: the fraction without a
+    false claim) over the repeats that both arms finished, so k > 1 reduces noise without
+    inflating the count and a paused run compares like with like."""
+    runs: _Runs = {}
     for row in results:
         if row.status == "error" or (metric == "false-done" and row.claimed is None):
             continue
         good = row.solved if metric == "solved" else not is_false_done(row)
-        runs.setdefault(row.arm, {}).setdefault(row.task, []).append(good)
+        runs.setdefault(row.arm, {}).setdefault(row.task, {})[row.rep] = good
     baselines = [baseline] if baseline else sorted(a for a in runs if is_orchestra_name(a))
     comparisons = []
     for arm in baselines:
@@ -164,16 +178,18 @@ def paired(
     return comparisons
 
 
-def _compare(
-    runs: dict[str, dict[str, list[bool]]], baseline: str, metric: Metric
-) -> list[PairedComparison]:
+def _compare(runs: _Runs, baseline: str, metric: Metric) -> list[PairedComparison]:
     base = runs[baseline]
     comparisons = []
     for other in sorted(a for a in runs if a != baseline and not is_orchestra_name(a)):
         wins = losses = ties = 0
         for task in sorted(set(base) & set(runs[other])):
-            mine = sum(base[task]) / len(base[task])
-            theirs = sum(runs[other][task]) / len(runs[other][task])
+            ours, others = base[task], runs[other][task]
+            both = set(ours) & set(others)
+            if not both:
+                continue
+            mine = sum(ours[rep] for rep in both)
+            theirs = sum(others[rep] for rep in both)
             if mine > theirs:
                 wins += 1
             elif mine < theirs:

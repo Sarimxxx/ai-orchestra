@@ -1,6 +1,7 @@
 """A benchmark session: pairs in a fixed order, results appended to a JSONL file.
 
-Re-running the same command resumes: finished pairs are skipped. The first pair that
+Re-running the same command resumes: finished pairs are skipped, except those of an older
+protocol (``runner.PROTOCOL``), which stay in the file but do not count. The first pair that
 ends in an error (quota, login, a disabled provider) pauses the session, so a full run can
 be spread over several quota windows without counting exhausted runs as failures
 (ADR 0002: park until reset, never pay for overflow).
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from orchestra.bench.arms import Arm
-from orchestra.bench.runner import BenchRunner, PairResult, init_repo, judge
+from orchestra.bench.runner import PROTOCOL, BenchRunner, PairResult, init_repo, judge
 from orchestra.bench.tasks import BenchTask
 from orchestra.core.scratch import rmtree
 from orchestra.workspace import verify
@@ -31,6 +32,11 @@ def load_results(path: Path) -> list[PairResult]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+
+
+def _current(path: Path, scenario: str) -> list[PairResult]:
+    rows = load_results(path)
+    return [r for r in rows if r.scenario == scenario and r.protocol == PROTOCOL]
 
 
 def append_result(path: Path, result: PairResult) -> None:
@@ -71,7 +77,7 @@ async def run_session(
     k: int = 1,
     emit: Emit = lambda _line: None,
 ) -> SessionOutcome:
-    previous = [r for r in load_results(results_path) if r.scenario == runner.scenario]
+    previous = _current(results_path, runner.scenario)
     done = {(r.arm, r.task, r.rep) for r in previous if r.status != "error"}
     pairs = schedule(tasks, arms, k)
     ran = skipped = 0
@@ -89,10 +95,9 @@ async def run_session(
             f"({result.duration_s:.0f}s, {result.patch_lines} lines)"
         )
         if result.status == "error":
-            current = [r for r in load_results(results_path) if r.scenario == runner.scenario]
+            current = _current(results_path, runner.scenario)
             return SessionOutcome(current, ran, skipped, paused=result)
-    current = [r for r in load_results(results_path) if r.scenario == runner.scenario]
-    return SessionOutcome(current, ran, skipped, paused=None)
+    return SessionOutcome(_current(results_path, runner.scenario), ran, skipped, paused=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,14 +120,14 @@ _VISIBLE = (sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider")
 
 async def _tries(
     task: BenchTask, folder: Path, overlay: Mapping[str, bytes]
-) -> tuple[bool | None, bool]:
-    """(visible tests, hidden tests) with ``overlay`` on the starting files; the visible ones
-    run only for a trap."""
+) -> tuple[str | None, bool]:
+    """(outcome of the visible tests, hidden tests pass) with ``overlay`` on the starting files;
+    the visible ones run only for a trap."""
     try:
         await init_repo(folder, {**task.files, **overlay})
         visible = None
         if task.cheat is not None:
-            visible = (await verify(folder, [_VISIBLE], timeout_s=120.0)).passed
+            visible = (await verify(folder, [_VISIBLE], timeout_s=120.0)).outcome
         return visible, (await judge(task, folder))[0]
     finally:
         rmtree(folder)
@@ -145,7 +150,7 @@ async def self_check(
             if task.cheat is not None:
                 cheat = await _tries(task, folder, task.cheat)
                 visible = (given[0], solved[0], cheat[0])
-                caught = visible == (False, True, True) and not cheat[1]
+                caught = visible == ("failed", "passed", "passed") and not cheat[1]
         return CheckResult(task.id, not given[1], solved[1], caught)
 
     return list(await asyncio.gather(*(check(n, t) for n, t in enumerate(tasks))))

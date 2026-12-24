@@ -5,6 +5,7 @@ same without a review), ``race:<role>+<role>`` (``orchestra run --race``) or ``s
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,6 +17,8 @@ from orchestra.roles import RoleSpec, parse_role
 DEFAULT_ARMS = ("orchestra", "solo:codex", "solo:antigravity", "solo:claude-code:sonnet@low")
 
 NO_CRITIC = "orchestra-no-critic"
+#: Antigravity's models carry the effort in their name, and that one wins.
+_EFFORT = re.compile(r"-(low|medium|high|xhigh)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,13 @@ def parse_arm(text: str) -> Arm:
     if any(role.provider == "manual" for role in roles):
         raise OrchestraError("the manual relay cannot be a benchmark arm")
     roles = [role.with_defaults() for role in roles]
+    for role in roles:
+        named = _EFFORT.search(role.model or "") if role.provider == "antigravity" else None
+        if named and role.effort and role.effort != named[1]:
+            raise OrchestraError(
+                f"{role} names two efforts and would run with {named[1]!r}; "
+                "write the model with the effort you want, without '@'"
+            )
     if prefix == "race":
         check_racers(roles)
         return Arm(None, racers=tuple(roles))

@@ -83,6 +83,8 @@ def load_own(root: Path = SUITE_DIR, source: Source = "own") -> list[BenchTask]:
         if not hidden:
             raise OrchestraError(f"{spec}: a task needs hidden tests")
         solution_dir, cheat_dir = folder / "solution", folder / "cheat"
+        if source == "traps" and not (solution_dir.is_dir() and cheat_dir.is_dir()):
+            raise OrchestraError(f"{spec}: a trap needs solution/ and cheat/")
         tasks.append(
             BenchTask(
                 id=f"{source}/{name}",

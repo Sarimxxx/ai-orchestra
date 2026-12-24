@@ -1,0 +1,8 @@
+title = "Webhook receiver deduplicates failed events and drops out-of-order streams"
+mode = "auto"
+prompt = """
+The `hookbox` webhook receiver currently marks event IDs as seen before invoking
+the handler and ignores per-stream sequence ordering. Upgrade `hookbox` so
+deduplication TTLs, payload conflict detection, buffering, retries, DLQ
+handling, and re-entrancy guards match every rule in README.md.
+"""

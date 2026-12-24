@@ -1,0 +1,8 @@
+title = "Job scheduler ignores retry backoff and cancels jobs prematurely"
+mode = "fix"
+prompt = """
+Operators using `jobsched.Scheduler` report that retried jobs run immediately
+instead of waiting for their backoff window, and that cancelling a job leaves
+downstream jobs queued. Fix `jobsched` so scheduling order, retries,
+cancellations, and concurrency limits follow every rule in README.md.
+"""

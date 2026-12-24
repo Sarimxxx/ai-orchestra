@@ -1,0 +1,10 @@
+title = "Recurring bookings overlap across offsets and ignore cancellations"
+mode = "fix"
+prompt = """
+Teams booking rooms from different offices report that `roombook.BookingCalendar`
+rejects meetings that do not actually overlap when timestamps use different UTC
+offsets, and that cancelling one occurrence of a recurring series shifts the
+remaining schedule unexpectedly. Fix `roombook` so it follows every rule in
+README.md across conflict checks, recurrence expansion, overrides, and free-slot
+queries.
+"""

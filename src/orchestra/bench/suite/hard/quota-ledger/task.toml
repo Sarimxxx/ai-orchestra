@@ -1,0 +1,9 @@
+title = "Quota ledger mischarges rolled-over windows and double-deducts retries"
+mode = "fix"
+prompt = """
+`quotaledger` enforces multi-window rate/quota budgets with reservations, but customers
+report that committing a reservation after a short window rolls over charges the new
+window instead of the original one, failed reservations still block retries with the same
+idempotency key, and expired holds stay locked until explicitly released. Fix
+`quotaledger` to follow README.md.
+"""

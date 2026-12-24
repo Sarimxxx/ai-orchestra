@@ -1,0 +1,8 @@
+title = "JSON Patch lacks strict pointers, atomic inplace apply, and exact inversion"
+mode = "auto"
+prompt = """
+The `jpatch` package handles basic JSON Patch operations, but fails on escaped
+pointer tokens, leaves documents half-modified when an in-place patch fails,
+and produces inverse patches that cannot restore the original document. Upgrade
+`jpatch` so all functions follow every rule in README.md.
+"""

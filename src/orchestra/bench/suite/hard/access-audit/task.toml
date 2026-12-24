@@ -1,0 +1,9 @@
+title = "Audit verification breaks after erasing personal data"
+mode = "fix"
+prompt = """
+After calling `AuditLog.redact_subject`, `AuditLog.verify()` rejects the log with hash
+mismatch errors even though the erasure was authorized. Users also report that erasing
+a subject does not remove every occurrence of that identifier, and that calling `verify()`
+only surfaces the first problem instead of reporting all integrity issues. Fix `auditlog`
+so it follows the rules in README.md.
+"""

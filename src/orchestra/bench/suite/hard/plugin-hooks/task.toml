@@ -1,0 +1,8 @@
+title = "Plugin hooks run out of order and break during dynamic unregistration"
+mode = "fix"
+prompt = """
+`hookbus` executes registered plugins for named hooks, but several issues were filed:
+`before`/`after` ordering constraints are ignored, unregistering a plugin from inside a
+hook callback still lets it run later in the same dispatch, and a failing plugin aborts
+the remaining handlers. Fix `hookbus` so it obeys every rule in README.md.
+"""

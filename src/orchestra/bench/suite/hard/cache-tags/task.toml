@@ -1,0 +1,8 @@
+title = "Tag cache leaks stale tags and breaks nested transactions"
+mode = "auto"
+prompt = """
+`tagcache` stores TTL-expiring entries grouped by tags with LRU eviction and
+transactional batches. Users report that rolling back a nested transaction reverts too
+much, overwriting a key leaves its old tags pointing at it, and expired entries still
+evict live keys. Update `tagcache` to follow all rules in README.md.
+"""

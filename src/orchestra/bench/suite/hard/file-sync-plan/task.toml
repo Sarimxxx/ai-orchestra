@@ -1,0 +1,9 @@
+title = "Sync planner misreports renames and dry-run mutates trees"
+mode = "fix"
+prompt = """
+Users running `treesync` on two in-memory directory trees report that `dry_run=True`
+still modifies the base snapshot and that renaming a file while editing it on the
+other side silently drops edits or picks the wrong file when duplicate contents exist.
+Fix `treesync` so planning, conflict reporting, and execution follow every rule in
+README.md.
+"""

@@ -1,0 +1,8 @@
+title = "Three-way merge mishandles line endings, identical edits, and conflict markers"
+mode = "auto"
+prompt = """
+`merge3` performs three-way line merges, but users report spurious conflicts when one
+side only converts CRLF to LF or when both sides make the same change. Trailing
+newlines are also dropped, conflict `start_line` numbers drift after the first conflict,
+and `diff3`/`favor` options do not work. Update `merge3` to follow README.md.
+"""

@@ -1,0 +1,8 @@
+title = "Multi-currency tax totals and credit notes drift"
+mode = "fix"
+prompt = """
+Finance reports that invoices in `invoicing` produce wrong amounts for non-USD currencies
+like JPY and KWD, and that issuing sequential credit notes against a discounted invoice
+does not always sum back to the original invoice total. Fix `invoicing` so it follows
+every rule in README.md.
+"""

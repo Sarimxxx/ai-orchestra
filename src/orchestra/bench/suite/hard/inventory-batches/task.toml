@@ -1,0 +1,8 @@
+title = "Warehouse picks ignore expiry order and returns restock expired batches"
+mode = "fix"
+prompt = """
+Fulfillment reports that `stocklot.Warehouse` sometimes ships newer batches
+before expiring ones, allows committing reservations after a reserved batch has
+expired, and puts returned expired goods back into sellable stock. Fix
+`stocklot` so allocation, reservations, expiry, and returns follow README.md.
+"""

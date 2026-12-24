@@ -1,0 +1,9 @@
+title = "Query filter mishandles precedence, escaped strings, and null logic"
+mode = "fix"
+prompt = """
+Users filtering records with `qfilter` report that expressions mixing `AND`,
+`OR`, and `NOT` return unexpected matches, that double-quoted values containing
+escaped quotes or backslashes fail to parse, and that missing fields behave
+inconsistently under negation. Fix `qfilter` so lexing, parsing, and evaluation
+follow README.md.
+"""

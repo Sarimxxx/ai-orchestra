@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python: ["3.11", "3.14"]
         shard: [""]
         # Processes start slowly on Windows: 25 minutes in one piece.
@@ -30,7 +30,7 @@ jobs:
           - { os: windows-latest, python: "3.14", shard: 1/3 }
           - { os: windows-latest, python: "3.14", shard: 2/3 }
           - { os: windows-latest, python: "3.14", shard: 3/3 }
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -77,6 +77,17 @@ jobs:
       - name: Coverage gate (POSIX)
         if: runner.os != 'Windows'
         run: python -m coverage report --fail-under=85 --omit="*/winjob.py"
+
+  # On its own: GitHub often has no macOS machine for a long time, and nothing should wait for it.
+  macos:
+    name: macos-latest · Python ${{ matrix.python }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+        shard: [""]
+    steps: *steps
 
   coverage-windows:
     name: Coverage gate (Windows) · Python ${{ matrix.python }}

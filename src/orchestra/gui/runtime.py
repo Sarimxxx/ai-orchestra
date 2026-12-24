@@ -28,19 +28,18 @@ def pywebview_version() -> str | None:
 def webview2_version() -> str | None:
     """The installed WebView2 runtime (Windows only), read from its public registry
     value ``pv``; ``None`` when it is missing or this is not Windows."""
-    if sys.platform != "win32":
-        return None
-    import winreg  # noqa: PLC0415 - Windows only
+    if sys.platform == "win32":
+        import winreg  # noqa: PLC0415 - Windows only
 
-    hives = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}
-    for hive, path in _KEYS:
-        try:
-            with winreg.OpenKey(hives[hive], path) as key:
-                value, _ = winreg.QueryValueEx(key, "pv")
-        except OSError:
-            continue
-        if isinstance(value, str) and value.strip("0."):  # "0.0.0.0": uninstalled
-            return value
+        hives = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}
+        for hive, path in _KEYS:
+            try:
+                with winreg.OpenKey(hives[hive], path) as key:
+                    value, _ = winreg.QueryValueEx(key, "pv")
+            except OSError:
+                continue
+            if isinstance(value, str) and value.strip("0."):  # "0.0.0.0": uninstalled
+                return value
     return None
 
 
@@ -51,11 +50,12 @@ def check() -> tuple[Literal["ok", "fail", "info"], str] | None:
         return None
     if sys.platform != "win32":
         return "info", f"pywebview {library}; on this system it needs GTK or Qt to draw"
-    runtime = webview2_version()
-    if runtime is None:
-        return (
-            "fail",
-            f"pywebview {library}, but no WebView2 runtime: install it from "
-            "https://developer.microsoft.com/microsoft-edge/webview2/",
-        )
-    return "ok", f"pywebview {library}, WebView2 {runtime}; try: orchestra app --self-check"
+    else:
+        runtime = webview2_version()
+        if runtime is None:
+            return (
+                "fail",
+                f"pywebview {library}, but no WebView2 runtime: install it from "
+                "https://developer.microsoft.com/microsoft-edge/webview2/",
+            )
+        return "ok", f"pywebview {library}, WebView2 {runtime}; try: orchestra app --self-check"

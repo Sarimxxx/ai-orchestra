@@ -190,15 +190,16 @@ def parse(value: str | None) -> Lang | None:
 
 
 def _windows_ui_lang() -> Lang | None:
-    if sys.platform != "win32":
-        return None
-    import ctypes  # noqa: PLC0415 - Windows only
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415 - Windows only
 
-    try:
-        langid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
-    except (AttributeError, OSError):
+        try:
+            langid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+        except (AttributeError, OSError):
+            return None
+        return _WINDOWS_PRIMARY.get(langid & 0x3FF)
+    else:
         return None
-    return _WINDOWS_PRIMARY.get(langid & 0x3FF)
 
 
 def detect(environ: Mapping[str, str] | None = None) -> Lang:

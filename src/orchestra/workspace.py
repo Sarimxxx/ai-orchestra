@@ -785,10 +785,11 @@ def _runs_natively(tool: str) -> bool:
     ``run_process`` refuses: autodetect them only when a real executable is on PATH,
     so the check is skipped (with a hint to set ``[verify] commands``) instead of
     failing on every run (audit R12)."""
-    if sys.platform != "win32":
+    if sys.platform == "win32":
+        found = which_on_path(tool)
+        return found is not None and found.suffix.lower() == ".exe"
+    else:
         return True
-    found = which_on_path(tool)
-    return found is not None and found.suffix.lower() == ".exe"
 
 
 def _js_command(root: Path) -> list[str] | None:

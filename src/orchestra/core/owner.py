@@ -43,10 +43,11 @@ def _posix_kill(pid: int, token: str) -> bool:  # pragma: no cover - POSIX
 
 def started(pid: int) -> str | None:
     """A token for "the process ``pid`` as started"; ``None`` if gone or unknown."""
-    if sys.platform != "win32":  # pragma: no cover - POSIX
+    if sys.platform == "win32":
+        ticks = winjob.process_started(pid)
+        return None if ticks is None else str(ticks)
+    else:  # pragma: no cover - POSIX
         return _posix_started(pid)
-    ticks = winjob.process_started(pid)
-    return None if ticks is None else str(ticks)
 
 
 def _posix_parent(pid: int) -> int | None:  # pragma: no cover - POSIX
@@ -59,9 +60,10 @@ def _posix_parent(pid: int) -> int | None:  # pragma: no cover - POSIX
 
 
 def _parents() -> Callable[[int], int | None]:
-    if sys.platform != "win32":  # pragma: no cover - POSIX
+    if sys.platform == "win32":
+        return winjob.parent_pids().get
+    else:  # pragma: no cover - POSIX
         return _posix_parent
-    return winjob.parent_pids().get
 
 
 def ancestors(limit: int = 32) -> list[tuple[int, str]]:
@@ -129,6 +131,7 @@ def kill(pid: int, token: str | None) -> bool:
     On Windows its agent CLIs die with it: their Job Objects kill on close."""
     if token is None or pid == os.getpid():
         return False
-    if sys.platform != "win32":  # pragma: no cover - POSIX
+    if sys.platform == "win32":
+        return winjob.terminate_if_started(pid, int(token))
+    else:  # pragma: no cover - POSIX
         return _posix_kill(pid, token)
-    return winjob.terminate_if_started(pid, int(token))

@@ -1,0 +1,7 @@
+# Recorded output of Copilot CLI: the field "apiCallId" is the number of a request, not a key.
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_run_ok.jsonl:generic-api-key:22
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_readonly_denied.jsonl:generic-api-key:133
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_readonly_denied.jsonl:generic-api-key:134
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_readonly_denied.jsonl:generic-api-key:159
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_readonly_denied.jsonl:generic-api-key:181
+e8c078ddd1d42cdd2d96f3cf43bb2b8b0d15c4d7:tests/fixtures/cli/copilot_readonly_denied.jsonl:generic-api-key:182

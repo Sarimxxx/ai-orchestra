@@ -158,7 +158,7 @@ async def patch_lines(path: Path, base: str) -> int:
 #: work *behind* the standard library and site-packages: a planted ``pytest.py``,
 #: ``_pytest/`` or stdlib-named module cannot replace the judge. What pytest counted goes to a
 #: file at the very end: work that exits early, with whatever code, leaves none. The file has a
-#: random name that is in no global and not in ``sys.argv``. The tests and the work still share a
+#: random name that is in no global and no list of arguments. The tests and the work still share a
 #: process, so code written to attack exactly this could find it (as in ``pytest_run.py``).
 _JUDGE = """
 import json
@@ -175,7 +175,7 @@ class Count:
 
 def judge():
     work, out, *options = sys.argv[1:]
-    del sys.argv[1:]
+    del sys.argv[1:], sys.orig_argv[1:]
     sys.path.extend([work + "/src", work])
     count = Count()
     code = int(pytest.main(options, plugins=[count]))

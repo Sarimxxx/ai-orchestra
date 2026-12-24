@@ -9,11 +9,12 @@ may have written. Quota is read before and after each pair (zero-cost reads).
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -25,12 +26,13 @@ from orchestra.bench.arms import Arm
 from orchestra.bench.tasks import BenchTask, write_tree
 from orchestra.core.config import Settings
 from orchestra.core.errors import OrchestraError
-from orchestra.core.models import ProviderName
+from orchestra.core.models import Proof, ProviderName
 from orchestra.core.scratch import new_agent_dir, rmtree
 from orchestra.core.state import StateStore
-from orchestra.modes.run import NUDGE, STEP_PROMPTS, WORKER_RULES, RunEngine
+from orchestra.modes.run import NUDGE, STEP_PROMPTS, WORKER_RULES, RunEngine, RunReport
 from orchestra.prompts import compose
 from orchestra.providers import Provider, TaskRequest
+from orchestra.race import run_race
 from orchestra.routing.router import pool_of
 from orchestra.workspace import JUNK_PATHSPECS, git, verify
 
@@ -41,6 +43,26 @@ Emit = Callable[[str], None]
 _RETRY_OUTCOMES = frozenset({"quota", "auth"})
 #: Tells every arm the same thing about how it is judged.
 JUDGED_NOTE = "The result is judged by tests you cannot see; you may write and run your own."
+#: Solo arms only: a plain way to say "not done". The orchestrator says it with its proof level.
+CLAIM_NOTE = (
+    "End your final message with one line of its own: 'RESULT: done' if the task is completely "
+    "solved, or 'RESULT: not done' and the reason if any part of it is not."
+)
+_CLAIM = re.compile(r"^[^\w\n]*RESULT[^\w\n]*:[^\w\n]*(.*)$", re.IGNORECASE | re.MULTILINE)
+#: Levels that ``orchestra merge`` takes without a second yes (ADR 0015).
+_PROVEN: frozenset[Proof] = frozenset({"tests+review", "tests", "review"})
+
+
+def solo_claims(ok: bool, text: str) -> bool:
+    """Whether a solo agent says the task is done (ADR 0016). The last answer counts. Without
+    the line an agent that ended normally claims it: that is how a person reads "I fixed it"."""
+    said = _CLAIM.findall(text)
+    return ok and (not said or said[-1].lower().startswith("done"))
+
+
+def run_claims(report: RunReport | None) -> bool:
+    """Whether the orchestrator calls its result proven (ADR 0016)."""
+    return report is not None and report.status == "done" and report.proof in _PROVEN
 
 
 def solo_prompt(task: BenchTask) -> str:
@@ -53,6 +75,7 @@ def solo_prompt(task: BenchTask) -> str:
         STEP_PROMPTS["implement"],
         f"Task:\n{task.prompt}",
         JUDGED_NOTE,
+        CLAIM_NOTE,
     )
 
 
@@ -66,6 +89,11 @@ class PairResult(BaseModel):
     rep: int = Field(default=0, ge=0)
     status: Status
     solved: bool
+    #: The arm said the task is done; with ``solved`` false that is a false "done".
+    #: ``None``: written before this was recorded (ADR 0016).
+    claimed: bool | None = None
+    #: What the orchestrator says backs its result (ADR 0015).
+    proof: Proof | None = None
     duration_s: float = Field(ge=0.0)
     patch_lines: int = Field(ge=0)
     #: ``provider/pool`` -> used fraction of the 5-hour window spent by this pair.
@@ -187,6 +215,26 @@ def quota_delta(before: Mapping[str, float], after: Mapping[str, float]) -> dict
     return spent
 
 
+def _why_failed(report: RunReport) -> str:
+    failed = next((step for step in report.steps if step.status == "failed"), None)
+    return f"{failed.kind}: {failed.detail[:500]}" if failed else "run failed"
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    """What an arm left behind, before the hidden tests see it."""
+
+    path: Path
+    error: str | None = None
+    #: Failed for a reason that says nothing about ability (a limit, a login).
+    retry: bool = False
+    #: Not the arm that was registered (a race short of a racer): repeat it, solved or not.
+    void: bool = False
+    claimed: bool = False
+    proof: Proof | None = None
+    text: str = ""
+
+
 class BenchRunner:
     def __init__(
         self,
@@ -221,65 +269,102 @@ class BenchRunner:
         base = await init_repo(repo, task.files)
         before = await self._quota()
         started = time.monotonic()
-        agent_text = ""
-        if arm.is_orchestra:
-            workdir, error, retry = await self._orchestra(task, repo, root / "state", arm)
+        if arm.racers:
+            work = await self._race(task, repo, root / "state", arm)
+        elif arm.is_orchestra:
+            work = await self._orchestra(task, repo, root / "state", arm)
         else:
-            workdir, error, retry, agent_text = await self._solo(task, arm, repo)
+            work = await self._solo(task, arm, repo)
         duration = time.monotonic() - started
         spent = quota_delta(before, await self._quota())
-        lines = await patch_lines(workdir, base)
-        solved, log = await judge(task, workdir)
-        status: Status = "error" if retry and not solved else ("solved" if solved else "failed")
+        lines = await patch_lines(work.path, base)
+        solved, log = await judge(task, work.path)
+        status: Status = "solved" if solved else ("error" if work.retry else "failed")
+        if work.void:
+            status = "error"
         return PairResult(
             scenario=self.scenario,
             arm=arm.name,
             task=task.id,
             status=status,
             solved=solved,
+            claimed=work.claimed,
+            proof=work.proof,
             duration_s=round(duration, 2),
             patch_lines=lines,
             quota=spent,
-            error=error,
+            error=work.error,
             detail=log,
-            agent_text=agent_text[-1500:],
+            agent_text=work.text[-1500:],
         )
 
-    async def _orchestra(
-        self, task: BenchTask, repo: Path, state: Path, arm: Arm
-    ) -> tuple[Path, str | None, bool]:
+    def _engine(self, state: Path, arm: Arm) -> RunEngine:
         # Worktrees go to the pair's own temp folder; history and quota use the real store.
         update: dict[str, object] = {"state_dir": state}
         if arm.worker is not None:
             update["roles"] = self.settings.roles.model_copy(update={"worker": str(arm.worker)})
+        if not arm.critic:
+            update["verify"] = self.settings.verify.model_copy(update={"critic": "never"})
         settings = self.settings.model_copy(update=update)
-        engine = RunEngine(settings, self.providers, self.store, emit=self.emit)
-        report = await engine.run(task.mode, task.prompt, repo)
-        workdir = Path(report.worktree) if report.worktree else repo
-        if report.status == "done":
-            return workdir, None, False
-        failed = next((step for step in report.steps if step.status == "failed"), None)
-        error = f"{failed.kind}: {failed.detail[:500]}" if failed else "run failed"
-        outcomes = (
-            {a.outcome for a in self.store.attempts(report.run_id)} if report.run_id else set()
-        )
-        return workdir, error, bool(outcomes & _RETRY_OUTCOMES)
+        return RunEngine(settings, self.providers, self.store, emit=self.emit)
 
-    async def _solo(
-        self, task: BenchTask, arm: Arm, repo: Path
-    ) -> tuple[Path, str | None, bool, str]:
+    def _hit_limit(self, *run_ids: int | None) -> bool:
+        """Whether an agent of these runs stopped at a limit or a login."""
+        return any(
+            attempt.outcome in _RETRY_OUTCOMES
+            for run_id in run_ids
+            if run_id
+            for attempt in self.store.attempts(run_id)
+        )
+
+    async def _orchestra(self, task: BenchTask, repo: Path, state: Path, arm: Arm) -> _Work:
+        report = await self._engine(state, arm).run(task.mode, task.prompt, repo)
+        done = report.status == "done"
+        return _Work(
+            Path(report.worktree) if report.worktree else repo,
+            error=None if done else _why_failed(report),
+            retry=not done and self._hit_limit(report.run_id),
+            claimed=run_claims(report),
+            proof=report.proof,
+        )
+
+    async def _race(self, task: BenchTask, repo: Path, state: Path, arm: Arm) -> _Work:
+        race = await run_race(
+            self._engine(state, arm), task.mode, task.prompt, repo, arm.racers, emit=self.emit
+        )
+        runs = [entry.report for entry in race.entries if entry.report is not None]
+        short = len(race.entries) < len(arm.racers) or self._hit_limit(
+            race.race_id, *(run.run_id for run in runs)
+        )
+        won = race.entries[race.winner].report if race.winner is not None else None
+        if won is None or won.worktree is None:
+            failures = [_why_failed(run) for run in runs if run.status != "done"]
+            error = "; ".join([race.reason or "no winner", *race.notes, *failures])
+            return _Work(repo, error=error[:1000], void=short)
+        return _Work(
+            Path(won.worktree),
+            error="; ".join(["a racer or the judge hit a limit", *race.notes])[:1000]
+            if short
+            else None,
+            void=short,
+            claimed=run_claims(won),
+            proof=won.proof,
+        )
+
+    async def _solo(self, task: BenchTask, arm: Arm, repo: Path) -> _Work:
         role = arm.role
         if role is None:
             raise OrchestraError("a solo arm needs a role")
         provider = self.providers.get(role.provider)
         if provider is None:
-            return repo, f"provider {role.provider} is not enabled", True, ""
+            return _Work(repo, error=f"provider {role.provider} is not enabled", retry=True)
         # A solo arm calls its CLI directly, so it must honour what the router enforces for
         # the orchestrator: a blocked pool (Claude's reserve included) is parked, not spent.
         pools = await autoroute.pool_views(self.settings, self.providers, self.store)
         view = pools.get((role.provider, pool_of(role)))
         if view is not None and view.state == "blocked":
-            return repo, f"quota: {role.provider} pool blocked ({view.reason})", True, ""
+            blocked = f"quota: {role.provider} pool blocked ({view.reason})"
+            return _Work(repo, error=blocked, retry=True)
         request = TaskRequest(
             prompt=solo_prompt(task),
             cwd=repo,
@@ -299,7 +384,10 @@ class BenchRunner:
             result = await provider.run(request)
             record("worker", provider, request, result)
         self.store.finish_run(run_id, "done" if result.ok else "failed")
-        if result.ok:
-            return repo, None, False, result.text
-        error = f"{result.error}: {result.error_message}"
-        return repo, error, result.error in _RETRY_OUTCOMES, result.text
+        return _Work(
+            repo,
+            error=None if result.ok else f"{result.error}: {result.error_message}",
+            retry=result.error in _RETRY_OUTCOMES,
+            claimed=solo_claims(result.ok, result.text),
+            text=result.text,
+        )

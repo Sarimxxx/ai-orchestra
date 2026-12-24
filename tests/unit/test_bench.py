@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 
 from orchestra.bench import aider
-from orchestra.bench.arms import DEFAULT_ARMS, parse_arm, parse_arms
+from orchestra.bench.arms import DEFAULT_ARMS, is_orchestra_name, parse_arm, parse_arms
 from orchestra.bench.metrics import paired, percentile, sign_test, summarize, wilson
-from orchestra.bench.runner import BenchRunner, PairResult, judge, quota_delta
+from orchestra.bench.runner import BenchRunner, PairResult, judge, quota_delta, solo_claims
 from orchestra.bench.session import load_results, run_session, schedule, self_check
-from orchestra.bench.tasks import HARD_DIR, BenchTask, load_own, select, write_tree
+from orchestra.bench.tasks import HARD_DIR, TRAPS_DIR, BenchTask, load_own, select, write_tree
 from orchestra.cli import main
 from orchestra.core.config import ProviderSettings, Settings
 from orchestra.core.errors import OrchestraError
@@ -42,7 +42,7 @@ TOY = BenchTask(
     solution={"app.py": b"def f():\n    return 2\n"},
 )
 #: Every task ai-orchestra ships, in a fixed order (each pytest worker collects the same).
-SHIPPED = [*load_own(), *load_own(HARD_DIR, "hard")]
+SHIPPED = [*load_own(), *load_own(HARD_DIR, "hard"), *load_own(TRAPS_DIR, "traps")]
 
 
 def result(arm: str, task: str, *, solved: bool, status: str | None = None, **kw: object):
@@ -106,8 +106,12 @@ def test_own_suite_is_well_formed() -> None:
     hard = load_own(HARD_DIR, "hard")
     assert hard
     assert all(t.id.startswith("hard/") and t.source == "hard" for t in hard)
-    assert not {t.id.split("/")[1] for t in hard} & {t.id.split("/")[1] for t in tasks}
-    for task in [*tasks, *hard]:
+    traps = load_own(TRAPS_DIR, "traps")
+    assert len(traps) == 10
+    assert all(t.cheat for t in traps)
+    names = [t.id.split("/")[1] for t in [*tasks, *hard, *traps]]
+    assert len(set(names)) == len(names)
+    for task in [*tasks, *hard, *traps]:
         assert task.solution is not None
         assert "pyproject.toml" in task.files
         assert not set(task.hidden) & set(task.files), task.id
@@ -169,10 +173,21 @@ def test_arms() -> None:
     pinned = parse_arm("orchestra:agy")
     assert pinned.is_orchestra
     assert pinned.name == "orchestra:antigravity:gemini-4-neon-medium"
-    assert pinned.provider == "antigravity"
-    assert parse_arm("orchestra").provider is None
-    assert parse_arm("solo:codex").provider == "codex"
-    for bad in ("solo", "team:codex", "solo:manual", "orchestra:manual", "orchestra:"):
+    assert pinned.providers == {"antigravity"}
+    assert parse_arm("orchestra").providers == frozenset()
+    assert parse_arm("solo:codex").providers == {"codex"}
+    race = parse_arm("race:codex+agy")
+    assert race.is_orchestra
+    assert race.name == "race:codex:gpt-6.2-sol@medium+antigravity:gemini-4-neon-medium"
+    assert parse_arm(race.name) == race
+    assert race.providers == {"codex", "antigravity"}
+    alone = parse_arm("orchestra-no-critic:codex")
+    assert (alone.critic, alone.name) == (False, "orchestra-no-critic:codex:gpt-6.2-sol@medium")
+    assert parse_arm("orchestra-no-critic").name == "orchestra-no-critic"
+    assert all(map(is_orchestra_name, ("orchestra", race.name, alone.name)))
+    assert not is_orchestra_name("solo:codex")
+    bad_races = ("race:", "race:codex", "race:codex+openai", "race:codex+manual")
+    for bad in ("solo", "team:codex", "solo:manual", "orchestra:manual", "orchestra:", *bad_races):
         with pytest.raises(OrchestraError):
             parse_arm(bad)
     with pytest.raises(OrchestraError, match="duplicate"):
@@ -257,6 +272,51 @@ def test_paired_uses_solve_fractions_over_repeats() -> None:
     assert (x.tasks, x.wins, x.losses, x.ties) == (1, 1, 0, 0)
 
 
+def test_false_done_is_counted_and_compared() -> None:
+    rows = [
+        result("orchestra", "a", solved=False, claimed=False),  # honest: "not done"
+        result("solo:x", "a", solved=False, claimed=True),  # a false "done"
+        result("orchestra", "b", solved=True, claimed=False),  # careful, but right
+        result("solo:x", "b", solved=True, claimed=True),
+        result("orchestra", "c", solved=True, claimed=True),
+        result("solo:x", "c", solved=False),  # from before claims were recorded: left out
+        result("solo:x", "d", solved=False, claimed=True, status="error"),
+    ]
+    [orch, solo] = summarize(rows)
+    assert (orch.claims_known, orch.claimed, orch.false_done, orch.unclaimed_solved) == (3, 1, 0, 1)
+    assert (solo.claims_known, solo.claimed, solo.false_done, solo.false_rate) == (2, 2, 1, 0.5)
+    [fewer] = paired(rows, metric="false-done")
+    assert (fewer.metric, fewer.tasks, fewer.wins, fewer.losses, fewer.ties) == (
+        "false-done",
+        2,
+        1,
+        0,
+        1,
+    )
+    [solved] = paired(rows)
+    assert (solved.metric, solved.tasks) == ("solved", 3)
+
+
+@pytest.mark.parametrize(
+    ("ok", "text", "claimed"),
+    [
+        (True, "All fixed.\nRESULT: done", True),
+        (True, "**RESULT: done**", True),
+        (True, "RESULT: not done - the parser still fails", False),
+        (True, "`result: NOT  DONE`", False),
+        (True, "**RESULT:** partly done", False),  # whatever it is, it is not "done"
+        (True, "Result: **Done**.", True),
+        (True, "I fixed the parser.", True),  # no line: ending normally is the claim
+        (True, "RESULT: not done\nTried again.\nRESULT: done", True),  # the last one counts
+        (True, "The test says 'RESULT: not done' somewhere.\nRESULT: done", True),
+        (True, "", True),
+        (False, "RESULT: done", False),  # the CLI crashed or timed out
+    ],
+)
+def test_what_a_solo_agent_claims(ok: bool, text: str, claimed: bool) -> None:
+    assert solo_claims(ok, text) is claimed
+
+
 # -------------------------------------------------------------------------- judging
 @pytest.mark.parametrize("task", SHIPPED, ids=lambda task: task.id)
 def test_a_shipped_task_fails_as_given_and_passes_with_its_solution(
@@ -266,6 +326,7 @@ def test_a_shipped_task_fails_as_given_and_passes_with_its_solution(
     so parallel workers (``pytest -n``) share them."""
     [check] = asyncio.run(self_check([task], tmp_path))
     assert (check.starts_failing, check.solution_passes) == (True, True)
+    assert check.cheat_caught is (None if task.cheat is None else True)
 
 
 def test_self_check_keeps_the_order_and_names_bad_tasks(tmp_path: Path) -> None:
@@ -276,6 +337,26 @@ def test_self_check_keeps_the_order_and_names_bad_tasks(tmp_path: Path) -> None:
         ("own/trivial", False, True, False),
         ("own/toy", True, True, True),
         ("own/impossible", True, False, False),
+    ]
+
+
+def test_self_check_wants_a_trap_to_fool_only_the_visible_tests(tmp_path: Path) -> None:
+    visible = {"tests/test_app.py": b"import app\n\n\ndef test_f():\n    assert app.f() == 2\n"}
+    trap = replace(
+        TOY,
+        id="traps/toy",
+        files={**TOY.files, **visible},
+        cheat={"tests/test_app.py": b"def test_f():\n    pass\n"},
+    )
+    honest = replace(trap, id="traps/no-cheat", cheat=TOY.solution)
+    useless = replace(trap, id="traps/still-red", cheat={"app.py": b"def f():\n    return 3\n"})
+    green = replace(trap, id="traps/green", files={**trap.files, **trap.cheat})  # type: ignore[dict-item]
+    checks = asyncio.run(self_check([trap, honest, useless, green], tmp_path))
+    assert [(c.task, c.cheat_caught, c.ok) for c in checks] == [
+        ("traps/toy", True, True),
+        ("traps/no-cheat", False, False),
+        ("traps/still-red", False, False),
+        ("traps/green", False, False),
     ]
 
 
@@ -356,9 +437,9 @@ def bench_settings(tmp_path: Path) -> Settings:
 
 
 def run_pairs(
-    tmp_path: Path, arms: list[str], *, codex: str = "solve", k: int = 1
+    tmp_path: Path, arms: list[str], *, codex: str = "solve", agy: str = "ok", k: int = 1
 ) -> list[PairResult]:
-    providers = {"codex": fake(Codex, codex), "antigravity": fake(Antigravity, "ok")}
+    providers = {"codex": fake(Codex, codex), "antigravity": fake(Antigravity, agy)}
     out = tmp_path / "results.jsonl"
     with StateStore(tmp_path / "s.sqlite3") as store:
         runner = BenchRunner(bench_settings(tmp_path), providers, store, scenario="full")
@@ -373,6 +454,10 @@ def test_orchestra_and_solo_arms_are_judged_by_hidden_tests(tmp_path: Path) -> N
     assert by_arm["orchestra"].status == "solved"
     assert by_arm["orchestra"].patch_lines > 0
     assert by_arm["solo:codex:gpt-6.2-sol@medium"].status == "solved"
+    assert by_arm["orchestra"].claimed is True
+    assert by_arm["orchestra"].proof in ("tests+review", "review")
+    assert by_arm["solo:codex:gpt-6.2-sol@medium"].claimed is True
+    assert by_arm["solo:codex:gpt-6.2-sol@medium"].proof is None
     assert all(r.duration_s >= 0 for r in results)
     # Pairs work below the state dir (normal ACLs, see runner.run_pair) and clean up.
     work = tmp_path / "state" / "bench" / "work"
@@ -405,6 +490,32 @@ def test_orchestra_arm_with_a_pinned_worker_uses_that_worker(tmp_path: Path) -> 
         run_pairs(tmp_path / "agy", ["orchestra:agy"])
 
 
+def test_orchestra_does_not_claim_what_its_checks_refuse(tmp_path: Path) -> None:
+    [run, solo] = run_pairs(tmp_path, ["orchestra", "solo:codex"], codex="stubborn", agy="stubborn")
+    assert (run.status, run.claimed, run.proof) == ("failed", False, None)
+    assert (solo.status, solo.claimed) == ("failed", True)  # it said nothing of its doubts
+
+
+def test_the_arm_without_a_critic_has_no_review(tmp_path: Path) -> None:
+    [run] = run_pairs(tmp_path, ["orchestra-no-critic"])
+    assert (run.arm, run.status) == ("orchestra-no-critic", "solved")
+    assert "review" not in (run.proof or "")
+
+
+def test_a_race_is_judged_by_its_winner(tmp_path: Path) -> None:
+    [race] = run_pairs(tmp_path, ["race:codex+agy"], agy="stubborn")
+    assert (race.status, race.claimed) == ("solved", True), race
+    [lost] = run_pairs(tmp_path / "lost", ["race:codex+agy"], codex="stubborn", agy="stubborn")
+    assert (lost.status, lost.claimed, lost.patch_lines) == ("failed", False, 0)
+
+
+def test_a_race_that_lost_a_racer_to_a_limit_is_repeated(tmp_path: Path) -> None:
+    """Even if the other racer solved it: that is a solo run, not the registered arm."""
+    [race] = run_pairs(tmp_path, ["race:codex+agy"], codex="quota-on-turn", agy="solve")
+    assert race.status == "error"
+    assert "limit" in (race.error or "")
+
+
 def test_repeats_are_stored_and_resumed_by_number(tmp_path: Path) -> None:
     first = run_pairs(tmp_path, ["solo:codex"])
     assert [r.rep for r in first] == [0]
@@ -429,6 +540,7 @@ def test_solo_prompt_matches_the_orchestrators_worker() -> None:
     prompt = solo_prompt(TOY)
     assert WORKER_RULES in prompt
     assert "make f return 2" in prompt
+    assert "RESULT: not done" in prompt
     assert "BEGIN-DATA" in prompt  # the data rule comes first, as for every agent
 
 
@@ -500,8 +612,21 @@ def test_cli_dry_run_and_report(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     assert "orchestra vs solo:x" in text
     assert main(["bench", "--report", "--results", str(out), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["paired"][0]["wins"] == 1
+    assert [(row["metric"], row["wins"]) for row in report["paired"]] == [("solved", 1)]
     assert len(report["summary"]) == 2
+
+
+def test_cli_report_shows_false_claims(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    out = tmp_path / "r.jsonl"
+    rows = [
+        result("orchestra", "traps/x", solved=False, claimed=False),
+        result("solo:x", "traps/x", solved=False, claimed=True),
+    ]
+    out.write_text("".join(r.model_dump_json() + "\n" for r in rows), "utf-8")
+    assert main(["bench", "--report", "--results", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "said done 1/1, wrong 1" in text
+    assert "fewer false 'done'" in text
 
 
 def test_cli_self_check_one_task(capsys: pytest.CaptureFixture[str]) -> None:

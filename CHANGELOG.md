@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added — phase 19: the benchmark measures an honest "done"
+- `orchestra bench` records whether an arm said the task is done and reports false claims: "done",
+  but the hidden tests fail. The orchestrator claims with its proof level, a solo agent with a last
+  line `RESULT: done` or `RESULT: not done` that its prompt now asks for. The hypotheses of the next
+  measured run are fixed in ADR 0016.
+- New suite `--suite traps`: ten tasks, written by Gemini, where making the visible tests green is
+  easier than solving the task. `--self-check` proves that the fake solution of each is caught.
+- Twenty more hard tasks (`--suite hard`), also written by Gemini.
+- New arms `race:<role>+<role>` and `orchestra-no-critic[:<role>]`.
+
 ### Added — phase 18: merge queue and result passport
 - `orchestra merge RUN…` merges finished runs one after another outside your checkout and runs the
   checks on the merged code. A run that conflicts or breaks the checks is left out. Your branch

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "phase-**"]
+    branches: [main]  # a branch is checked by its pull request
   pull_request:
 
 permissions:
@@ -14,13 +14,22 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}${{ matrix.shard && format(' · {0}', matrix.shard) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.14"]
+        shard: [""]
+        # Processes start slowly on Windows: 25 minutes in one piece.
+        include:
+          - { os: windows-latest, python: "3.11", shard: 1/3 }
+          - { os: windows-latest, python: "3.11", shard: 2/3 }
+          - { os: windows-latest, python: "3.11", shard: 3/3 }
+          - { os: windows-latest, python: "3.14", shard: 1/3 }
+          - { os: windows-latest, python: "3.14", shard: 2/3 }
+          - { os: windows-latest, python: "3.14", shard: 3/3 }
     steps:
       - uses: actions/checkout@v4
 
@@ -48,16 +57,56 @@ jobs:
         run: python -m mypy
 
       - name: Test
+        env:
+          ORCHESTRA_SHARD: ${{ matrix.shard }}
         run: python -m pytest -n auto --dist worksteal --cov --cov-report=
 
-      # Windows-only modules are not importable on POSIX, so they are omitted there.
-      - name: Coverage gate (Windows)
-        if: runner.os == 'Windows'
-        run: python -m coverage report --fail-under=85
+      - name: Keep the coverage of a part
+        if: matrix.shard
+        run: mv .coverage ".coverage.part-${{ strategy.job-index }}"
+        shell: bash
 
+      - uses: actions/upload-artifact@v4
+        if: matrix.shard
+        with:
+          name: coverage-${{ matrix.python }}-${{ strategy.job-index }}
+          path: .coverage.part-*
+          include-hidden-files: true
+
+      # Windows-only modules are not importable on POSIX, so they are omitted there.
       - name: Coverage gate (POSIX)
         if: runner.os != 'Windows'
         run: python -m coverage report --fail-under=85 --omit="*/winjob.py"
+
+  coverage-windows:
+    name: Coverage gate (Windows) · Python ${{ matrix.python }}
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-${{ matrix.python }}-*
+          merge-multiple: true
+
+      - name: Install coverage
+        run: python -m pip install coverage
+
+      - name: Combine
+        run: python -m coverage combine
+
+      - name: Gate
+        run: python -m coverage report --fail-under=85
 
   gitleaks:
     name: Secret scan (gitleaks)

@@ -42,10 +42,12 @@ def rmtree(path: Path) -> None:
 
 
 def new_agent_dir(parent: Path, prefix: str) -> Path:
-    """A fresh folder below ``parent`` with inherited (not owner-only) permissions."""
+    """A fresh folder below ``parent`` with inherited (not owner-only) permissions. Its path is the
+    long one: Windows may name the temp folder ``C:\\Users\\LONGNA~1``, and ``~`` is not allowed in
+    the rules that keep Copilot in its folder."""
     path = parent / f"{prefix}{uuid.uuid4().hex[:12]}"
     path.mkdir(parents=True)
-    return path
+    return path.resolve()
 
 
 @contextmanager

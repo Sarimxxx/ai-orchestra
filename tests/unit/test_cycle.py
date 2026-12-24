@@ -338,7 +338,9 @@ def test_the_same_failure_reads_the_same_in_another_folder(tmp_path: Path) -> No
         root = tmp_path / f"copy {number}"
         root.mkdir()
         (root / "test_x.py").write_text(f"VALUE = {value}\n{code}", encoding="utf-8")
-        result = asyncio.run(verify(root, [PYTEST], timeout_s=60))
+        # -vvv: otherwise pytest cuts long values in the middle, and where it cuts depends on the
+        # length of the path (pytest-9, pytest-10)
+        result = asyncio.run(verify(root, [[*PYTEST, "-vvv"]], timeout_s=60))
         found += result.failures
     first, second, other = found
     assert first.trace != second.trace and first.same_as(second), (first.trace, second.trace)

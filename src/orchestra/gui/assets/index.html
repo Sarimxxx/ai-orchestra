@@ -8,71 +8,64 @@
 <style>{{STYLE}}</style>
 </head>
 <body>
-<header class="top">
-  <div class="brand">ai-orchestra <span id="version" class="muted"></span></div>
+<aside class="side">
   <div class="project">
-    <span id="project-name" class="chip" data-i18n="no_project"></span>
-    <button id="choose" type="button" data-i18n="choose_folder"></button>
+    <div id="project-name" class="project-name" data-i18n="no_project"></div>
+    <button id="choose" type="button" class="link" data-i18n="choose_folder"></button>
   </div>
-  <button id="lang" type="button" class="ghost" title="Language">EN / RU</button>
-</header>
 
-<main class="layout">
-  <section class="work">
-    <div class="panel">
-      <label for="task" class="label" data-i18n="task_label"></label>
-      <textarea id="task" rows="4" spellcheck="false"></textarea>
-      <div class="actions">
-        <button type="button" class="action" data-kind="ask" data-i18n="ask"></button>
-        <button type="button" class="action" data-kind="council" data-i18n="council"></button>
-        <button type="button" class="action" data-kind="review" data-i18n="review"></button>
-        <button type="button" class="action primary" data-kind="fix" data-i18n="fix"></button>
-        <button type="button" class="action primary" data-kind="feature" data-i18n="feature"></button>
-        <button type="button" class="workflow-toggle" data-panel="race" data-i18n="race"></button>
-        <button type="button" class="workflow-toggle" data-panel="escalate" data-i18n="escalate"></button>
-        <button type="button" class="workflow-toggle" data-panel="batch" data-i18n="batch"></button>
-        <button type="button" class="workflow-toggle ghost" data-panel="estimate" data-i18n="estimate"></button>
-      </div>
-      <div id="workflow-panel" class="subpanel hidden"></div>
-      <div class="options">
-        <label><input id="opt-confirm" type="checkbox" checked> <span data-i18n="opt_confirm"></span></label>
-        <label><input id="opt-plan" type="checkbox" checked> <span data-i18n="opt_plan"></span></label>
-      </div>
-      <p class="hint muted" data-i18n="hint_kinds"></p>
-    </div>
-    <div id="estimate-box" class="panel hidden"></div>
-    <div id="ops"></div>
+  <section class="side-runs">
+    <h2 data-i18n="history"></h2>
+    <div id="history" class="runs"></div>
   </section>
 
-  <aside class="side">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 data-i18n="limits"></h2>
-        <button id="refresh-pools" type="button" class="ghost" data-i18n="refresh"></button>
-      </div>
-      <div id="pools" class="muted" data-i18n="loading"></div>
+  <section class="side-limits">
+    <div class="side-head">
+      <h2 data-i18n="limits"></h2>
+      <button id="refresh-pools" type="button" class="link" data-i18n="refresh"></button>
     </div>
-    <div class="panel">
-      <div class="panel-head">
-        <h2 data-i18n="history"></h2>
-        <button id="refresh-history" type="button" class="ghost" data-i18n="refresh"></button>
+    <div id="pools" data-i18n="loading"></div>
+  </section>
+
+  <footer class="side-foot">
+    <span id="version"></span>
+    <button id="lang" type="button" class="link" data-i18n="other_language"></button>
+  </footer>
+</aside>
+
+<main class="main">
+  <div class="column">
+    <section class="composer">
+      <div id="what" class="what" role="radiogroup"></div>
+      <textarea id="task" rows="4" spellcheck="false"></textarea>
+      <p id="what-note" class="what-note"></p>
+      <div id="how" class="how"></div>
+      <div id="score" class="score"></div>
+      <div class="launch">
+        <div id="options" class="options">
+          <label><input id="opt-confirm" type="checkbox" checked> <span data-i18n="opt_confirm"></span></label>
+          <label id="opt-plan-label"><input id="opt-plan" type="checkbox" checked> <span data-i18n="opt_plan"></span></label>
+        </div>
+        <button id="estimate" type="button" class="link" data-i18n="estimate"></button>
+        <button id="go" type="button" class="primary"></button>
       </div>
-      <div id="history"></div>
-    </div>
-  </aside>
+    </section>
+    <section id="estimate-box" class="estimate hidden"></section>
+    <div id="ops"></div>
+  </div>
 </main>
 
-<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true">
+<div id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
   <div class="drawer-box">
-    <div class="panel-head">
-      <h2 id="drawer-title"></h2>
-      <button id="drawer-close" type="button" class="ghost" data-i18n="close"></button>
+    <div class="drawer-head">
+      <h1 id="drawer-title"></h1>
+      <button id="drawer-close" type="button" data-i18n="close"></button>
     </div>
     <div id="drawer-body"></div>
   </div>
 </div>
 
-<div id="confirm" class="drawer modal hidden" role="alertdialog" aria-modal="true">
+<div id="confirm" class="drawer modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-text">
   <div class="confirm-box">
     <pre id="confirm-text" class="text"></pre>
     <div class="row-actions">

@@ -68,6 +68,8 @@ def test_self_check_passes_when_the_page_reaches_python(
     assert window_module.open_window(project=None, lang="ru", self_check=True)
     seen = fake.seen
     assert seen["hidden"] is True
+    icon = Path(seen["start"].pop("icon"))
+    assert icon.read_bytes().startswith(b"\x00\x00\x01\x00")  # an .ico, shipped with the page
     assert seen["start"] == {"private_mode": True, "debug": False}
     assert '<html lang="ru">' in seen["html"]
     assert seen["window"].destroyed

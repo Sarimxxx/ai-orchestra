@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -99,8 +100,9 @@ def open_window(
             time.sleep(0.5)  # let the last answer reach the page before it goes
             window.destroy()
 
+    icon = resources.files("orchestra.gui") / "assets" / "app.ico"
     try:
-        webview.start(watch, private_mode=True, debug=debug)
+        webview.start(watch, private_mode=True, debug=debug, icon=str(icon))
     finally:
         host.shutdown()
         _close_leftovers(bridge)
